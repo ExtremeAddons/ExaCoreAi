@@ -2,7 +2,7 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/.idea/ExaAiCore.iml" filepath="$PROJECT_DIR$/.idea/ExaAiCore.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/ExaCoreAi.iml" filepath="$PROJECT_DIR$/.idea/ExaCoreAi.iml" />
     </modules>
   </component>
 </project>

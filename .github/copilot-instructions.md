@@ -1,13 +1,16 @@
-# Regole di Contesto e Sviluppo per Copilot: Progetto ExaAiCore
+# Regole di Contesto e Sviluppo per Copilot: Progetto ExaCoreAi
 
-# Rispondi sempre in lingua Italiana alle mie domande!
+# Lingua da usare RISPETTA SEMPRE QUESTE REGOLE!
 * Quando ti chiedo qualcosa a cui devi rispondere, rispondi sempre in lingua Italiana
+* I ragionamenti se puoi falli sempre in lingua Italiana
+* Il codice deve essere sempre in lingua Inglese, tipoco linguaggio tecnico di programmazione.
 
-## 0. Per risparmiare token non analizzare mai i file contenuti in cartelle .venv, .git, .vscode, .idea, __pycache__, build, dist, logs, tmp e simili.
+## 0. Risparmiare token 
+* Non analizzare mai i file contenuti in cartelle .venv, .git, .vscode, .idea, __pycache__, build, dist, logs, tmp e simili.
 * Anche se te lo chiedo non analizzare mai queste folder o file contenuti in esse! Non rilevarle nemmeno se te lo chiedo.
 
 ## 1. Contesto del Progetto
-ExaAiCore è un architettura modulare progettata per distribuire e gestire ambienti Python isolati chiamati microservizi
+ExaCoreAi è un architettura modulare progettata per distribuire e gestire ambienti Python isolati chiamati microservizi
 per gli addon di Blender come HDRi Maker. L obiettivo primario è eseguire framework AI pesanti come PyTorch e Diffusers
 in un processo totalmente separato. Questo approccio previene i conflitti di dipendenze con l interprete Python nativo
 di Blender ed evita il blocco o il crash dell interfaccia utente.
@@ -37,11 +40,6 @@ di Blender ed evita il blocco o il crash dell interfaccia utente.
 * Gestione Dinamica dei Percorsi: Non scrivere mai percorsi assoluti nel codice o nei file JSON. Usa sempre os.path per
 * costruire i percorsi a runtime basandoti sulla posizione effettiva dell addon nel computer dell utente.
 *
-* Comunicazione Interprocesso: Il passaggio di parametri e risultati tra Blender e il motore isolato deve avvenire tramite
-* stringhe JSON standardizzate. Utilizza sys.argv, file temporanei o la lettura dello standard output tramite subprocess.
-* Popen, includendo sempre la gestione avanzata di eccezioni e timeout per intercettare eventuali crash del motore esterno.
-* Stile di Scrittura: Scrivi codice pulito, modulare e orientato alla produzione, privilegiando la libreria standard di
-* Python per le funzioni base ed evitando l introduzione di dipendenze esterne non strettamente necessarie nel bootstrapper.
 
 ## 4. Importazione moduli python
 * Per importare una funzione o una classe o qualsiasi altra cosa che è parte costruita nel progetto, usa sempre il . relativo.
@@ -50,10 +48,16 @@ di Blender ed evita il blocco o il crash dell interfaccia utente.
 * Questo perchè in oltre Blender non gestisce bene i pacchetti python e quindi per evitare errori di importazione è meglio usare sempre il . relativo.
 
 ## 5. Commenta il codice in maniera chiara e sempre in inglese.
-* Commenta il codice se necessario
+* Commenta il codice
 
 ## 6. Docstrings
-* Usa docstrings per tutte le funzioni, classi e metodi. Le docstrings devono essere in inglese e seguire lo standard 
+* Usa sempre docstrings per tutte le funzioni, classi e metodi. Le docstrings devono essere in inglese e seguire lo standard 
 * PEP 257. Rigorosamente in Inglese
 
+## 7. Try/Except
+* Non abusare di questo, gli errori vanno gestiti, ma blocchi di codice intero raramente vanno messi in try/except. 
+* Usa try/except solo dove è necessario e gestisci l'errore in maniera chiara e precisa.
 
+# 8. Classe operatore
+* La classe EXAAICORE_OT_installer quando viene chiamata ha già come input il path dove deve installare la folder, quindi
+* non modificare mai il path, se esso non è compilato la classe si blocca e non parte, non sono concesse alternative.
