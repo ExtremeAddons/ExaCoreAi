@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from .py_bridge import set_payload_dirs
     from .installer.orchestrator import Orchestrator
     from .installer.installation_validator import ServiceValidator
+    from .inpaint_client import InpaintClient
 
 
 def __getattr__(name):
@@ -83,4 +84,7 @@ def __getattr__(name):
     if name == 'ServiceValidator':
         from .installer.installation_validator import ServiceValidator
         return ServiceValidator
+    if name == 'InpaintClient':
+        from .inpaint_client import InpaintClient
+        return InpaintClient
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
