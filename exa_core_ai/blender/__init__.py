@@ -21,6 +21,11 @@ import os
 _registered_prefix = 'exa'
 
 
+def get_registered_prefix():
+    """Prefisso con cui l'installer è stato registrato: fonte unica per i nomi delle proprietà WindowManager."""
+    return _registered_prefix
+
+
 def register_ai_exa_core(tasks_dir=None, data_dir=None, addon_root=None, op_prefix='exa'):
 
     global _registered_prefix

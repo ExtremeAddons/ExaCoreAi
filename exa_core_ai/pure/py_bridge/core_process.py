@@ -155,6 +155,13 @@ class CoreProcess:
                     os.path.join(logs_dir, "bridge_stderr.log"), "a", encoding="utf8"
                 )
 
+            bridge_env = os.environ.copy()
+            # Il daemon eredita il cwd di Blender: se il working directory
+            # (o una voce di PYTHONPATH) contiene un package dell'addon che
+            # shadowa un modulo stdlib (es. `socket`), il worker crasha con
+            # AttributeError. sys.path dei worker è gestito via payload.
+            bridge_env.pop("PYTHONPATH", None)
+
             self.process = subprocess.Popen(
                 [
                     self.python_executable,
@@ -162,7 +169,9 @@ class CoreProcess:
                 ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=self._stderr_file
+                stderr=self._stderr_file,
+                env=bridge_env,
+                cwd=os.path.dirname(self.daemon_script_path) or os.getcwd()
             )
             return self.process
 

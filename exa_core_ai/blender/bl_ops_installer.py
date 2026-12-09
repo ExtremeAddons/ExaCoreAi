@@ -64,8 +64,23 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
     _cached_config = None
 
     def _prop(self, suffix):
-        """Nome della proprietà WindowManager prefissata con l'op_prefix del bl_idname."""
-        return f'{self.bl_idname.rsplit(".", 1)[0]}_exa_install_{suffix}'
+        """Nome della proprietà WindowManager: stesso prefisso usato dalla registrazione (mai derivato da bl_idname)."""
+        from . import get_registered_prefix
+        return f'{get_registered_prefix()}_exa_install_{suffix}'
+
+    def _ensure_wm_props(self):
+        """Registra le proprietà WindowManager se assenti (sessioni senza register_ai_exa_core)."""
+        import bpy
+        wm_type = bpy.types.WindowManager
+        specs = (
+            ('running', lambda: bpy.props.BoolProperty(name="Is Running", default=False)),
+            ('progress', lambda: bpy.props.FloatProperty(name="Progress", default=0.0, min=0.0, max=100.0, subtype='PERCENTAGE')),
+            ('msg', lambda: bpy.props.StringProperty(name="Message", default="")),
+        )
+        for suffix, make_prop in specs:
+            prop_name = self._prop(suffix)
+            if not hasattr(wm_type, prop_name):
+                setattr(wm_type, prop_name, make_prop())
 
     def invoke(self, context, event):
         self._load_config()
@@ -74,9 +89,10 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
 
     def _cleanup_wm_props(self, context):
         wm = context.window_manager
-        setattr(wm, self._prop('running'), False)
-        setattr(wm, self._prop('progress'), 0.0)
-        setattr(wm, self._prop('msg'), "")
+        for suffix, value in (('running', False), ('progress', 0.0), ('msg', "")):
+            prop_name = self._prop(suffix)
+            if hasattr(wm, prop_name):
+                setattr(wm, prop_name, value)
 
     def _load_config(self):
         if self._cached_config is not None:
@@ -147,13 +163,16 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
 
         os.makedirs(base_path, exist_ok=True)
 
-        self.orchestrator = Orchestrator(base_path)
-        self.orchestrator.start_installation_async()
-
+        # Stato UI garantito PRIMA di partire: se qualcosa fallisce qui
+        # l'installazione non è ancora iniziata (niente processo zombie).
+        self._ensure_wm_props()
         wm = context.window_manager
         setattr(wm, self._prop('running'), True)
         setattr(wm, self._prop('progress'), 0.0)
         setattr(wm, self._prop('msg'), "Starting installation...")
+
+        self.orchestrator = Orchestrator(base_path)
+        self.orchestrator.start_installation_async()
 
         self._timer = wm.event_timer_add(0.1, window=context.window)
         wm.modal_handler_add(self)

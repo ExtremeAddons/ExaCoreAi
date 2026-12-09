@@ -195,6 +195,11 @@ class DependencyManager:
 
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
+            # Il subprocess pip eredita il cwd di Blender: se il working
+            # directory (o una voce di PYTHONPATH) contiene un package
+            # dell'addon che shadowa un modulo stdlib (es. `socket`),
+            # `python -m pip` importa quello e crasha con AttributeError.
+            env.pop("PYTHONPATH", None)
 
             # Collect all resolved dependency names for this runtime
             installed_dependencies = []
@@ -215,7 +220,8 @@ class DependencyManager:
                     stderr=subprocess.STDOUT,
                     text=True,
                     bufsize=1,
-                    env=env
+                    env=env,
+                    cwd=os.path.expanduser("~")
                 )
 
                 recent_logs = deque(maxlen=25)
