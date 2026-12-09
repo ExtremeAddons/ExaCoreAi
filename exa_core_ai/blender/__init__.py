@@ -31,6 +31,7 @@ def register_ai_exa_core(tasks_dir=None, data_dir=None, addon_root=None, op_pref
     from .bl_draw import EXAAICORE_OT_toggle_details
     from .bl_ops_installer import EXAAICORE_OT_installer
     from ..pure.paths import set_data_dir
+    from ..pure.py_bridge import get_builtin_workers_dir
     from ..pure.py_bridge import set_payload_dirs
 
     _registered_prefix = op_prefix
@@ -40,10 +41,12 @@ def register_ai_exa_core(tasks_dir=None, data_dir=None, addon_root=None, op_pref
 
     if addon_root is None:
         addon_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    if tasks_dir is None:
-        tasks_dir = os.path.join(addon_root, 'exa_tasks')
-
-    payload_dirs = [tasks_dir] + ([addon_root] if addon_root else [])
+    # Include sempre i worker condivisi di ExaCoreAi; aggiunge eventuali cartelle custom solo se fornite
+    payload_dirs = [get_builtin_workers_dir()]
+    if tasks_dir:
+        payload_dirs.append(tasks_dir)
+    if addon_root:
+        payload_dirs.append(addon_root)
     set_payload_dirs(payload_dirs)
 
     # Prefisso dinamico: se più addon ExtremeAddons sono attivi contemporaneamente

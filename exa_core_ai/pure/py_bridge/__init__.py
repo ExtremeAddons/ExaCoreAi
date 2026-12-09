@@ -32,12 +32,36 @@ def _normalize_payload_dirs(payload_dirs):
     return [os.path.abspath(p) for p in (payload_dirs or [])]
 
 
+def get_builtin_workers_dir():
+    """Return the absolute path to the built-in ExaCoreAi workers directory."""
+    # Risolve exa_core_ai/pure/workers relativamente a questo modulo
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'workers'))
+
+
 def set_payload_dirs(payload_dirs):
     """Imposta le cartelle task degli addon ospiti (lista di path assoluti)."""
     global _default_payload_dirs
-    _default_payload_dirs = _normalize_payload_dirs(payload_dirs)
+    normalized = _normalize_payload_dirs(payload_dirs)
+    # I worker built-in sono sempre risolvibili, anche se il chiamante passa solo addon_root
+    builtin = get_builtin_workers_dir()
+    if builtin not in normalized:
+        normalized.append(builtin)
+    _default_payload_dirs = normalized
     for instance in _instances.values():
         instance.payload_dirs = list(_default_payload_dirs)
+
+
+def add_payload_dir(payload_dir):
+    """Append a directory to the default payload sys_paths if not already present."""
+    if not payload_dir:
+        return
+    norm_path = os.path.abspath(payload_dir)
+    # Evita duplicati mantenendo l'ordine di registrazione
+    if norm_path not in _default_payload_dirs:
+        _default_payload_dirs.append(norm_path)
+    for instance in _instances.values():
+        if norm_path not in instance.payload_dirs:
+            instance.payload_dirs.append(norm_path)
 
 
 def set_payload_dir(payload_dir):

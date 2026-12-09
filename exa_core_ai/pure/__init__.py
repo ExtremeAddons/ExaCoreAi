@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from .py_bridge import bridge
     from .py_bridge import close_all_bridges
     from .py_bridge import get_bridge
+    from .py_bridge import add_payload_dir
+    from .py_bridge import get_builtin_workers_dir
     from .py_bridge import set_payload_dir
     from .py_bridge import set_payload_dirs
     from .installer.orchestrator import Orchestrator
@@ -60,6 +62,12 @@ def __getattr__(name):
     if name == 'get_bridge':
         from .py_bridge import get_bridge
         return get_bridge
+    if name == 'add_payload_dir':
+        from .py_bridge import add_payload_dir
+        return add_payload_dir
+    if name == 'get_builtin_workers_dir':
+        from .py_bridge import get_builtin_workers_dir
+        return get_builtin_workers_dir
     if name == 'set_payload_dir':
         from .py_bridge import set_payload_dir
         return set_payload_dir
