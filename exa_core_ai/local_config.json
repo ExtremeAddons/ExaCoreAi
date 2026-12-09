@@ -1,0 +1,18 @@
+{
+    "install_path": "/home/andrea/.config/blender/ExtremeAddons/hdri_maker_data/ExaCoreAi",
+    "bridge_in_path": "/home/andrea/.config/blender/ExtremeAddons/hdri_maker_data/ExaCoreAi/bridge_in.py",
+    "runtimes": {
+        "python": {
+            "executable": "/home/andrea/.config/blender/ExtremeAddons/hdri_maker_data/ExaCoreAi/python_env/bin/python3",
+            "dependencies": [
+                "Pillow==10.2.0",
+                "opencv-python==4.9.0.80",
+                "onnxruntime_gpu"
+            ]
+        }
+    },
+    "assets": {
+        "lama_fp32.onnx": "/home/andrea/.config/blender/ExtremeAddons/hdri_maker_data/ExaCoreAi/models/inpainting/lama_fp32.onnx",
+        "big-lama-dynamic-fp32.onnx": "/home/andrea/.config/blender/ExtremeAddons/hdri_maker_data/ExaCoreAi/models/inpainting/big-lama-dynamic-fp32.onnx"
+    }
+}
