@@ -63,7 +63,7 @@ L'agente AI **DEVE** rispettare rigorosamente queste regole in ogni file creato 
 
 Obiettivo: creare le fondamenta modulari dell'editor di maschere dentro `0_addons_commons`, eliminando le funzioni sparse e lo stato globale disordinato.
 
-- [ ] **Step 1.1: Creare `common/blender/tools/mask_editor/handler.py`**
+- [x] **Step 1.1: Creare `common/blender/tools/mask_editor/handler.py`**
   * **File da creare:** `common/blender/tools/mask_editor/handler.py`
   * **Azioni:**
     1. Aggiungi header GPL + `_TREE_DESC = 'MaskResult, MaskHandler, MASK_HANDLERS: contratto Strategy e registro modalità per Mask Editor.'`.
@@ -89,7 +89,7 @@ Obiettivo: creare le fondamenta modulari dell'editor di maschere dentro `0_addon
        * `def get_mask_handler(mode_key: str) -> MaskHandler | None:`
     5. Docstring in inglese, commenti inline in italiano.
 
-- [ ] **Step 1.2: Creare `common/blender/tools/mask_editor/viewport.py`**
+- [x] **Step 1.2: Creare `common/blender/tools/mask_editor/viewport.py`**
   * **File da creare:** `common/blender/tools/mask_editor/viewport.py`
   * **Azioni:**
     1. Aggiungi `_TREE_DESC = 'AreaBorderResizer, get_event_region, is_mouse_over_n_panel: hit-test regioni, View2D e resize bordi.'`.
@@ -109,7 +109,7 @@ Obiettivo: creare le fondamenta modulari dell'editor di maschere dentro `0_addon
        * `def stop(self) -> None`
     4. Docstring in inglese, commenti inline in italiano.
 
-- [ ] **Step 1.3: Creare `common/blender/tools/mask_editor/session.py`**
+- [x] **Step 1.3: Creare `common/blender/tools/mask_editor/session.py`**
   * **File da creare:** `common/blender/tools/mask_editor/session.py`
   * **Azioni:**
     1. Aggiungi `_TREE_DESC = 'MaskSession: stato centralizzato della sessione modale, AreaSwitch, ScreenFullArea, legenda e cleanup.'`.
@@ -124,6 +124,7 @@ Obiettivo: creare le fondamenta modulari dell'editor di maschere dentro `0_addon
          * Registra `bpy.types.SpaceImageEditor.draw_handler_add(draw_callback, (self,), 'WINDOW', 'POST_PIXEL')`.
          * Mostra la legenda shortcut con `ScreenLegend` (`collapse_key = 'L'`, `panel_name = 'Legend'`, `box.show(space=self.space)`).
          * Chiama `redraw_all_areas()`.
+         * **FIX 2026-12-09 (lasso invisibile):** dopo `ScreenFullArea.maximize()` l'area convertita resta nascosta dietro la temp screen creata da `screen_full_area`: il draw callback NON deve risolvere la regione da `session.area` (obsoleta), ma dalla regione visibile al momento del redraw → `MaskSession.get_draw_region()`; se lo Space della temp screen è diverso, `start()` lo adotta e riapplica `image`/`show_repeat` via `_adopt_visible_space()`.
        * `def update_close_hint(self, context, event) -> None`: aggiorna `self.close_mode` (`False | 'shift' | 'hover'`) usando `is_near_first_vertex`.
        * `def cleanup(self, remove_modal: bool = True) -> None`:
          * Pulizia idempotente nell'ordine rigoroso: rimozione draw handler GPU -> `shortcut_box.hide()` -> `modal_handler_remove` (se `remove_modal=True`) -> `screen_full_area.restore()` -> `area_switch.restore()` -> reset di tutti gli attributi e `resizer.stop()` -> `redraw_all_areas()`.
@@ -136,7 +137,7 @@ Obiettivo: creare le fondamenta modulari dell'editor di maschere dentro `0_addon
 
 Obiettivo: completare il package `mask_editor` in `common` e registrarlo nei file di aggregazione di `common`.
 
-- [ ] **Step 2.1: Creare `common/blender/tools/mask_editor/gpu_draw.py`**
+- [x] **Step 2.1: Creare `common/blender/tools/mask_editor/gpu_draw.py`**
   * **File da creare:** `common/blender/tools/mask_editor/gpu_draw.py`
   * **Azioni:**
     1. Aggiungi `_TREE_DESC = 'draw_lasso_callback: draw handler GPU POST_PIXEL per poligoni chiusi, hover e rubber band.'`.
@@ -146,7 +147,7 @@ Obiettivo: completare il package `mask_editor` in `common` e registrarlo nei fil
        * Mantieni invariata la resa grafica (fill rosso semitrasparente `0.35`, hover `0.6` con bordo bianco `2px`, rubber band rossa, doppio anello verde sul primo vertice quando `session.close_mode` è attivo).
     3. Docstring in inglese, commenti inline in italiano.
 
-- [ ] **Step 2.2: Creare `common/blender/tools/mask_editor/ops.py`**
+- [x] **Step 2.2: Creare `common/blender/tools/mask_editor/ops.py`**
   * **File da creare:** `common/blender/tools/mask_editor/ops.py`
   * **Azioni:**
     1. Aggiungi `_TREE_DESC = 'OT_draw_mask, OT_apply_draw_mask, OT_cancel_draw_mask: operatori modali generici del Mask Editor.'`.
@@ -189,7 +190,7 @@ Obiettivo: completare il package `mask_editor` in `common` e registrarlo nei fil
        * Chiama `handler.on_cancel(self, context)` se presente, poi `active_session.cleanup(remove_modal=True)` e ritorna `{'FINISHED'}`.
     5. Docstring in inglese, commenti inline in italiano.
 
-- [ ] **Step 2.3: Creare `common/blender/tools/mask_editor/panel.py`**
+- [x] **Step 2.3: Creare `common/blender/tools/mask_editor/panel.py`**
   * **File da creare:** `common/blender/tools/mask_editor/panel.py`
   * **Azioni:**
     1. Aggiungi `_TREE_DESC = 'PT_draw_mask: pannello laterale N-panel del Mask Editor in IMAGE_EDITOR.'`.
@@ -206,7 +207,7 @@ Obiettivo: completare il package `mask_editor` in `common` e registrarlo nei fil
          * Disegna i due pulsanti `OT_apply_draw_mask.bl_idname` e `OT_cancel_draw_mask.bl_idname`.
     3. Docstring in inglese, commenti inline in italiano.
 
-- [ ] **Step 2.4: Creare `common/blender/tools/mask_editor/__init__.py` e collegare a `common`**
+- [x] **Step 2.4: Creare `common/blender/tools/mask_editor/__init__.py` e collegare a `common`**
   * **File da creare:** `common/blender/tools/mask_editor/__init__.py`
   * **File da modificare:** `common/blender/tools/__init__.py`, `common/__init__.py`
   * **Azioni:**
@@ -224,7 +225,7 @@ Obiettivo: completare il package `mask_editor` in `common` e registrarlo nei fil
 
 Obiettivo: spostare la logica specifica di HDRi Maker (Dome + ExaCoreAi rasterizer + `INPAINT_MASK`) in un `MaskHandler` dedicato, registrarlo via `hooks_common`, aggiornare i chiamanti ed eliminare il vecchio `draw_mask_ops.py`.
 
-- [ ] **Step 3.1: Creare `world/inpaint_tools/mask_handler.py`**
+- [x] **Step 3.1: Creare `world/inpaint_tools/mask_handler.py`**
   * **File da creare:** `world/inpaint_tools/mask_handler.py`
   * **Azioni:**
     1. Aggiungi `_TREE_DESC = 'InpaintDomeMaskHandler: strategia Mask Editor per immagini ambiente Dome, rasterizer ExaCoreAi e INPAINT_MASK.'`.
@@ -247,7 +248,7 @@ Obiettivo: spostare la logica specifica di HDRi Maker (Dome + ExaCoreAi rasteriz
          * Chiama `from ...editor.main_ui import refresh_interface; refresh_interface()`.
     3. Docstring in inglese, commenti inline in italiano.
 
-- [ ] **Step 3.2: Creare `hooks_common/mask_editor.py` e collegarlo in `hooks_common/__init__.py`**
+- [x] **Step 3.2: Creare `hooks_common/mask_editor.py` e collegarlo in `hooks_common/__init__.py`**
   * **File da creare:** `hooks_common/mask_editor.py`
   * **File da modificare:** `hooks_common/__init__.py`
   * **Azioni:**
@@ -259,7 +260,7 @@ Obiettivo: spostare la logica specifica di HDRi Maker (Dome + ExaCoreAi rasteriz
        * In `register_hooks_common()`, aggiungi `from .mask_editor import register; register()`.
        * In `unregister_hooks_common()`, aggiungi `from .mask_editor import unregister; unregister()` (in ordine inverso).
 
-- [ ] **Step 3.3: Aggiornare il chiamante in `world/dome_tools/dome_draw.py`**
+- [x] **Step 3.3: Aggiornare il chiamante in `world/dome_tools/dome_draw.py`**
   * **File da modificare:** `world/dome_tools/dome_draw.py`
   * **Azioni:**
     1. Trova il blocco in `draw_ground_menu`:
@@ -274,7 +275,7 @@ Obiettivo: spostare la logica specifica di HDRi Maker (Dome + ExaCoreAi rasteriz
        dm.target_object_name = obj.name
        ```
 
-- [ ] **Step 3.4: Rimuovere il vecchio `draw_mask_ops.py` e pulire `world/inpaint_tools/__init__.py`**
+- [x] **Step 3.4: Rimuovere il vecchio `draw_mask_ops.py` e pulire `world/inpaint_tools/__init__.py`**
   * **File da modificare:** `world/inpaint_tools/__init__.py`
   * **File da rimuovere:** `world/inpaint_tools/draw_mask_ops.py`
   * **Azioni:**
@@ -286,7 +287,7 @@ Obiettivo: spostare la logica specifica di HDRi Maker (Dome + ExaCoreAi rasteriz
 
 ## Sezione 4: Verifiche Finali
 
-- [ ] **Step 4.1: Verifica statica e assenza di riferimenti legacy**
+- [x] **Step 4.1: Verifica statica e assenza di riferimenti legacy**
   * **Comandi da eseguire dalla root di `hdri_maker_next`:**
     ```bash
     # 1. Compilazione Python su tutti i moduli toccati
