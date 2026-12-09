@@ -17,28 +17,44 @@
 #
 
 
-from .installation_validator import ServiceValidator
+from ..pure.installer.installation_validator import ServiceValidator
+from ..pure.paths import get_local_config_path
 import os
 import bpy
+
+
+# Cache di stato: evita di interrogare il disco ad ogni redraw delle Preferenze
+_status_cache = {}
+
+
+def invalidate_status_cache():
+    _status_cache.clear()
 
 
 class Draw:
     # Variabile di classe per mantenere lo stato del menu a tendina aperto/chiuso finché l'addon è attivo
     show_details_state = False
 
-    def __init__(self, extreme_addons_path):
+    def __init__(self, extreme_addons_path, op_prefix='exa'):
         """Initialize the Draw class with the path to the service configuration and the extreme addons' path.
         :param extreme_addons_path: The path to the extreme addons directory."""
 
-        self.local_config_path = os.path.join(os.path.dirname(__file__), "../local_config.json")
-        self.service_config_path = os.path.join(os.path.dirname(__file__), "../service_config.json")
+        self.op_prefix = op_prefix
+        self.local_config_path = get_local_config_path(extreme_addons_path)
+        self.service_config_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../service_config.json'))
 
-        installation_ok = ServiceValidator(extreme_addons_path).is_installed()
-        if installation_ok:
-            self.r_list = ServiceValidator(self.local_config_path).get_resource_lists()
+        if extreme_addons_path in _status_cache:
+            installation_ok, r_list = _status_cache[extreme_addons_path]
         else:
-            self.r_list = ServiceValidator(self.service_config_path).get_resource_lists()
+            installation_ok = ServiceValidator(extreme_addons_path).is_installed()
+            if installation_ok:
+                r_list = ServiceValidator(self.local_config_path).get_resource_lists()
+            else:
+                r_list = ServiceValidator(self.service_config_path).get_resource_lists()
+            _status_cache[extreme_addons_path] = (installation_ok, r_list)
 
+        self.installation_ok = installation_ok
+        self.r_list = r_list
         self.extreme_addons_path = extreme_addons_path
 
     def draw_requirement_files(self, layout, context=None, use_box=False):
@@ -52,7 +68,7 @@ class Draw:
             icon = 'DISCLOSURE_TRI_DOWN' if Draw.show_details_state else 'DISCLOSURE_TRI_RIGHT'
 
             # Creiamo un pulsante toggle pulito per gestire l'espansione senza registrazioni dinamiche illegali
-            op = row.operator("exa.toggle_details", text="Installed Packages & Dependencies", icon=icon, emboss=False)
+            op = row.operator(f'{self.op_prefix}.toggle_details', text="Installed Packages & Dependencies", icon=icon, emboss=False)
 
             if not Draw.show_details_state:
                 return
@@ -84,26 +100,26 @@ class Draw:
         """Draws the AI Core interface with inline progress bar and collapsible details."""
 
         col = layout.column(align=True)
-        from ..icons.interfaceicons import get_icon
+        from .icons.interfaceicons import get_icon
         col.label(text="Exa AI Core Engine", icon_value=get_icon('exa_logo'))
         col.separator()
 
         wm = context.window_manager
-        is_installing = getattr(wm, "exa_install_running", False)
+        is_installing = getattr(wm, f'{self.op_prefix}_exa_install_running', False)
 
         if is_installing:
             box_progress = col.box()
             box_progress.label(text="Installing Exa AI Core...", icon='PACKAGE')
 
-            msg = getattr(wm, "exa_install_msg", "")
+            msg = getattr(wm, f'{self.op_prefix}_exa_install_msg', "")
             if msg:
                 box_progress.label(text=msg, icon='INFO')
 
-            if hasattr(wm, "exa_install_progress"):
-                box_progress.prop(wm, "exa_install_progress", text="Progress", slider=True)
+            if hasattr(wm, f'{self.op_prefix}_exa_install_progress'):
+                box_progress.prop(wm, f'{self.op_prefix}_exa_install_progress', text="Progress", slider=True)
             col.separator()
 
-        service_ok = ServiceValidator(base_path=self.extreme_addons_path).is_installed()
+        service_ok = self.installation_ok
         if not service_ok:
             box = col.box()
             box.alert = True
@@ -126,12 +142,12 @@ class Draw:
         else:
             text = "Install Exa AI Core"
 
-        ops = row.operator("exa.install_microservice", text=text, icon='DOWNLOAD')
+        ops = row.operator(f'{self.op_prefix}.install_microservice', text=text, icon='DOWNLOAD')
         ops.install_path = self.extreme_addons_path
         ops.options = 'INSTALL'
 
         if service_ok:
-            ops = row.operator("exa.install_microservice", text="Uninstall Exa AI Core", icon='TRASH')
+            ops = row.operator(f'{self.op_prefix}.install_microservice', text="Uninstall Exa AI Core", icon='TRASH')
             ops.install_path = self.extreme_addons_path
             ops.options = 'UNINSTALL'
 

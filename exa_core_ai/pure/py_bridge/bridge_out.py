@@ -15,11 +15,25 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
+import os
 import pickle
 import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from .core_process import CoreProcess
+
+
+def _read_exact(stream, n):
+    """Read exactly n bytes from a binary stream, or b'' on EOF."""
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            return b""
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 class Bridge:
@@ -30,15 +44,18 @@ class Bridge:
     length header. It supports both synchronous and asynchronous execution modes.
     """
 
-    def __init__(self, python_executable, bridge_in_path, payload_dir):
+    def __init__(self, python_executable, bridge_in_path, payload_dirs):
         """Initialize the Bridge with the worker process configuration.
 
         Args:
             python_executable (str): Path to the isolated Python interpreter executable.
             bridge_in_path (str): Path to the worker entry-point script (bridge_in).
-            payload_dir (str): Directory containing the AI modules to be loaded by the worker.
+            payload_dirs (str | list[str]): Directory (or directories) containing
+                the AI modules to be loaded by the worker.
         """
-        self.payload_dir = payload_dir
+        if isinstance(payload_dirs, str):
+            payload_dirs = [payload_dirs]
+        self.payload_dirs = [os.path.abspath(p) for p in (payload_dirs or [])]
         self._core = CoreProcess(python_executable, bridge_in_path)
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1)
@@ -69,13 +86,16 @@ class Bridge:
             process.stdin.write(header + serialized_request)
             process.stdin.flush()
 
-            # Read the response length header
-            raw_len = process.stdout.read(4)
+            # Read the response length header (read_exact: su pipe read(n)
+            # può restituire meno byte, troncando la risposta)
+            raw_len = _read_exact(process.stdout, 4)
             if not raw_len:
                 raise RuntimeError("Connection closed unexpectedly.")
 
             response_length = struct.unpack('>I', raw_len)[0]
-            response_bytes = process.stdout.read(response_length)
+            response_bytes = _read_exact(process.stdout, response_length)
+            if len(response_bytes) < response_length:
+                raise RuntimeError("Connection closed unexpectedly (partial response).")
             response = pickle.loads(response_bytes)
 
             # Raise an error if the worker reported a failure
@@ -117,7 +137,7 @@ class Bridge:
         """
         req = {
             "action": "run_function",
-            "sys_path": self.payload_dir,
+            "sys_paths": self.payload_dirs,
             "module": module,
             "function": function,
             "args": args or (),
@@ -140,7 +160,7 @@ class Bridge:
         """
         req = {
             "action": "instantiate",
-            "sys_path": self.payload_dir,
+            "sys_paths": self.payload_dirs,
             "module": module,
             "class_name": class_name,
             "args": args or (),
@@ -163,7 +183,7 @@ class Bridge:
         """
         req = {
             "action": "call_method",
-            "sys_path": self.payload_dir,
+            "sys_paths": self.payload_dirs,
             "instance_id": instance_id,
             "method": method,
             "args": args or (),
@@ -183,7 +203,7 @@ class Bridge:
         """
         req = {
             "action": "free_instance",
-            "sys_path": self.payload_dir,
+            "sys_paths": self.payload_dirs,
             "instance_id": instance_id
         }
         return self.execute(req, sync)

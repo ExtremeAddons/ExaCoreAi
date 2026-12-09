@@ -30,7 +30,7 @@ class ConfigReader:
     def __init__(self, base_path):
         self.cancel_event = None
         self.base_path = base_path
-        self.config_path = os.path.join(os.path.dirname(__file__), "../service_config.json")
+        self.config_path = os.path.join(os.path.dirname(__file__), "../../service_config.json")
         self.local_config = self._read_local_config()
         self.manifest = self._fetch_remote_manifest(self.local_config.get("manifest_url"))
 

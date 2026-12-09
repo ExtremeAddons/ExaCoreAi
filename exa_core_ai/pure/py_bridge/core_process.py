@@ -16,6 +16,7 @@
 #   Copyright 2019-2026(C) Andrea Donati
 
 
+import hashlib
 import os
 import subprocess
 import threading
@@ -29,6 +30,17 @@ import importlib
 
 active_instances = {}
 
+def read_exact(stream, n):
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            return b""
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
 def resolve_target(module_name, target_path):
     mod = importlib.import_module(module_name)
     target = mod
@@ -37,22 +49,31 @@ def resolve_target(module_name, target_path):
     return target
 
 def main():
+    # Protezione del protocollo binario: stdout resta riservato alle risposte,
+    # qualunque print() nei worker finisce su stderr (file di log).
+    ipc_out = sys.stdout.buffer
+    sys.stdout = sys.stderr
+
     while True:
         try:
-            raw_len = sys.stdin.buffer.read(4)
+            raw_len = read_exact(sys.stdin.buffer, 4)
             if not raw_len:
                 break
             length = struct.unpack(">I", raw_len)[0]
-            payload_data = sys.stdin.buffer.read(length)
+            payload_data = read_exact(sys.stdin.buffer, length)
             if not payload_data:
                 break
-            
+
             payload = pickle.loads(payload_data)
-            addon_path = payload.get("sys_path")
-            
-            if addon_path and addon_path not in sys.path:
-                sys.path.insert(0, addon_path)
-            
+            sys_paths = list(payload.get("sys_paths") or [])
+            legacy_sys_path = payload.get("sys_path")
+            if legacy_sys_path and legacy_sys_path not in sys_paths:
+                sys_paths.append(legacy_sys_path)
+
+            for addon_path in sys_paths:
+                if addon_path and addon_path not in sys.path:
+                    sys.path.insert(0, addon_path)
+
             action = payload.get("action", "run_function")
             
             if action == "run_function":
@@ -82,8 +103,8 @@ def main():
             response = {"success": False, "error": str(e), "trace": traceback.format_exc()}
         
         resp_data = pickle.dumps(response)
-        sys.stdout.buffer.write(struct.pack(">I", len(resp_data)) + resp_data)
-        sys.stdout.flush()
+        ipc_out.write(struct.pack(">I", len(resp_data)) + resp_data)
+        ipc_out.flush()
 
 if __name__ == "__main__":
     main()
@@ -95,16 +116,27 @@ class CoreProcess:
         self.install_path = install_path
         self.daemon_script_path = install_path
         self.process = None
+        self._stderr_file = None
         self.lock = threading.Lock()
         atexit.register(self.close)
 
     def _ensure_daemon_script(self):
-        if not os.path.exists(self.daemon_script_path):
-            parent = os.path.dirname(self.daemon_script_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(self.daemon_script_path, "w", encoding="utf8") as f:
-                f.write(DAEMON_CODE)
+        """Riscrive lo script del daemon se assente o cambiato rispetto a DAEMON_CODE."""
+        parent = os.path.dirname(self.daemon_script_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+        expected_hash = hashlib.sha256(DAEMON_CODE.encode("utf8")).hexdigest()
+        try:
+            with open(self.daemon_script_path, "r", encoding="utf8") as f:
+                existing_hash = hashlib.sha256(f.read().encode("utf8")).hexdigest()
+            if existing_hash == expected_hash:
+                return
+        except (OSError, UnicodeDecodeError):
+            pass
+
+        with open(self.daemon_script_path, "w", encoding="utf8") as f:
+            f.write(DAEMON_CODE)
 
     def start(self):
         with self.lock:
@@ -114,8 +146,15 @@ class CoreProcess:
 
             self._ensure_daemon_script()
 
-            # Senza bufsize=0 gli stream sono buffered: read(n) restituisce esattamente n byte
-            # (con uno stream raw su pipe read(n) può restituire meno, troncando la risposta)
+            # stderr su file di log: con PIPE nessuno lo drena e il processo
+            # va in deadlock appena il buffer (64KB) si riempie.
+            logs_dir = os.path.join(os.path.dirname(self.daemon_script_path), "logs")
+            os.makedirs(logs_dir, exist_ok=True)
+            if self._stderr_file is None:
+                self._stderr_file = open(
+                    os.path.join(logs_dir, "bridge_stderr.log"), "a", encoding="utf8"
+                )
+
             self.process = subprocess.Popen(
                 [
                     self.python_executable,
@@ -123,7 +162,7 @@ class CoreProcess:
                 ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE
+                stderr=self._stderr_file
             )
             return self.process
 
@@ -134,3 +173,9 @@ class CoreProcess:
                     self.process.terminate()
                     self.process.wait()
                 self.process = None
+            if self._stderr_file is not None:
+                try:
+                    self._stderr_file.close()
+                except OSError:
+                    pass
+                self._stderr_file = None

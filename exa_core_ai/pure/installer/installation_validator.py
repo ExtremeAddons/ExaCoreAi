@@ -32,7 +32,7 @@ class ServiceValidator:
         if os.path.isfile(base_path):
             self.config_path = base_path
         else:
-            self.config_path = os.path.join(os.path.dirname(__file__), "../service_config.json")
+            self.config_path = os.path.join(os.path.dirname(__file__), "../../service_config.json")
 
     def get_resource_lists(self) -> dict:
         """

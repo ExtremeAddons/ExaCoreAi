@@ -14,40 +14,28 @@
 #    Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
-import os
+# Adattatore ExaCoreAi: `pure/` (zero bpy) + `blender/` (tutto il codice bpy).
+# NIENTE import di bpy a livello top-level: solo export lazy PEP 562.
 
-import bpy
+from typing import TYPE_CHECKING
 
-from .py_bridge import set_payload_dir
-from .icons import register_custom_icons, unregister_custom_icons
-from .installer.bl_draw import EXAAICORE_OT_toggle_details
-from .installer.bl_ops_installer import EXAAICORE_OT_installer
-
-
-installer_classes = [
-    EXAAICORE_OT_installer,
-    EXAAICORE_OT_toggle_details
-]
-
-def register_ai_exa_core():
-
-    for cls in installer_classes:
-        bpy.utils.register_class(cls)
-
-    register_custom_icons()
-
-    addon_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    tasks_dir = os.path.join(addon_root, "exa_tasks")
-    set_payload_dir(tasks_dir)
+if TYPE_CHECKING:
+    from . import pure
+    from . import blender
+    from .blender import register_ai_exa_core, unregister_ai_exa_core
 
 
-def unregister_ai_exa_core():
-
-    from .py_bridge import bridge
-    if bridge is not None:
-        bridge.close() # Chiude l'eventuale python isolato come demone se è stato avviato
-
-    for cls in installer_classes:
-        bpy.utils.unregister_class(cls)
-
-    unregister_custom_icons()
+def __getattr__(name):
+    if name == 'pure':
+        from . import pure
+        return pure
+    if name == 'blender':
+        from . import blender
+        return blender
+    if name == 'register_ai_exa_core':
+        from .blender import register_ai_exa_core
+        return register_ai_exa_core
+    if name == 'unregister_ai_exa_core':
+        from .blender import unregister_ai_exa_core
+        return unregister_ai_exa_core
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

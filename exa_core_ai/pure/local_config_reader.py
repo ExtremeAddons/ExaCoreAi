@@ -27,16 +27,28 @@ class LocalConfigReader:
     """
 
     def __init__(self, config_path=None):
-        if config_path is None:
-            current_dir = os.path.dirname(os.path.abspath(__file__))
-            # Trovandosi nella stessa cartella non serve risalire
-            self.config_path = os.path.abspath(os.path.join(current_dir, "local_config.json"))
-        else:
-            self.config_path = os.path.abspath(config_path)
+        self._explicit_path = os.path.abspath(config_path) if config_path else None
+
+    @property
+    def config_path(self) -> str:
+        """Percorso del file di configurazione.
+
+        Se non esplicitato, viene risolto dalla directory dati condivisa
+        (ExtremeAddons/ExaCoreAi/local_config.json); solleva RuntimeError se
+        set_data_dir() non e mai stato chiamato.
+        """
+        if self._explicit_path is not None:
+            return self._explicit_path
+        from .paths import get_local_config_path
+        return get_local_config_path()
 
     def is_available(self) -> bool:
         """Verifica se il file di configurazione locale esiste sul disco."""
-        return os.path.isfile(self.config_path)
+        try:
+            return os.path.isfile(self.config_path)
+        except RuntimeError:
+            # Directory dati non configurata: nessuna config disponibile.
+            return False
 
     def _load_data(self) -> dict:
         if not self.is_available():

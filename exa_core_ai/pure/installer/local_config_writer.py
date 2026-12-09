@@ -75,8 +75,8 @@ class LocalConfigWriter:
             elif job_type == "asset":
                 config_data["assets"][name] = os.path.abspath(target_path)
 
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        config_path = os.path.abspath(os.path.join(current_dir, "..", "local_config.json"))
+        os.makedirs(global_target_dir, exist_ok=True)
+        config_path = os.path.join(global_target_dir, "local_config.json")
 
         with open(config_path, "w", encoding="utf8") as f:
             json.dump(config_data, f, indent=4)

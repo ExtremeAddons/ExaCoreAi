@@ -22,8 +22,9 @@ import queue
 import shutil
 
 import bpy
-from .orchestrator import Orchestrator
-from .bl_draw import Draw
+from ..pure.installer.orchestrator import Orchestrator
+from ..pure.py_bridge import close_all_bridges
+from .bl_draw import Draw, invalidate_status_cache
 
 
 class EXAAICORE_OT_installer(bpy.types.Operator):
@@ -62,32 +63,20 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
     orchestrator = None
     _cached_config = None
 
-    def invoke(self, context, event):
-        bpy.types.WindowManager.exa_install_running = bpy.props.BoolProperty(
-            name="Is Running",
-            default=False
-        )
-        bpy.types.WindowManager.exa_install_progress = bpy.props.FloatProperty(
-            name="Progress",
-            default=0.0,
-            min=0.0,
-            max=100.0,
-            subtype='PERCENTAGE'
-        )
-        bpy.types.WindowManager.exa_install_msg = bpy.props.StringProperty(
-            name="Message",
-            default=""
-        )
+    def _prop(self, suffix):
+        """Nome della proprietà WindowManager prefissata con l'op_prefix del bl_idname."""
+        return f'{self.bl_idname.rsplit(".", 1)[0]}_exa_install_{suffix}'
 
+    def invoke(self, context, event):
         self._load_config()
         self.confirm = 'NO'
         return context.window_manager.invoke_props_dialog(self, width=450)
 
     def _cleanup_wm_props(self, context):
         wm = context.window_manager
-        wm.exa_install_running = False
-        wm.exa_install_progress = 0.0
-        wm.exa_install_msg = ""
+        setattr(wm, self._prop('running'), False)
+        setattr(wm, self._prop('progress'), 0.0)
+        setattr(wm, self._prop('msg'), "")
 
     def _load_config(self):
         if self._cached_config is not None:
@@ -162,9 +151,9 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
         self.orchestrator.start_installation_async()
 
         wm = context.window_manager
-        wm.exa_install_running = True
-        wm.exa_install_progress = 0.0
-        wm.exa_install_msg = "Starting installation..."
+        setattr(wm, self._prop('running'), True)
+        setattr(wm, self._prop('progress'), 0.0)
+        setattr(wm, self._prop('msg'), "Starting installation...")
 
         self._timer = wm.event_timer_add(0.1, window=context.window)
         wm.modal_handler_add(self)
@@ -187,10 +176,11 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
                         status, message, progress = self.orchestrator.message_queue.get_nowait()
 
                         wm = context.window_manager
-                        wm.exa_install_progress = float(progress) * 100.0
-                        wm.exa_install_msg = message
+                        setattr(wm, self._prop('progress'), float(progress) * 100.0)
+                        setattr(wm, self._prop('msg'), message)
 
                         if status == "FINISHED":
+                            invalidate_status_cache()
                             self._cleanup(context)
                             self.report({'INFO'}, message)
                             return {'FINISHED'}
@@ -229,12 +219,16 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
 
         if os.path.exists(target_dir):
             try:
+                # Chiude il processo isolato PRIMA della rimozione (evita PermissionError su Windows)
+                close_all_bridges()
                 shutil.rmtree(target_dir)
                 self.report({'INFO'}, "ExaCoreAi engine removed successfully.")
             except Exception as error:
                 self.report({'ERROR'}, f"Failed to remove folder: {error}")
+                invalidate_status_cache()
                 self._cleanup_wm_props(context)
                 return {'CANCELLED'}
 
+        invalidate_status_cache()
         self._cleanup_wm_props(context)
         return {'FINISHED'}

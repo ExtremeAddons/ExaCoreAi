@@ -20,29 +20,39 @@
 import os
 
 from .bridge_out import Bridge
-from .bridge_out import Bridge
 from ..local_config_reader import LocalConfigReader
 
 _instances = {}
-_default_payload_dir = None
+_default_payload_dirs = []
+
+
+def _normalize_payload_dirs(payload_dirs):
+    if isinstance(payload_dirs, str):
+        payload_dirs = [payload_dirs]
+    return [os.path.abspath(p) for p in (payload_dirs or [])]
+
+
+def set_payload_dirs(payload_dirs):
+    """Imposta le cartelle task degli addon ospiti (lista di path assoluti)."""
+    global _default_payload_dirs
+    _default_payload_dirs = _normalize_payload_dirs(payload_dirs)
+    for instance in _instances.values():
+        instance.payload_dirs = list(_default_payload_dirs)
 
 
 def set_payload_dir(payload_dir):
-    """Imposta la cartella dei task dell'addon ospite."""
-    global _default_payload_dir
-    _default_payload_dir = os.path.abspath(payload_dir)
-    for instance in _instances.values():
-        instance.payload_dir = _default_payload_dir
+    """Compat: imposta una singola cartella task dell'addon ospite."""
+    set_payload_dirs([payload_dir])
 
 
-def get_bridge(runtime_name="python", payload_dir=None):
+def get_bridge(runtime_name="python", payload_dirs=None):
     """Restituisce o inizializza il bridge per il runtime richiesto."""
-    target_payload = os.path.abspath(payload_dir) if payload_dir else _default_payload_dir
+    target_payload = _normalize_payload_dirs(payload_dirs) or list(_default_payload_dirs)
 
     if runtime_name in _instances:
         instance = _instances[runtime_name]
         if target_payload:
-            instance.payload_dir = target_payload
+            instance.payload_dirs = list(target_payload)
         return instance
 
     reader = LocalConfigReader()
@@ -58,6 +68,16 @@ def get_bridge(runtime_name="python", payload_dir=None):
     except KeyError as error:
         print(f"Errore configurazione Bridge: {error}")
         return None
+
+
+def close_all_bridges():
+    """Chiude tutti i bridge avviati senza mai sollevare eccezioni."""
+    for instance in list(_instances.values()):
+        try:
+            instance.close()
+        except Exception:
+            pass
+    _instances.clear()
 
 
 class _LazyBridge:
