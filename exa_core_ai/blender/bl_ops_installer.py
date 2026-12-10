@@ -17,9 +17,11 @@
 #
 
 import json
+import math
 import os
 import queue
 import shutil
+import time
 
 import bpy
 from ..pure.installer.orchestrator import Orchestrator
@@ -75,6 +77,7 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
         specs = (
             ('running', lambda: bpy.props.BoolProperty(name="Is Running", default=False)),
             ('progress', lambda: bpy.props.FloatProperty(name="Progress", default=0.0, min=0.0, max=100.0, subtype='PERCENTAGE')),
+            ('indeterminate', lambda: bpy.props.BoolProperty(name="Indeterminate Progress", default=False)),
             ('msg', lambda: bpy.props.StringProperty(name="Message", default="")),
             ('detail', lambda: bpy.props.StringProperty(name="Download Detail", default="")),
         )
@@ -90,7 +93,7 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
 
     def _cleanup_wm_props(self, context):
         wm = context.window_manager
-        for suffix, value in (('running', False), ('progress', 0.0), ('msg', ""), ('detail', "")):
+        for suffix, value in (('running', False), ('progress', 0.0), ('indeterminate', False), ('msg', ""), ('detail', "")):
             prop_name = self._prop(suffix)
             if hasattr(wm, prop_name):
                 setattr(wm, prop_name, value)
@@ -174,6 +177,7 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
 
         self.orchestrator = Orchestrator(base_path)
         self.orchestrator.start_installation_async()
+        self._indeterminate = False
 
         self._timer = wm.event_timer_add(0.1, window=context.window)
         wm.modal_handler_add(self)
@@ -198,9 +202,12 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
                         detail = item[3] if len(item) > 3 else ""
 
                         wm = context.window_manager
-                        setattr(wm, self._prop('progress'), float(progress) * 100.0)
+                        # -1.0 = attività a tempo sconosciuto: barra indeterminata (oscillante)
+                        self._indeterminate = progress < 0.0
                         setattr(wm, self._prop('msg'), message)
                         setattr(wm, self._prop('detail'), detail)
+                        if not self._indeterminate:
+                            setattr(wm, self._prop('progress'), float(progress) * 100.0)
 
                         if status == "FINISHED":
                             invalidate_status_cache()
@@ -220,6 +227,12 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
 
                 except queue.Empty:
                     pass
+
+            if getattr(self, "_indeterminate", False):
+                # Animazione della barra indeterminata (il timer 0.1s pilota i redraw)
+                wm = context.window_manager
+                oscillation = 50.0 + 45.0 * math.sin(time.monotonic() * 3.0)
+                setattr(wm, self._prop('progress'), oscillation)
 
             if context.area:
                 context.area.tag_redraw()

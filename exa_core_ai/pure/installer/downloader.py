@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from collections import deque
 
-from ..size_format import bytes_to_human, speed_to_human
+from ..size_format import speed_to_human
 
 
 class ResourceDownloader:
@@ -37,15 +37,12 @@ class ResourceDownloader:
             value = value[7:]
         return value.lower() or None
 
-    def __init__(self, plan, cancel_event=None, message_queue=None, base_progress=0.05, max_progress=0.70):
+    def __init__(self, plan, cancel_event=None, message_queue=None):
         self.plan = plan
         self.cancel_event = cancel_event
         self.message_queue = message_queue
-        self.base_progress = base_progress
-        self.progress_range = max_progress - base_progress
 
-        # Contatori per l'UI: totale atteso, scaricato fin ora e finestra mobile per la velocità
-        self._expected_bytes = 0
+        # Contatori per l'UI: scaricato fin ora (per file) e finestra mobile per la velocità
         self._downloaded_bytes = 0
         self._speed_samples = deque()
 
@@ -53,8 +50,7 @@ class ResourceDownloader:
         if self.cancel_event and self.cancel_event.is_set():
             raise RuntimeError("Operation cancelled.")
 
-    def _reset_job_counters(self, expected_bytes):
-        self._expected_bytes = max(0, int(expected_bytes or 0))
+    def _reset_file_counters(self):
         self._downloaded_bytes = 0
         self._speed_samples.clear()
 
@@ -76,12 +72,8 @@ class ResourceDownloader:
         return max(0.0, (last_bytes - first_bytes) / elapsed)
 
     def _build_detail(self):
-        if self._expected_bytes > 0:
-            base = f"{bytes_to_human(self._downloaded_bytes)} / {bytes_to_human(self._expected_bytes)}"
-        else:
-            base = bytes_to_human(self._downloaded_bytes)
-        speed_text = speed_to_human(self._current_speed())
-        return f"{base} · {speed_text}" if speed_text else base
+        # Solo la velocità: niente contatori MB totali (best practice: evitare lo shock dei GB)
+        return speed_to_human(self._current_speed())
 
     def _probe_file_size(self, url):
         try:
@@ -102,8 +94,6 @@ class ResourceDownloader:
         if total_jobs == 0:
             return
 
-        job_weight = self.progress_range / total_jobs
-
         for index, job in enumerate(jobs):
             self._check_cancel()
 
@@ -123,18 +113,16 @@ class ResourceDownloader:
             if not os.path.exists(parent_dir):
                 os.makedirs(parent_dir, exist_ok=True)
 
-            current_job_base = self.base_progress + (index * job_weight)
-
             parts = job.get("parts")
             if parts:
-                self._download_multipart(parts, target_path, name, current_job_base, job_weight)
+                self._download_multipart(parts, target_path, name, index + 1, total_jobs)
                 continue
 
             try:
                 hasher = hashlib.sha256()
 
                 file_size = self._probe_file_size(url)
-                self._reset_job_counters(file_size)
+                self._reset_file_counters()
 
                 downloaded_bytes = 0
 
@@ -151,20 +139,17 @@ class ResourceDownloader:
                         self._accumulate_download(len(chunk))
 
                         if self.message_queue:
-                            if file_size > 0:
-                                chunk_progress = (downloaded_bytes / file_size) * job_weight
-                            else:
-                                chunk_progress = job_weight * 0.5
-
-                            total_p = current_job_base + chunk_progress
-                            self.message_queue.put(("RUNNING", f"Downloading {name}", total_p, self._build_detail()))
+                            # Barra per-pacchetto (0→1); -1.0 = indeterminata se la dimensione è sconosciuta
+                            progress = (downloaded_bytes / file_size) if file_size > 0 else -1.0
+                            message = f"Downloading {name} ({index + 1}/{total_jobs})"
+                            self.message_queue.put(("RUNNING", message, progress, self._build_detail()))
 
                 calculated_sha = hasher.hexdigest()
                 if expected_sha and calculated_sha != expected_sha:
                     raise ValueError(f"Controllo integrita fallito per la risorsa {name}")
 
                 if self.message_queue:
-                    self.message_queue.put(("RUNNING", f"Downloaded {name}", current_job_base + job_weight))
+                    self.message_queue.put(("RUNNING", f"Downloaded {name} ({index + 1}/{total_jobs})", 1.0))
 
             except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as error:
                 self._check_cancel()
@@ -173,7 +158,7 @@ class ResourceDownloader:
                 self._check_cancel()
                 raise RuntimeError(f"Errore di scrittura su disco per {name}: {error}")
 
-    def _download_multipart(self, parts, target_dir, name, current_job_base, job_weight):
+    def _download_multipart(self, parts, target_dir, name, job_index, total_jobs):
         os.makedirs(target_dir, exist_ok=True)
 
         archive_path = os.path.join(target_dir, f"{name}.archive")
@@ -181,12 +166,11 @@ class ResourceDownloader:
             os.remove(archive_path)
 
         total_parts = len(parts)
-        part_weight = job_weight / total_parts
         current_part_tmp = None
 
-        # Pre-probe delle dimensioni per mostrare il totale completo dell'asset (tutte le parti)
+        # Pre-probe delle dimensioni per la barra per-file; 0 = indeterminata
         part_sizes = [self._probe_file_size(part.get("url")) for part in parts]
-        self._reset_job_counters(sum(part_sizes))
+        self._reset_file_counters()
 
         try:
             with open(archive_path, "wb") as archive_out:
@@ -196,7 +180,6 @@ class ResourceDownloader:
                     url = part.get("url")
                     expected_sha = self._normalize_sha(part.get("sha256"))
                     current_part_tmp = os.path.join(target_dir, f"{name}.part{p_idx:02d}")
-                    part_base = current_job_base + p_idx * part_weight
 
                     file_size = part_sizes[p_idx]
 
@@ -215,11 +198,9 @@ class ResourceDownloader:
                             self._accumulate_download(len(chunk))
 
                             if self.message_queue:
-                                ratio = (downloaded_bytes / file_size) if file_size > 0 else 0.5
-                                self.message_queue.put(
-                                    ("RUNNING", f"Downloading {name} ({p_idx + 1}/{total_parts})",
-                                     part_base + ratio * part_weight, self._build_detail())
-                                )
+                                progress = (downloaded_bytes / file_size) if file_size > 0 else -1.0
+                                message = f"Downloading {name} · part {p_idx + 1}/{total_parts} ({job_index}/{total_jobs})"
+                                self.message_queue.put(("RUNNING", message, progress, self._build_detail()))
 
                     if expected_sha and hasher.hexdigest() != expected_sha:
                         raise ValueError(f"Controllo integrita fallito per la risorsa {name} (parte {p_idx + 1}/{total_parts})")
@@ -236,7 +217,7 @@ class ResourceDownloader:
                     current_part_tmp = None
 
             if self.message_queue:
-                self.message_queue.put(("RUNNING", f"Downloaded {name}", current_job_base + job_weight))
+                self.message_queue.put(("RUNNING", f"Downloaded {name} ({job_index}/{total_jobs})", 1.0))
 
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as error:
             self._check_cancel()

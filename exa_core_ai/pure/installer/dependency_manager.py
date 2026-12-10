@@ -95,22 +95,14 @@ class DependencyManager:
     monitoring cancellation and reporting live progress to the UI queue.
     """
 
-    def __init__(
-        self,
-        plan,
-        cancel_event=None,
-        message_queue=None,
-        base_progress=0.85,
-        max_progress=0.98
-    ):
+    def __init__(self, plan, cancel_event=None, message_queue=None):
         self.plan = plan
         self.cancel_event = cancel_event
         self.message_queue = message_queue
-        self.base_progress = base_progress
-        self.max_progress = max_progress
         self.hardware_profile = ProGraphicScanner.get_system_profile()
 
-    def _emit(self, message, progress):
+    def _emit(self, message, progress=0.0):
+        # Progresso = dipendenze completate su totale: monotono crescente, mai indietro
         if self.message_queue:
             self.message_queue.put(("RUNNING", message, progress))
 
@@ -159,7 +151,6 @@ class DependencyManager:
             return
 
         completed_deps = 0
-        progress_span = self.max_progress - self.base_progress
 
         # Dictionary to store resolved dependency names per runtime,
         # so LocalConfigWriter can record what was actually installed.
@@ -203,7 +194,7 @@ class DependencyManager:
                 self._check_cancel()
 
                 current_step = completed_deps + 1
-                step_progress = self.base_progress + (completed_deps / total_deps) * progress_span
+                step_progress = completed_deps / total_deps
                 self._emit(f"[{current_step}/{total_deps}] Preparing {dep}...", step_progress)
 
                 resolved_deps, extra_args = self._resolve_single_dependency(dep)
@@ -244,8 +235,7 @@ class DependencyManager:
                 installed_dependencies.extend(resolved_deps)
 
                 completed_deps += 1
-                done_progress = self.base_progress + (completed_deps / total_deps) * progress_span
-                self._emit(f"[{completed_deps}/{total_deps}] Installed {dep}", done_progress)
+                self._emit(f"[{completed_deps}/{total_deps}] Installed {dep}", completed_deps / total_deps)
 
             # Store resolved dependencies for this runtime in the plan
             resolved_dependencies_map[runtime_name] = installed_dependencies

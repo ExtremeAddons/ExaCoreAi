@@ -44,7 +44,8 @@ class Orchestrator:
 
     def _run_pipeline(self):
         try:
-            self.message_queue.put(("RUNNING", "Reading configuration...", 0.02))
+            # -1.0 = barra indeterminata (attività a tempo sconosciuto); la UI oscilla
+            self.message_queue.put(("RUNNING", "Reading configuration...", -1.0))
 
             if self._cancel_event.is_set(): return
 
@@ -54,37 +55,30 @@ class Orchestrator:
                 self.message_queue.put(("FINISHED", "No work to execute.", 1.0))
                 return
 
-            self.message_queue.put(("RUNNING", "Starting downloads...", 0.05))
+            self.message_queue.put(("RUNNING", "Starting downloads...", -1.0))
 
             # Passa self.message_queue al Downloader in modo che possa parlare con l'interfaccia
             downloader = ResourceDownloader(
                 plan,
                 cancel_event=self._cancel_event,
-                message_queue=self.message_queue,
-                base_progress=0.05,
-                max_progress=0.70
+                message_queue=self.message_queue
             )
             downloader.execute_downloads()
 
             if self._cancel_event.is_set(): return
 
-            self.message_queue.put(("RUNNING", "Extracting archives...", 0.70))
+            self.message_queue.put(("RUNNING", "Extracting archives...", -1.0))
             extractor = ResourceExtractor(plan, self._cancel_event)
             extractor.execute_extractions()
 
             if self._cancel_event.is_set(): return
 
-            # self.message_queue.put(("RUNNING", "Installing dependencies...", 0.85))
-            # manager = DependencyManager(plan, self._cancel_event)
-            # manager.execute_installations()
-
-            self.message_queue.put(("RUNNING", "Installing dependencies...", 0.85))
+            # La fase parte da 0 e avanza monotona: un passo per dipendenza completata
+            self.message_queue.put(("RUNNING", "Installing dependencies...", 0.0))
             manager = DependencyManager(
                 plan,
                 cancel_event=self._cancel_event,
-                message_queue=self.message_queue,
-                base_progress=0.85,
-                max_progress=0.98
+                message_queue=self.message_queue
             )
             manager.execute_installations()
 
