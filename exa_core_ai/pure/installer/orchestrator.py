@@ -16,6 +16,7 @@
 #   Copyright 2019-2026(C) Andrea Donati
 
 
+import os
 import queue
 import threading
 
@@ -96,4 +97,14 @@ class Orchestrator:
             self.message_queue.put(("FINISHED", "Installation completed successfully!", 1.0))
 
         except Exception as error:
+            # Self-repair: also on failure, register on local_config.json what actually
+            # exists on disk (assets downloaded before the failure) without any download.
+            try:
+                from .local_config_writer import LocalConfigWriter
+                target_dir = os.path.join(self.base_path, "ExaCoreAi")
+                if os.path.isdir(target_dir):
+                    LocalConfigWriter.resync_from_disk(target_dir)
+            except Exception:
+                # The resync must never mask the original installation error
+                pass
             self.message_queue.put(("ERROR", str(error), 0.0))

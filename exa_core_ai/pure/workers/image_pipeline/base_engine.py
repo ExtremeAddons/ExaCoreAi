@@ -15,7 +15,7 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
-_TREE_DESC = "BaseAIEngine: interfaccia astratta dei modelli AI (native_size + infer su buffer uint8)."
+_TREE_DESC = "BaseAIEngine: interfaccia astratta dei modelli AI (native_size + infer su buffer uint8 + auto-detect)."
 
 
 from abc import ABC, abstractmethod
@@ -23,6 +23,11 @@ from abc import ABC, abstractmethod
 
 class BaseAIEngine(ABC):
     """Contratto comune a tutti i modelli AI usati dalla pipeline (zero bpy)."""
+
+    @classmethod
+    def can_handle(cls, model_path):
+        """Restituisce True se questo engine e in grado di caricare model_path."""
+        return False
 
     @property
     @abstractmethod

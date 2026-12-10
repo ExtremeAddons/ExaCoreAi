@@ -17,6 +17,8 @@
 
 _TREE_DESC = "LamaInpainter (BaseAIEngine): wrapper ONNX Runtime del modello LaMa per l'inpainting delle zone mascherate."
 
+import os
+
 import onnxruntime as ort
 import numpy as np
 from PIL import Image
@@ -51,7 +53,12 @@ class LamaInpainter(BaseAIEngine):
         'CPUExecutionProvider'
     ]
 
-    def __init__(self, model_path, provider=None):
+    @classmethod
+    def can_handle(cls, model_path):
+        """Restituisce True se il modello e' un file .onnx singolo."""
+        return os.path.isfile(model_path) and model_path.lower().endswith('.onnx')
+
+    def __init__(self, model_path, provider=None, config=None):
         """Initialize the inpainter and load the ONNX model.
 
         Args:
@@ -61,7 +68,9 @@ class LamaInpainter(BaseAIEngine):
                 the best available provider is auto-detected from
                 ``ort.get_available_providers()`` following
                 ``PREFERRED_PROVIDERS`` priority.
+            config (dict | None): configurazione opzionale (es. da model_manifest.json); conservata per uniformita' col registry.
         """
+        self.config = config or {}
         # Il caricamento del modello avviene qui e i pesi restano ancorati in memoria RAM o VRAM
         if provider is None:
             available = ort.get_available_providers()

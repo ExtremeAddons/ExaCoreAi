@@ -15,28 +15,61 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
-_TREE_DESC = "ImagePipelineWorker: entry-point bridge per l'orchestratore (selezione engine + run su buffer byte)."
 
-
+_TREE_DESC = "ImagePipelineWorker: entry-point bridge per l'orchestratore (registry engine + manifest + run su buffer byte)."
+import json
 import os
-
 import numpy as np
-
 from image_pipeline.orchestrator import ImageAIOrchestrator
 from image_pipeline.upscaler import AdaptiveUpscaler
 
 
-def select_engine(model_path):
-    """Seleziona l'engine in base al modello: file .onnx singolo -> LaMa; cartella con unet.onnx -> OSOR SDXL."""
-    if os.path.isdir(model_path):
-        from osor_sdxl_handler import OsorSdxlEngine
-        return OsorSdxlEngine(model_path)
-    parent = os.path.dirname(model_path)
-    if os.path.isfile(os.path.join(parent, 'unet.onnx')):
-        from osor_sdxl_handler import OsorSdxlEngine
-        return OsorSdxlEngine(parent)
+def _get_engine_registry() -> dict:
+    from osor_sdxl_handler import OsorSdxlEngine
     from lama_handler import LamaInpainter
-    return LamaInpainter(model_path)
+    return {
+        'osor_sdxl': OsorSdxlEngine,
+        'lama': LamaInpainter,
+    }
+
+
+def _load_model_manifest(model_path: str) -> dict:
+    candidates = []
+    if os.path.isdir(model_path):
+        candidates.append(os.path.join(model_path, 'model_manifest.json'))
+    else:
+        stem, _ = os.path.splitext(model_path)
+        candidates.append(f'{stem}.json')
+        candidates.append(os.path.join(os.path.dirname(model_path), 'model_manifest.json'))
+
+    for path in candidates:
+        if os.path.isfile(path):
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    return {}
+
+
+def select_engine(model_path: str):
+    registry = _get_engine_registry()
+    manifest = _load_model_manifest(model_path)
+    declared_engine = str(manifest.get('engine', '')).strip().lower()
+
+    if declared_engine:
+        engine_cls = registry.get(declared_engine)
+        if engine_cls is None:
+            raise ValueError(
+                f"Engine '{declared_engine}' dichiarato in model_manifest.json non registrato. "
+                f"Engine disponibili: {list(registry.keys())}"
+            )
+        return engine_cls(model_path, config=manifest)
+
+    for engine_cls in registry.values():
+        if engine_cls.can_handle(model_path):
+            return engine_cls(model_path, config=manifest)
+
+    raise ValueError(f'Nessun engine AI compatibile trovato per il modello: {model_path}')
 
 
 class ImagePipelineWorker:

@@ -44,9 +44,13 @@ class ServiceValidator:
         dependencies = []
         assets = []
 
+        # Handle both formats: dict with dependencies (current writer) or plain path string (legacy on-disk entries preserved by the merge)
         for rt_name, rt in config.get("runtimes", {}).items():
             if rt_name:
                 runtimes.append(rt_name)
+
+            if not isinstance(rt, dict):
+                continue
 
             for dep in rt.get("dependencies", []):
                 # Estrae solo il nome pulito della dipendenza rimuovendo la versione se presente
