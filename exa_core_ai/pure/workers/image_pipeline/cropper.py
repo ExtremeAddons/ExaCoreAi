@@ -44,7 +44,8 @@ class RegionCropper:
         if mask_arr.max() == 0:
             return None, None, img_arr
 
-        work_img = np.ascontiguousarray(img_arr)
+        # Copia indipendente: stitch() non deve mai mutare l'array passato dal chiamante
+        work_img = np.ascontiguousarray(img_arr).copy()
         work_mask = np.ascontiguousarray(mask_arr)
         h, w = work_img.shape[:2]
 
@@ -90,7 +91,7 @@ class RegionCropper:
             feather_px (int): raggio del blur gaussiano per l'alpha morbido.
 
         Returns:
-            np.ndarray: immagine completa con il patch fuso, dtype preservato (float32 se HDR).
+            np.ndarray: immagine completa con il patch fuso, dtype della base preservato (float32 se float32).
         """
         x0, y0, x1, y1 = ctx.crop_coords
         if crop_mask.ndim == 3:
@@ -101,15 +102,27 @@ class RegionCropper:
         alpha = np.array(mask_pil.filter(ImageFilter.GaussianBlur(radius=feather_px))).astype(np.float32) / 255.0
         alpha = alpha[..., None]
 
+        is_float_base = (base_img.dtype == np.float32)
         orig_patch = base_img[y0:y1, x0:x1].astype(np.float32)
         patch = np.asarray(patch_img).astype(np.float32)
         if patch.shape[:2] != (y1 - y0, x1 - x0):
-            patch = np.array(Image.fromarray(patch.astype(np.uint8)).resize((x1 - x0, y1 - y0), Image.LANCZOS)).astype(np.float32)
+            # Resize di fallback: i dati float32 passano per PIL in modalità 'F'
+            # per non troncare i picchi HDR (> 1.0) con un cast a uint8
+            if patch.dtype == np.float32 or is_float_base:
+                resized = np.empty((y1 - y0, x1 - x0, patch.shape[2]), dtype=np.float32)
+                for c in range(patch.shape[2]):
+                    resized[:, :, c] = Image.fromarray(patch[:, :, c], mode='F').resize((x1 - x0, y1 - y0), Image.BILINEAR)
+                patch = resized
+            else:
+                patch = np.array(Image.fromarray(patch.astype(np.uint8)).resize((x1 - x0, y1 - y0), Image.LANCZOS)).astype(np.float32)
         blended = orig_patch * (1.0 - alpha) + patch * alpha
 
-        target_dtype = np.float32 if ctx.is_hdr else np.uint8
-        # Rounding (non troncamento) per non perdere 1 livello di grigio sui valori di confine
-        base_img[y0:y1, x0:x1] = np.rint(blended).astype(target_dtype)
+        if is_float_base:
+            # Base float32: conserva i valori decimali lineari/HDR senza arrotondamento
+            base_img[y0:y1, x0:x1] = blended.astype(np.float32)
+        else:
+            # Rounding (non troncamento) per non perdere 1 livello di grigio sui valori di confine
+            base_img[y0:y1, x0:x1] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
 
         # Ripristino della rotazione wrap-around 360
         if ctx.shift_x != 0:

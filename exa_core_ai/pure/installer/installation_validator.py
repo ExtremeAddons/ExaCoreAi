@@ -124,7 +124,18 @@ class ServiceValidator:
             subfolder = asset.get("target_subfolder", asset.get("name", ""))
             asset_path = os.path.normpath(os.path.join(global_target_dir, subfolder))
 
-            if not os.path.exists(asset_path) or not os.path.isfile(asset_path):
+            if not os.path.exists(asset_path):
+                return False
+
+            if os.path.isdir(asset_path):
+                required_files = asset.get("required_files", [])
+                if required_files:
+                    for filename in required_files:
+                        if not os.path.isfile(os.path.join(asset_path, filename)):
+                            return False
+                elif len(os.listdir(asset_path)) == 0:
+                    return False
+            elif not os.path.isfile(asset_path):
                 return False
 
         return True

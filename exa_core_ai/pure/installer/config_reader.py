@@ -57,14 +57,14 @@ class ConfigReader:
     def _resolve_resource(self, manifest_node, version):
         if not manifest_node:
             return {}
-        if isinstance(manifest_node, dict) and "url" in manifest_node:
+        if isinstance(manifest_node, dict) and ("url" in manifest_node or "parts" in manifest_node):
             return manifest_node
 
         target_node = manifest_node.get(version, {}) if version else manifest_node
         if not target_node:
             return {}
 
-        if isinstance(target_node, dict) and "url" in target_node:
+        if isinstance(target_node, dict) and ("url" in target_node or "parts" in target_node):
             return target_node
 
         try:
@@ -130,6 +130,8 @@ class ConfigReader:
                 "version": version,
                 "download_url": resource_info.get("url"),
                 "sha256": resource_info.get("sha256"),
+                "parts": resource_info.get("parts"),
+                "required_files": asset.get("required_files", []),
                 "target_path": os.path.join(self.global_target_dir, subfolder)
             })
 

@@ -7,7 +7,8 @@
       "dependencies": [
         "Pillow==10.2.0",
         "opencv-python==4.9.0.80",
-        "onnxruntime"
+        "onnxruntime==1.19.2",
+        "safetensors==0.4.5"
       ]
     }
   },
@@ -21,6 +22,18 @@
       "name": "big-lama-dynamic-fp32.onnx",
       "version": "Universal",
       "target_subfolder": "models/inpainting/big-lama-dynamic-fp32.onnx"
+    },
+    {
+      "name": "osor_sdxl_inpaint_onnx",
+      "version": "Universal",
+      "target_subfolder": "models/inpainting/osor_sdxl_inpaint_onnx",
+      "required_files": [
+        "unet.onnx",
+        "unet.onnx.data",
+        "vae_encoder.onnx",
+        "vae_decoder.onnx",
+        "osor-prompt.safetensors"
+      ]
     }
   ],
   "manifest_url": "https://raw.githubusercontent.com/ExtremeAddons/ExaCoreAi/8c398f11294403f0ba5e49af5a613ff22860a89d/exa_manifest.json",

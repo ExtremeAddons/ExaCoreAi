@@ -38,9 +38,9 @@ class DependencyRegistry:
                     "openvino": {"pkg": "onnxruntime_openvino", "extra_args": []},
                     "cpu": {"pkg": "onnxruntime", "extra_args": []}
                 },
-                "macos": {
-                    "silicon": {"pkg": "onnxruntime_silicon", "extra_args": []},
-                    "cpu": {"pkg": "onnxruntime", "extra_args": []}
+                'macos': {
+                    'silicon': {'pkg': 'onnxruntime', 'extra_args': []},
+                    'cpu': {'pkg': 'onnxruntime', 'extra_args': []}
                 }
             },
             "pytorch": {

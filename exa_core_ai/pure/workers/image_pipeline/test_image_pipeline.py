@@ -139,21 +139,80 @@ def test_cropper_wrap_x():
 
 def test_cropper_stitch_feather():
     h, w = 2048, 4096
-    base = np.zeros((h, w, 3), dtype=np.float32) + 10.0  # HDR float
+    base = np.zeros((h, w, 3), dtype=np.float32) + 0.18  # float32 frazionario
     mask = np.zeros((h, w), dtype=np.uint8)
     mask[1000:1200, 2000:2200] = 255
 
     ctx = PipelineContext()
     crop_img, crop_mask, work = RegionCropper().extract(base, mask, ctx)
-    patch = np.full(crop_img.shape, 99.0, dtype=np.float32)
+    patch = np.full(crop_img.shape, 12.37, dtype=np.float32)
     out = RegionCropper().stitch(work, patch, crop_mask, ctx, feather_px=16)
     assert out.dtype == np.float32
-    # Centro della maschera: valore del patch; lontano: valore originale
+    # Centro della maschera (alpha=1): valore del patch con la parte decimale intatta
     x0, y0, x1, y1 = ctx.crop_coords
     cy, cx = (y0 + y1) // 2, (x0 + x1) // 2
-    assert abs(float(out[cy, cx, 0]) - 99.0) < 0.5, f"centro patch: {out[cy, cx, 0]}"
-    assert abs(float(out[100, 100, 0]) - 10.0) < 0.01, "fuori crop deve restare invariato"
-    print("[OK] RegionCropper stitch feathered su base HDR float32")
+    assert abs(float(out[cy, cx, 0]) - 12.37) < 1e-4, f"centro patch: {out[cy, cx, 0]} (arrotondamento a intero?)"
+    # Fuori dal crop deve restare invariato, decimale incluso
+    assert abs(float(out[100, 100, 0]) - 0.18) < 1e-6, f"fuori crop: {out[100, 100, 0]}"
+    print("[OK] RegionCropper stitch feathered: decimali float32 preservati senza arrotondamento")
+
+
+def test_cropper_stitch_resize_hdr():
+    """Il resize di fallback (patch con shape diversa dal crop) non deve troncare i picchi HDR."""
+    h, w = 1024, 2048
+    base = np.zeros((h, w, 3), dtype=np.float32) + 0.25
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[400:600, 900:1100] = 255
+
+    ctx = PipelineContext()
+    crop_img, crop_mask, work = RegionCropper().extract(base, mask, ctx)
+    side = crop_img.shape[0]
+    # Patch più piccola del crop -> forza il ramo resize di stitch(); picchi HDR > 1.0
+    patch = np.full((side // 2, side // 2, 3), 50.0, dtype=np.float32)
+    out = RegionCropper().stitch(work, patch, crop_mask, ctx, feather_px=8)
+    assert out.dtype == np.float32
+    cy, cx = (ctx.crop_coords[1] + ctx.crop_coords[3]) // 2, (ctx.crop_coords[0] + ctx.crop_coords[2]) // 2
+    center = float(out[cy, cx, 0])
+    assert abs(center - 50.0) < 1.0, f"picco HDR dopo resize: {center} (atteso ~50.0)"
+    print(f"[OK] RegionCropper stitch resize fallback: picco HDR preservato (centro={center:.2f})")
+
+
+def test_tone_mapper_float32_ldr_roundtrip():
+    """float32 lineare con picco <= 1.0: inverse restituisce float32 in scala 0..1."""
+    rng = np.random.default_rng(9)
+    orig = rng.random((48, 64, 3)).astype(np.float32) * 0.9  # max < 1.0
+    ctx = PipelineContext()
+    u8 = ToneMapper().forward(orig, ctx)
+    assert ctx.is_float is True
+    assert ctx.is_hdr is False, "picco <= 1.0 non deve essere classificato HDR"
+
+    inv = ToneMapper().inverse(u8, ctx)
+    assert inv.dtype == np.float32
+    assert inv.max() <= 1.0, f"scala 0..1 violata: max={inv.max()}"
+    err = float(np.abs(inv - orig).max())
+    assert err < 0.02, f"errore LDR float roundtrip troppo alto: {err}"
+    print(f"[OK] ToneMapper float32 LDR roundtrip (err={err:.4f})")
+
+
+def test_upscaler_run_tiled():
+    from image_pipeline.upscaler import BaseUpscaler
+
+    class UpscalerStub(BaseUpscaler):
+        def run(self, img_u8):
+            return np.repeat(np.repeat(img_u8, 2, axis=0), 2, axis=1).astype(np.uint8)
+
+    rng = np.random.default_rng(11)
+    h, w = 600, 900
+    img = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    out = UpscalerStub().run_tiled(img, tile_size=512, overlap=64)
+
+    assert out.shape == (h * 2, w * 2, 3), f"shape atteso ({h * 2}, {w * 2}, 3), ottenuto {out.shape}"
+    assert out.dtype == np.uint8
+    # L'upscaler stub è deterministico e locale: l'output deve coincidere col 2x esatto,
+    # quindi le giunzioni orizzontali/verticali non possono mostrare cuciture
+    expected = np.repeat(np.repeat(img, 2, axis=0), 2, axis=1)
+    assert np.array_equal(out, expected), "giunzioni di tile: differenze rispetto al 2x esatto"
+    print("[OK] BaseUpscaler.run_tiled: forma esatta, dtype uint8, zero cuciture")
 
 
 def test_orchestrator_full_generation():
@@ -168,14 +227,35 @@ def test_orchestrator_local_inpainting():
     engine = StubEngine(size=(1024, 1024))
     h, w = 2048, 4096
     img = np.random.default_rng(7).integers(0, 255, (h, w, 3), dtype=np.uint8)
+    img_before = img.copy()
     mask = np.zeros((h, w), dtype=np.uint8)
     mask[1000:1200, 2000:2200] = 255
 
     out = ImageAIOrchestrator(engine).run(image_arr=img, mask_arr=mask)
     assert out.shape == (h, w, 3) and out.dtype == np.uint8
     # Fuori dalla regione di lavoro l'immagine resta identica al sorgente
-    assert np.array_equal(out[0:100, 0:100], img[0:100, 0:100])
-    print("[OK] Orchestrator inpainting locale: fuori crop invariato, dentro processato")
+    assert np.array_equal(out[0:100, 0:100], img_before[0:100, 0:100])
+    # L'array in ingresso non deve essere mai mutato dalla pipeline
+    assert np.array_equal(img, img_before), "image_arr di ingresso è stato mutato da run()"
+    print("[OK] Orchestrator inpainting locale: fuori crop invariato, input non mutato")
+
+
+def test_orchestrator_float32_below_one():
+    """Sorgente float32 con picco <= 1.0: l'output resta float32 in scala 0..1 (mai uint8)."""
+    engine = StubEngine(size=(512, 512))
+    h, w = 1024, 2048
+    img = np.random.default_rng(21).random((h, w, 3)).astype(np.float32) * 0.8
+    img_before = img.copy()
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[400:600, 900:1100] = 255
+
+    out = ImageAIOrchestrator(engine).run(image_arr=img, mask_arr=mask)
+    assert out.dtype == np.float32, f"dtype atteso float32, ottenuto {out.dtype}"
+    assert out.max() <= 1.0, f"scala 0..1 violata: max={out.max()} (sovracodifica 0..255?)"
+    # Fuori dal crop il valore lineare originale resta intatto
+    assert abs(float(out[10, 10, 0]) - float(img_before[10, 10, 0])) < 1e-6, "fuori crop mutato"
+    assert np.array_equal(img, img_before), "image_arr di ingresso è stato mutato da run()"
+    print("[OK] Orchestrator float32 <= 1.0: output float32 in scala 0..1, input non mutato")
 
 
 def test_orchestrator_empty_mask():
@@ -190,12 +270,16 @@ def main():
     tests = [
         test_tone_mapper_hdr_roundtrip,
         test_tone_mapper_ldr_passthrough,
+        test_tone_mapper_float32_ldr_roundtrip,
         test_cropper_small_mask,
         test_cropper_large_mask,
         test_cropper_wrap_x,
         test_cropper_stitch_feather,
+        test_cropper_stitch_resize_hdr,
+        test_upscaler_run_tiled,
         test_orchestrator_full_generation,
         test_orchestrator_local_inpainting,
+        test_orchestrator_float32_below_one,
         test_orchestrator_empty_mask,
     ]
     failures = 0

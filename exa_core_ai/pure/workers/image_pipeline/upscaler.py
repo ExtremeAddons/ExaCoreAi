@@ -41,18 +41,24 @@ class BaseUpscaler:
             np.ndarray: immagine upscalata uint8, dimensioni = run() applicato ai tile.
         """
         h, w = img_u8.shape[:2]
-        # Dimensioni output stimate sul primo tile (i modelli moltiplicano per un fattore fisso)
+        channels = img_u8.shape[2]
+        # Fattore di scala misurato sul primo tile (i modelli moltiplicano per un fattore fisso)
         probe = img_u8[:min(tile_size, h), :min(tile_size, w)]
         probe_out = self.run(np.ascontiguousarray(probe))
         factor_h = probe_out.shape[0] / probe.shape[0]
         factor_w = probe_out.shape[1] / probe.shape[1]
 
+        # Dimensioni finali intere + unico accumulatore ponderato su tutta l'immagine
+        out_h = int(round(h * factor_h))
+        out_w = int(round(w * factor_w))
+        result = np.zeros((out_h, out_w, channels), dtype=np.float64)
+        weight = np.zeros((out_h, out_w), dtype=np.float64)
+
         step = max(1, tile_size - overlap)
-        out_rows = []
+        ov_y = int(round(overlap * factor_h))
+        ov_x = int(round(overlap * factor_w))
         for ty in range(0, h, step):
             t_y1 = min(ty + tile_size, h)
-            row = np.zeros((t_y1 - ty, w * factor_w, img_u8.shape[2]), dtype=np.float64)
-            weight = np.zeros((t_y1 - ty, w), dtype=np.float64)
             for tx in range(0, w, step):
                 t_x1 = min(tx + tile_size, w)
                 tile_in = np.ascontiguousarray(img_u8[ty:t_y1, tx:t_x1])
@@ -60,27 +66,27 @@ class BaseUpscaler:
 
                 th, tw = tile_out.shape[:2]
                 w_map = np.ones((th, tw), dtype=np.float64)
-                if ty > 0 and th > overlap:
-                    ramp = np.linspace(0.5, 1.0, overlap, dtype=np.float64)
-                    w_map[:overlap, :] *= ramp[:, None]
-                if t_y1 < h and th > overlap:
-                    ramp = np.linspace(1.0, 0.5, overlap, dtype=np.float64)
-                    w_map[-overlap:, :] *= ramp[:, None]
-                if tx > 0 and tw > overlap:
-                    ramp = np.linspace(0.5, 1.0, overlap, dtype=np.float64)
-                    w_map[:, :overlap] *= ramp[None, :]
-                if t_x1 < w and tw > overlap:
-                    ramp = np.linspace(1.0, 0.5, overlap, dtype=np.float64)
-                    w_map[:, -overlap:] *= ramp[None, :]
+                if ty > 0 and ov_y > 0:
+                    n = min(ov_y, th)
+                    w_map[:n, :] *= np.linspace(0.5, 1.0, n, dtype=np.float64)[:, None]
+                if t_y1 < h and ov_y > 0:
+                    n = min(ov_y, th)
+                    w_map[-n:, :] *= np.linspace(1.0, 0.5, n, dtype=np.float64)[:, None]
+                if tx > 0 and ov_x > 0:
+                    n = min(ov_x, tw)
+                    w_map[:, :n] *= np.linspace(0.5, 1.0, n, dtype=np.float64)[None, :]
+                if t_x1 < w and ov_x > 0:
+                    n = min(ov_x, tw)
+                    w_map[:, -n:] *= np.linspace(1.0, 0.5, n, dtype=np.float64)[None, :]
 
-                # Posizionamento del tile alla sua colonna di output (fattore fisso del modello)
-                off_x = min(int(tx * factor_w), max(0, row.shape[1] - tw))
-                row[:, off_x:off_x + tw] += tile_out * w_map[..., None]
-                weight[:, off_x:off_x + tw] += w_map
+                # Posizionamento del tile alle coordinate di output scalate (con clamping ai limiti)
+                y0 = min(int(round(ty * factor_h)), max(0, out_h - th))
+                x0 = min(int(round(tx * factor_w)), max(0, out_w - tw))
+                result[y0:y0 + th, x0:x0 + tw] += tile_out * w_map[..., None]
+                weight[y0:y0 + th, x0:x0 + tw] += w_map
 
-            safe = np.maximum(weight, 1e-8)[..., None]
-            out_rows.append((row / safe).astype(np.uint8))
-        return np.vstack(out_rows)
+        safe = np.maximum(weight, 1e-8)
+        return np.clip(np.rint(result / safe[..., None]), 0, 255).astype(np.uint8)
 
 
 class AdaptiveUpscaler:

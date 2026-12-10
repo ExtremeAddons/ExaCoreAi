@@ -46,6 +46,7 @@ class ToneMapper:
         Returns:
             np.ndarray: immagine uint8 [0..255].
         """
+        ctx.is_float = (img_arr.dtype != np.uint8)
         if img_arr.dtype == np.uint8:
             ctx.is_hdr = False
             return img_arr.copy()
@@ -71,10 +72,13 @@ class ToneMapper:
             ctx (PipelineContext): contesto compilato da forward().
 
         Returns:
-            np.ndarray: uint8 invariato se non HDR, float32 lineare se HDR.
+            np.ndarray: uint8 invariato se la sorgente era uint8; float32 lineare 0..1 se LDR float,
+            float32 lineare espansa (Reinhard inverso) se HDR.
         """
-        if not ctx.is_hdr:
+        if not ctx.is_float:
             return img_u8
         linear = _srgb_to_linear(img_u8.astype(np.float32) / 255.0)
+        if not ctx.is_hdr:
+            return linear.astype(np.float32)
         linear = np.clip(linear, 0.0, 0.9999)
         return (linear / (1.0 - linear)).astype(np.float32)

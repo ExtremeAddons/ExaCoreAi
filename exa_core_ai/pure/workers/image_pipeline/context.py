@@ -24,6 +24,7 @@ from dataclasses import dataclass
 @dataclass
 class PipelineContext:
     """Stato condiviso dei passaggi di una singola esecuzione della pipeline."""
+    is_float: bool = False  # True se la sorgente è float32 lineare (anche con picco <= 1.0)
     is_hdr: bool = False
     original_shape: tuple = ()
     crop_coords: tuple | None = None  # (x0, y0, x1, y1)

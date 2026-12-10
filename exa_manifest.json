@@ -61,6 +61,26 @@
           "sha256": "5f39f5e80b91596fd50f3227858c97912dabc0ffbd4796f21ca688529abb8771"
         }
       }
+    },
+    "osor_sdxl_inpaint_onnx": {
+      "Universal": {
+        "Universal": {
+          "parts": [
+            {
+              "url": "https://github.com/ExtremeAddons/ExaCoreAi/releases/download/v1.0.0/osor_sdxl_inpaint_onnx.tar.part00",
+              "sha256": "sha256:30a007676815c73537a73751ddc859f054cadf1da64cce62e79dfd796eedcb75"
+            },
+            {
+              "url": "https://github.com/ExtremeAddons/ExaCoreAi/releases/download/v1.0.0/osor_sdxl_inpaint_onnx.tar.part01",
+              "sha256": "sha256:aa0a7f97c58a1f7c2b8fdae9e9341e8c68c715aadd2edadbbee4e83a7e967b05"
+            },
+            {
+              "url": "https://github.com/ExtremeAddons/ExaCoreAi/releases/download/v1.0.0/osor_sdxl_inpaint_onnx.tar.part02",
+              "sha256": "sha256:a8f929da76311028728cb4b0cb710396f5db08e91222df5db48cf338f7a2024d"
+            }
+          ]
+        }
+      }
     }
   }
 }

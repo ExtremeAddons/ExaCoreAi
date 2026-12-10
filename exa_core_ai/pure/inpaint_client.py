@@ -42,11 +42,11 @@ class InpaintClient:
         seen = set()
         for m in models:
             name, path = m['name'], m['path']
-            norm = path.replace('\\', '/')
+            norm = path.replace('\\', '/').rstrip('/')
             if os.path.isdir(path):
                 # Asset registrato come cartella modello (OSOR SDXL)
-                key = ('folder', os.path.dirname(norm))
-                display = os.path.basename(os.path.dirname(norm)) or name
+                key = ('folder', norm)
+                display = os.path.basename(norm) or name
                 target = path
             elif name.lower().endswith('unet.onnx'):
                 # Asset `unet.onnx` dentro una cartella modello: espone la cartella

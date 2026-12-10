@@ -121,22 +121,17 @@ class DependencyManager:
             raise RuntimeError("Operation cancelled.")
 
     def _resolve_single_dependency(self, dep):
-        """
-        Resolves a single dependency entry against DependencyRegistry.
-        Splits space separated dependency strings into individual pip arguments.
-        """
-        base_name = re.split(r'[=<>!~]', dep)[0].strip().lower()
-
-        instructions = DependencyRegistry.get_install_instructions(
-            self.hardware_profile, base_name
-        )
-
+        clean_dep = dep.strip()
+        base_name = re.split('[=<>!~]', clean_dep)[0].strip().lower()
+        version_spec = clean_dep[len(base_name):].strip()
+        instructions = DependencyRegistry.get_install_instructions(self.hardware_profile, base_name)
         if instructions:
-            dependencies = instructions["pkg"].split()
-            extra_args = list(instructions.get("extra_args", []))
-            return dependencies, extra_args
-
-        return [dep], []
+            packages = instructions['pkg'].split()
+            if version_spec and len(packages) == 1:
+                packages = [f'{packages[0]}{version_spec}']
+            extra_args = list(instructions.get('extra_args', []))
+            return (packages, extra_args)
+        return ([clean_dep], [])
 
     def _format_pip_line(self, dep_label, line, current_idx, total_deps):
         prefix = f"[{current_idx}/{total_deps}] {dep_label}"

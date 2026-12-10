@@ -39,7 +39,7 @@ class ResourceDownloader:
         if global_dir and not os.path.exists(global_dir):
             os.makedirs(global_dir, exist_ok=True)
 
-        jobs = [j for j in self.plan.get("jobs", []) if j.get("download_url")]
+        jobs = [j for j in self.plan.get("jobs", []) if j.get("download_url") or j.get("parts")]
         total_jobs = len(jobs)
 
         if total_jobs == 0:
@@ -67,6 +67,11 @@ class ResourceDownloader:
                 os.makedirs(parent_dir, exist_ok=True)
 
             current_job_base = self.base_progress + (index * job_weight)
+
+            parts = job.get("parts")
+            if parts:
+                self._download_multipart(parts, target_path, name, current_job_base, job_weight)
+                continue
 
             try:
                 hasher = hashlib.sha256()
@@ -114,3 +119,84 @@ class ResourceDownloader:
             except (IOError, OSError) as error:
                 self._check_cancel()
                 raise RuntimeError(f"Errore di scrittura su disco per {name}: {error}")
+
+    def _download_multipart(self, parts, target_dir, name, current_job_base, job_weight):
+        os.makedirs(target_dir, exist_ok=True)
+
+        archive_path = os.path.join(target_dir, f"{name}.archive")
+        if os.path.exists(archive_path):
+            os.remove(archive_path)
+
+        total_parts = len(parts)
+        part_weight = job_weight / total_parts
+        current_part_tmp = None
+
+        try:
+            with open(archive_path, "wb") as archive_out:
+                for p_idx, part in enumerate(parts):
+                    self._check_cancel()
+
+                    url = part.get("url")
+                    expected_sha = part.get("sha256")
+                    current_part_tmp = os.path.join(target_dir, f"{name}.part{p_idx:02d}")
+                    part_base = current_job_base + p_idx * part_weight
+
+                    file_size = 0
+                    try:
+                        req = urllib.request.Request(url, method="HEAD")
+                        with urllib.request.urlopen(req, timeout=10) as resp:
+                            file_size = int(resp.headers.get("Content-Length", 0))
+                    except Exception:
+                        file_size = 0
+
+                    hasher = hashlib.sha256()
+                    downloaded_bytes = 0
+
+                    with urllib.request.urlopen(url, timeout=60) as response, open(current_part_tmp, "wb") as out_file:
+                        while True:
+                            self._check_cancel()
+                            chunk = response.read(1048576)
+                            if not chunk:
+                                break
+                            out_file.write(chunk)
+                            hasher.update(chunk)
+                            downloaded_bytes += len(chunk)
+
+                            if self.message_queue:
+                                ratio = (downloaded_bytes / file_size) if file_size > 0 else 0.5
+                                self.message_queue.put(
+                                    ("RUNNING", f"Downloading {name} ({p_idx + 1}/{total_parts})",
+                                     part_base + ratio * part_weight)
+                                )
+
+                    if expected_sha and hasher.hexdigest() != expected_sha:
+                        raise ValueError(f"Controllo integrita fallito per la risorsa {name} (parte {p_idx + 1}/{total_parts})")
+
+                    with open(current_part_tmp, "rb") as part_file:
+                        while True:
+                            self._check_cancel()
+                            chunk = part_file.read(4194304)
+                            if not chunk:
+                                break
+                            archive_out.write(chunk)
+
+                    os.remove(current_part_tmp)
+                    current_part_tmp = None
+
+            if self.message_queue:
+                self.message_queue.put(("RUNNING", f"Downloaded {name}", current_job_base + job_weight))
+
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as error:
+            self._check_cancel()
+            if current_part_tmp and os.path.exists(current_part_tmp):
+                os.remove(current_part_tmp)
+            if os.path.exists(archive_path):
+                os.remove(archive_path)
+            raise RuntimeError(f"Errore di rete durante il download di {name}: {error}")
+        except (IOError, OSError) as error:
+            self._check_cancel()
+            if current_part_tmp and os.path.exists(current_part_tmp):
+                os.remove(current_part_tmp)
+            if os.path.exists(archive_path):
+                os.remove(archive_path)
+            raise RuntimeError(f"Errore di scrittura su disco per {name}: {error}")

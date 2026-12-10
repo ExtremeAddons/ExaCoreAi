@@ -106,6 +106,11 @@ class OsorSdxlEngine(BaseAIEngine):
         self._in_latent = self._pick_input(unet_inputs, ('latent', 'sample', 'hidden', 'x'))
         self._in_timestep = self._pick_input(unet_inputs, ('timestep', 't_emb', 'timestep_emb', 't'))
         self._in_prompt = self._pick_input(unet_inputs, ('prompt', 'text_emb', 'emb', 'context', 'caption'), required=False)
+        self._in_mask = self._pick_input(unet_inputs, ('mask',), required=False)
+
+        # Canali attesi sull'input latente (4 standard oppure 9 per UNet SDXL Inpainting)
+        dims = [d for d in self._unet.get_input_by_name(self._in_latent).shape if isinstance(d, int)]
+        self._latent_channels = dims[1] if len(dims) >= 4 else (dims[0] if len(dims) == 3 else None)
 
     @staticmethod
     def _pick_input(names, keywords, required=True):
@@ -148,18 +153,35 @@ class OsorSdxlEngine(BaseAIEngine):
             # Generazione pura: latente zero della dimensione attesa dal decoder SDXL (4x down, 8 canali)
             enc_out = np.zeros((1, 8, size[0] // 8, size[1] // 8), dtype=np.float32)
 
-        # Maschera opzionale come input aggiuntivo dell'UNet, se la firma lo prevede
-        inputs = {
-            self._in_latent: enc_out * _SDXL_VAE_SCALING,
-            self._in_timestep: np.array([0.0], dtype=np.float32),
-        }
-        if self._in_prompt is not None and self._prompt_emb is not None:
-            inputs[self._in_prompt] = self._prompt_emb[None] if self._prompt_emb.ndim == 1 else self._prompt_emb
-        if mask_u8 is not None and any('mask' in n.lower() for n in [i.name for i in self._unet.get_inputs()]):
+        # Latente in ingresso (già scalato); la maschera può essere concatenata sui canali
+        latent_in = enc_out * _SDXL_VAE_SCALING
+        if mask_u8 is not None:
             from PIL import Image
             m = np.array(Image.fromarray(mask_u8).resize((size[0] // 8, size[1] // 8), Image.NEAREST)).astype(np.float32) / 255.0
-            mask_name = next(i.name for i in self._unet.get_inputs() if 'mask' in i.name.lower())
-            inputs[mask_name] = m[None, None]
+            if self._in_mask is not None:
+                # Input mask separato nella firma UNet
+                inputs = {self._in_latent: latent_in, self._in_timestep: np.array([0.0], dtype=np.float32), self._in_mask: m[None, None]}
+            elif self._latent_channels == 9 and latent_in.shape[1] != 9:
+                # UNet SDXL Inpainting: concat(latenti, maschera, latenti immagine mascherata) sull'asse canali
+                mask_lat = m[None, None]
+                masked_latent = latent_in * (1.0 - mask_lat)
+                latent_in = np.concatenate([latent_in, mask_lat, masked_latent], axis=1)
+                inputs = {self._in_latent: latent_in, self._in_timestep: np.array([0.0], dtype=np.float32)}
+            else:
+                inputs = {self._in_latent: latent_in, self._in_timestep: np.array([0.0], dtype=np.float32)}
+        else:
+            inputs = {self._in_latent: latent_in, self._in_timestep: np.array([0.0], dtype=np.float32)}
+
+        if self._in_prompt is not None and self._prompt_emb is not None:
+            emb = self._prompt_emb[None] if self._prompt_emb.ndim == 1 else self._prompt_emb
+            expected = [d for d in self._unet.get_input_by_name(self._in_prompt).shape if isinstance(d, int)]
+            actual = list(emb.shape)
+            if expected and (len(expected) != len(actual) or any(e != a for e, a in zip(expected, actual))):
+                raise RuntimeError(
+                    f"Embedding prompt incompatibile con l'input UNet '{self._in_prompt}': "
+                    f"shape attesa {expected}, ottenuta {actual}"
+                )
+            inputs[self._in_prompt] = emb
 
         unet_out = self._unet.run(None, inputs)[0]
 
