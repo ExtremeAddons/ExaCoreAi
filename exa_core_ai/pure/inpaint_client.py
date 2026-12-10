@@ -15,36 +15,89 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
-_TREE_DESC = "InpaintClient: client puro per elencare modelli ONNX ed eseguire LaMa via bridge (zero bpy)."
+_TREE_DESC = "InpaintClient: client puro per l'orchestratore image AI (modelli ONNX + cartella) via bridge (zero bpy)."
 
+
+import os
 
 from .local_config_reader import LocalConfigReader
 from .py_bridge import bridge
 
 
 class InpaintClient:
-    """Client puro (zero bpy) per l'inpainting: elenco modelli e inference LaMa via bridge."""
+    """Client puro (zero bpy) per l'image AI: elenco modelli e inference orchestrata via bridge."""
 
     def list_models(self) -> list:
-        """Ritorna i modelli ONNX di inpainting installati ([] se la config non c'è)."""
+        """Ritorna i modelli di inpainting installati ([] se la config non c'è).
+
+        Supporta modelli ONNX a file singolo (LaMa) e modelli a cartella
+        (es. OSOR SDXL: cartella con unet.onnx, oppure asset `unet.onnx`).
+        """
         try:
-            return LocalConfigReader().get_models(model_type='inpainting', model_format='onnx')
+            models = LocalConfigReader().get_models(model_type='inpainting')
         except (FileNotFoundError, KeyError, RuntimeError):
             return []
 
-    def inpaint(self, model_name: str, image_bytes: bytes, mask_bytes: bytes, shape: tuple) -> bytes:
-        """Istanzia LamaInpainter nel worker, esegue l'inference e libera sempre l'istanza."""
-        model_path = LocalConfigReader().get_asset(model_name)
+        results = []
+        seen = set()
+        for m in models:
+            name, path = m['name'], m['path']
+            norm = path.replace('\\', '/')
+            if os.path.isdir(path):
+                # Asset registrato come cartella modello (OSOR SDXL)
+                key = ('folder', os.path.dirname(norm))
+                display = os.path.basename(os.path.dirname(norm)) or name
+                target = path
+            elif name.lower().endswith('unet.onnx'):
+                # Asset `unet.onnx` dentro una cartella modello: espone la cartella
+                folder = os.path.dirname(path)
+                key = ('folder', os.path.dirname(norm))
+                display = os.path.basename(folder)
+                target = folder
+            else:
+                if not name.lower().endswith('.onnx'):
+                    continue
+                key = ('file', norm)
+                display = name
+                target = path
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append({'name': display, 'path': target})
+        return results
+
+    def inpaint(self, model_name: str, image_bytes: bytes, mask_bytes: bytes, shape: tuple,
+                dtype: str = "uint8", wrap_x: bool = False, prompt: str = "", feather_px: int = 16,
+                target_size=None, model_path: str = None) -> tuple:
+        """Istanzia ImagePipelineWorker nel worker, esegue la pipeline e libera sempre l'istanza.
+
+        Args:
+            model_name (str): nome del modello come registrato in list_models()/config.
+            model_path (str | None): percorso esplicito del modello (prende il posto della lookup by name).
+
+        Returns:
+            tuple: (result_bytes, result_dtype_str, result_shape).
+        """
+        if model_path is None:
+            model_path = LocalConfigReader().get_asset(model_name)
         instance_id = bridge.instantiate(
-            module='lama_handler',
-            class_name='LamaInpainter',
+            module='pipeline_worker',
+            class_name='ImagePipelineWorker',
             args=(model_path,)
         )
         try:
             return bridge.call_method(
                 instance_id,
-                'inpaint',
-                args=(image_bytes, mask_bytes, shape)
+                'run',
+                args=(image_bytes, mask_bytes),
+                kwargs={
+                    'image_dtype': dtype,
+                    'shape': shape,
+                    'prompt': prompt,
+                    'target_size': target_size,
+                    'wrap_x': wrap_x,
+                    'feather_px': feather_px,
+                }
             )
         finally:
             try:

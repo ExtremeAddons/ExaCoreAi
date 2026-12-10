@@ -1,0 +1,220 @@
+#   #
+#    This program is free software; you can redistribute it and/or
+#    modify it under the terms of the GNU General Public License
+#    as published by the Free Software Foundation; either version
+#    of the License, or (at your option) any later version.
+#   #
+#    This program is distributed in the hope that it will be useful,
+#    but WITHOUT ANY WARRANTY; without even the implied warranty of
+#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#    GNU General Public License for more details.
+#   #
+#    You should have received a copy of the GNU General Public License
+#    along with this program; if not, write to the Free Software Foundation,
+#    Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+#   #
+#   Copyright 2019-2026(C) Andrea Donati
+
+_TREE_DESC = "test_image_pipeline: test pure Python (senza bpy) di ToneMapper, RegionCropper e ImageAIOrchestrator."
+
+
+import os
+import sys
+
+import numpy as np
+
+# workers/ deve essere importabile come package root (image_pipeline.*, lama_handler, ...)
+_WORKERS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _WORKERS_DIR not in sys.path:
+    sys.path.insert(0, _WORKERS_DIR)
+
+from image_pipeline.context import PipelineContext
+from image_pipeline.tone_mapper import ToneMapper
+from image_pipeline.cropper import RegionCropper
+from image_pipeline.base_engine import BaseAIEngine
+from image_pipeline.orchestrator import ImageAIOrchestrator
+
+
+class StubEngine(BaseAIEngine):
+    """Engine finto: restituisce un grigio alla dimensione nativa (valida solo il flusso)."""
+
+    def __init__(self, size=(1024, 1024)):
+        self._size = size
+
+    @property
+    def native_size(self):
+        return self._size
+
+    def infer(self, image_u8=None, mask_u8=None, prompt="", **kwargs):
+        out = np.full((self._size[1], self._size[0], 3), 200, dtype=np.uint8)
+        if mask_u8 is not None:
+            h, w = mask_u8.shape[:2]
+            out[..., :min(8, w)] = 255  # marker per verificare che il flusso sia passato
+        return out
+
+
+def test_tone_mapper_hdr_roundtrip():
+    rng = np.random.default_rng(42)
+    orig = rng.random((64, 96, 3)).astype(np.float32) * 0.5 + 0.01
+    orig[0, 0, 0] = 50.0  # picco HDR
+
+    ctx = PipelineContext()
+    u8 = ToneMapper().forward(orig, ctx)
+    assert ctx.is_hdr is True
+    assert u8.dtype == np.uint8 and u8.max() <= 255
+
+    inv = ToneMapper().inverse(u8, ctx)
+    assert inv.dtype == np.float32
+
+    # Errore di quantizzazione 8 bit: la compressione c = x/(1+x) diverge verso x elevato,
+    # quindi il picco (50.0) ha uno scarto relativo di ~±30% (limitato dal clip a c < 0.9999),
+    # mentre i valori medi/bassi restano fedeli (< 0.05 assoluto)
+    mid_err = float(np.abs(inv[1:] - orig[1:]).max())
+    assert mid_err < 0.05, f"errore su valori <= 1.0 troppo alto: {mid_err}"
+    peak_err = abs(float(inv[0, 0, 0]) - 50.0)
+    assert peak_err < 0.30 * 50.0, f"errore sul picco HDR troppo alto: {peak_err}"
+    print(f"[OK] ToneMapper roundtrip HDR (picco 50.0) — mid_err={mid_err:.4f}, peak_err={peak_err:.2f}")
+
+
+def test_tone_mapper_ldr_passthrough():
+    u8 = np.random.default_rng(1).integers(0, 256, (32, 48, 3), dtype=np.uint8)
+    ctx = PipelineContext()
+    out = ToneMapper().forward(u8, ctx)
+    assert ctx.is_hdr is False
+    assert np.array_equal(out, u8)
+    assert np.array_equal(ToneMapper().inverse(u8, ctx), u8)  # inverse invariato su LDR
+    print("[OK] ToneMapper pass-through LDR uint8")
+
+
+def test_cropper_small_mask():
+    h, w = 2048, 4096
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[1000:1200, 2000:2200] = 255  # maschera 200x200 al centro
+
+    ctx = PipelineContext()
+    crop_img, crop_mask, work = RegionCropper().extract(img, mask, ctx)
+    assert crop_img.shape == (1024, 1024, 3), f"crop atteso 1024x1024, ottenuto {crop_img.shape}"
+    assert ctx.crop_size == (1024, 1024)
+    assert crop_mask.max() == 255
+    print("[OK] RegionCropper maschera piccola -> crop 1024x1024")
+
+
+def test_cropper_large_mask():
+    h, w = 8192, 16384
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[3000:5000, 7000:9000] = 255  # maschera 2000x2000
+
+    ctx = PipelineContext()
+    crop_img, crop_mask, work = RegionCropper().extract(img, mask, ctx)
+    side = crop_img.shape[0]
+    assert side > 1024 and crop_img.shape[1] == side, f"crop quadrato >1024 atteso, ottenuto {crop_img.shape}"
+    assert crop_mask.max() == 255
+    print(f"[OK] RegionCropper maschera grande -> crop quadrato {side}x{side}")
+
+
+def test_cropper_wrap_x():
+    h, w = 1024, 4096
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    img[:, :, 0] = np.arange(w)[None, :] % 256  # gradiente X per verificare la rotazione
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[400:600, 0:100] = 255     # tocca il bordo sinistro
+    mask[400:600, w - 100:w] = 255  # e quello destro (giunzione 360)
+
+    ctx = PipelineContext()
+    crop_img, crop_mask, work = RegionCropper().extract(img, mask, ctx, wrap_x=True)
+    assert ctx.shift_x == w // 2, f"shift_x atteso {w // 2}, ottenuto {ctx.shift_x}"
+    # Dopo la rotazione la maschera non tocca più i bordi dell'immagine di lavoro
+    rolled_mask = np.roll(mask, w // 2, axis=1)
+    assert not (np.any(rolled_mask[:, 0]) or np.any(rolled_mask[:, -1]))
+
+    # Stitch con patch identica al contenuto originale: il roll avanti/indietro è invertibile,
+    # quindi l'output deve coincidere esattamente con l'immagine di partenza (nessuna cucitura)
+    out = RegionCropper().stitch(work, crop_img.copy(), crop_mask, ctx, feather_px=4)
+    assert out.shape == img.shape
+    assert np.array_equal(out, img), "wrap_x: il ripristino della posizione non è invertibile"
+    print(f"[OK] RegionCropper wrap_x: shift={ctx.shift_x}, crop={crop_img.shape}")
+
+
+def test_cropper_stitch_feather():
+    h, w = 2048, 4096
+    base = np.zeros((h, w, 3), dtype=np.float32) + 10.0  # HDR float
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[1000:1200, 2000:2200] = 255
+
+    ctx = PipelineContext()
+    crop_img, crop_mask, work = RegionCropper().extract(base, mask, ctx)
+    patch = np.full(crop_img.shape, 99.0, dtype=np.float32)
+    out = RegionCropper().stitch(work, patch, crop_mask, ctx, feather_px=16)
+    assert out.dtype == np.float32
+    # Centro della maschera: valore del patch; lontano: valore originale
+    x0, y0, x1, y1 = ctx.crop_coords
+    cy, cx = (y0 + y1) // 2, (x0 + x1) // 2
+    assert abs(float(out[cy, cx, 0]) - 99.0) < 0.5, f"centro patch: {out[cy, cx, 0]}"
+    assert abs(float(out[100, 100, 0]) - 10.0) < 0.01, "fuori crop deve restare invariato"
+    print("[OK] RegionCropper stitch feathered su base HDR float32")
+
+
+def test_orchestrator_full_generation():
+    engine = StubEngine(size=(512, 512))
+    out = ImageAIOrchestrator(engine).run(image_arr=None, mask_arr=None, target_size=(4096, 2048))
+    assert out.shape == (2048, 4096, 3), f"shape atteso (2048, 4096, 3), ottenuto {out.shape}"
+    assert out.dtype == np.uint8
+    print("[OK] Orchestrator generazione intera -> target (4096, 2048)")
+
+
+def test_orchestrator_local_inpainting():
+    engine = StubEngine(size=(1024, 1024))
+    h, w = 2048, 4096
+    img = np.random.default_rng(7).integers(0, 255, (h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[1000:1200, 2000:2200] = 255
+
+    out = ImageAIOrchestrator(engine).run(image_arr=img, mask_arr=mask)
+    assert out.shape == (h, w, 3) and out.dtype == np.uint8
+    # Fuori dalla regione di lavoro l'immagine resta identica al sorgente
+    assert np.array_equal(out[0:100, 0:100], img[0:100, 0:100])
+    print("[OK] Orchestrator inpainting locale: fuori crop invariato, dentro processato")
+
+
+def test_orchestrator_empty_mask():
+    engine = StubEngine()
+    img = np.random.default_rng(3).integers(0, 255, (512, 512, 3), dtype=np.uint8)
+    out = ImageAIOrchestrator(engine).run(image_arr=img, mask_arr=np.zeros((512, 512), dtype=np.uint8))
+    assert np.array_equal(out, img)
+    print("[OK] Orchestrator maschera vuota -> immagine invariata")
+
+
+def main():
+    tests = [
+        test_tone_mapper_hdr_roundtrip,
+        test_tone_mapper_ldr_passthrough,
+        test_cropper_small_mask,
+        test_cropper_large_mask,
+        test_cropper_wrap_x,
+        test_cropper_stitch_feather,
+        test_orchestrator_full_generation,
+        test_orchestrator_local_inpainting,
+        test_orchestrator_empty_mask,
+    ]
+    failures = 0
+    for t in tests:
+        try:
+            t()
+        except AssertionError as err:
+            failures += 1
+            print(f"[FAIL] {t.__name__}: {err}")
+        except Exception as err:
+            failures += 1
+            import traceback
+            traceback.print_exc()
+            print(f"[ERROR] {t.__name__}: {err}")
+    if failures:
+        print(f"\n{failures} test falliti su {len(tests)}")
+        sys.exit(1)
+    print(f"\nTutti i {len(tests)} test superati.")
+
+
+if __name__ == '__main__':
+    main()

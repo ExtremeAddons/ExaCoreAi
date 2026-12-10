@@ -15,14 +15,16 @@
 #   #
 #   Copyright 2019-2025(C) Andrea Donati
 
-_TREE_DESC = "LamaInpainter: wrapper ONNX Runtime del modello LaMa per l'inpainting delle zone mascherate."
+_TREE_DESC = "LamaInpainter (BaseAIEngine): wrapper ONNX Runtime del modello LaMa per l'inpainting delle zone mascherate."
 
 import onnxruntime as ort
 import numpy as np
 from PIL import Image
 
+from image_pipeline.base_engine import BaseAIEngine
 
-class LamaInpainter:
+
+class LamaInpainter(BaseAIEngine):
     """Lama (LaMa) image inpainter backed by an ONNX Runtime session.
 
     Wraps a pre-trained LaMa ONNX model to fill masked regions of an image.
@@ -89,6 +91,42 @@ class LamaInpainter:
         except (TypeError, ValueError):
             return None
 
+    @property
+    def native_size(self):
+        """Risoluzione nativa del modello (width, height); None se il modello è a dimensioni dinamiche."""
+        if self.model_width is None or self.model_height is None:
+            return None
+        return (self.model_width, self.model_height)
+
+    def infer(self, image_u8=None, mask_u8=None, prompt="", **kwargs):
+        """Inferenza su buffer uint8 conformemente al contratto BaseAIEngine.
+
+        Args:
+            image_u8 (np.ndarray): immagine sorgente uint8 HxWxC.
+            mask_u8 (np.ndarray | None): maschera uint8 HxW, 255 = area da inpaintare.
+            prompt (str): accettato per compatibilità d'interfaccia; ignorato da LaMa.
+            **kwargs: parametri aggiuntivi ignorati.
+
+        Returns:
+            np.ndarray: immagine inpaintata uint8 HxWxC alla risoluzione in ingresso.
+        """
+        img_array = np.ascontiguousarray(image_u8)
+        if mask_u8 is None:
+            mask_array = np.zeros(img_array.shape[:2], dtype=np.uint8)
+        else:
+            mask_array = np.asarray(mask_u8)
+            if mask_array.ndim == 3:
+                mask_array = mask_array[..., 0]
+            mask_array = np.ascontiguousarray(mask_array)
+
+        # Modelli dinamici su immagini grandi: tiling per evitare picchi di memoria
+        if self.model_height is None and max(img_array.shape[:2]) > self.TILE_SIZE:
+            final_image = self._inpaint_tiled(img_array, mask_array)
+        else:
+            final_image = self._inpaint_direct(img_array, mask_array)
+
+        return np.ascontiguousarray(final_image)
+
     def pre_elaborazione(self, image_array, mask_array):
         """Convert raw pixel arrays into the tensor layout expected by the model.
 
@@ -141,10 +179,12 @@ class LamaInpainter:
                 original input resolution.
         """
         # Riconversione del tensore matematico in matrice di pixel standard
-        # Alcuni modelli restituiscono l'output nello spazio [0, 1]: lo normalizziamo su [0, 255]
+        # Alcuni modelli restituiscono l'output nello spazio [0, 1]: lo normalizziamo su [0, 255].
+        # Rilevamento robusto: gli overshoot da ringing dei modelli (max oltre 1.5, min lievemente < 0)
+        # non devono far scambiare il range decimale con quello [0, 255]
         out = output_tensor[0]
         out = np.transpose(out, (1, 2, 0))
-        if out.max() <= 1.5:
+        if out.min() >= -1.0 and out.max() <= 4.0:
             out = out * 255.0
         out = np.clip(out, 0, 255).astype(np.uint8)
 
