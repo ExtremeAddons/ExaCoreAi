@@ -116,7 +116,14 @@ class Draw:
                 box_progress.label(text=msg, icon='INFO')
 
             if hasattr(wm, f'{self.op_prefix}_exa_install_progress'):
-                box_progress.prop(wm, f'{self.op_prefix}_exa_install_progress', text="Progress", slider=True)
+                progress_text = "Progress"
+                detail = getattr(wm, f'{self.op_prefix}_exa_install_detail', "")
+                if detail:
+                    # Blender 5.2 non espone nessun modo di allineare o espandere elementi
+                    # in una riga (niente size_proportional): il contatore vive nel testo della barra.
+                    progress_text = f"Progress · {detail}"
+                box_progress.prop(wm, f'{self.op_prefix}_exa_install_progress', text=progress_text, slider=True)
+
             col.separator()
 
         service_ok = self.installation_ok

@@ -76,6 +76,7 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
             ('running', lambda: bpy.props.BoolProperty(name="Is Running", default=False)),
             ('progress', lambda: bpy.props.FloatProperty(name="Progress", default=0.0, min=0.0, max=100.0, subtype='PERCENTAGE')),
             ('msg', lambda: bpy.props.StringProperty(name="Message", default="")),
+            ('detail', lambda: bpy.props.StringProperty(name="Download Detail", default="")),
         )
         for suffix, make_prop in specs:
             prop_name = self._prop(suffix)
@@ -89,7 +90,7 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
 
     def _cleanup_wm_props(self, context):
         wm = context.window_manager
-        for suffix, value in (('running', False), ('progress', 0.0), ('msg', "")):
+        for suffix, value in (('running', False), ('progress', 0.0), ('msg', ""), ('detail', "")):
             prop_name = self._prop(suffix)
             if hasattr(wm, prop_name):
                 setattr(wm, prop_name, value)
@@ -192,11 +193,14 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
             if self.orchestrator:
                 try:
                     while True:
-                        status, message, progress = self.orchestrator.message_queue.get_nowait()
+                        item = self.orchestrator.message_queue.get_nowait()
+                        status, message, progress = item[0], item[1], item[2]
+                        detail = item[3] if len(item) > 3 else ""
 
                         wm = context.window_manager
                         setattr(wm, self._prop('progress'), float(progress) * 100.0)
                         setattr(wm, self._prop('msg'), message)
+                        setattr(wm, self._prop('detail'), detail)
 
                         if status == "FINISHED":
                             invalidate_status_cache()

@@ -124,6 +124,12 @@ class ConfigReader:
             asset_node = manifest_assets.get(name)
             resource_info = self._resolve_resource(asset_node, version)
 
+            if not resource_info.get("url") and not resource_info.get("parts"):
+                raise RuntimeError(
+                    f"Asset '{name}' (versione {version}) non risolto nel manifest remoto: "
+                    f"nessuna url o parti disponibili. Verificare che il manifest_url punti a un commit aggiornato."
+                )
+
             plan["jobs"].append({
                 "type": "asset",
                 "name": name,
