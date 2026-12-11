@@ -20,8 +20,11 @@ _TREE_DESC = "InpaintClient: client puro per l'orchestratore image AI (modelli O
 import concurrent.futures
 import json
 import os
+import tempfile
+import time
 
 from .local_config_reader import LocalConfigReader
+from .paths import get_logs_dir
 from .py_bridge import bridge, close_all_bridges
 
 
@@ -41,6 +44,16 @@ def _chained(fut, fn):
         return value
 
     return _CHAIN_EXECUTOR.submit(_run, fut)
+
+
+def _resolve_progress_paths():
+    """Risolvi (progress_file, log_path) in get_logs_dir() con fallback su tempfile.gettempdir()."""
+    try:
+        logs_dir = get_logs_dir()
+    except Exception:
+        logs_dir = os.path.join(tempfile.gettempdir(), 'ExaCoreAi', 'logs')
+    return (os.path.join(logs_dir, 'inpaint_progress.json'),
+            os.path.join(logs_dir, 'bridge_stderr.log'))
 
 
 def _read_manifest_label(model_path, fallback):
@@ -65,6 +78,8 @@ class InpaintClient:
         self._cached_instance_id = None
         self._pending_future = None
         self._daemon_alive = False  # False dopo cancel(): evita di ri-avviare un daemon per free_instance
+        self._progress_path = None
+        self._log_path = ''
 
     def release(self):
         """Libera l'istanza worker in cache (cambio modello o chiusura)."""
@@ -182,31 +197,62 @@ class InpaintClient:
         return self._cached_instance_id
 
     def inpaint_prepare(self, model_name, image_bytes, mask_bytes, shape,
-                        dtype='uint8', wrap_x=False, model_path=None):
+                        dtype='uint8', wrap_x=False, feather_px=0, model_path=None):
         """Fase 1 (preprocess) in background. Restituisce un Future.
+
+        feather_px: raggio esterno della sfumatura inoltrato a prepare_step
+        (pad minimo del crop + dilatazione della maschera di inference).
 
         Se l'istanza worker non è già calda, l'instantiation (caricamento modello)
         resta asincrona e la catena si risolve con il risultato di prepare_step.
         """
         if model_path is None:
             model_path = LocalConfigReader().get_asset(model_name)
-        kwargs = {'image_dtype': dtype, 'shape': shape, 'wrap_x': wrap_x}
+        kwargs = {'image_dtype': dtype, 'shape': shape, 'wrap_x': wrap_x, 'feather_px': feather_px}
+
+        progress_path, log_path = _resolve_progress_paths()
+        self._progress_path = progress_path
+        self._log_path = log_path
+        initial_state = {
+            'phase': 'init',
+            'stage': 'init',
+            'label': 'Starting AI worker...',
+            'step': 0,
+            'total_steps': 0,
+            'percent': 0,
+            'stage_started_at': time.time(),
+            'log_path': log_path,
+        }
 
         def _prepare(instance_id):
             return bridge.call_method(instance_id, 'prepare_step',
                                       args=(image_bytes, mask_bytes), kwargs=kwargs, sync=False)
 
         if self._cached_instance_id is not None and self._cached_model_path == model_path and self._daemon_alive:
+            # Istanza calda: aggiorna i path del reporter e pubblica lo stato iniziale prima del lavoro.
+            try:
+                with open(progress_path, 'w', encoding='utf-8') as fp:
+                    json.dump(initial_state, fp)
+            except OSError:
+                pass
+            kwargs['progress_file'] = progress_path
+            kwargs['log_path'] = log_path
             self._pending_future = _prepare(self._cached_instance_id)
             return self._pending_future
 
         # Nuova istanza worker: instantiation + prepare in catena (mai il main thread)
         self.release()
         self._pending_future = None
+        try:
+            os.makedirs(os.path.dirname(progress_path), exist_ok=True)
+            with open(progress_path, 'w', encoding='utf-8') as fp:
+                json.dump(initial_state, fp)
+        except OSError:
+            pass
         instantiate_fut = bridge.instantiate(
             module='pipeline_worker',
             class_name='ImagePipelineWorker',
-            args=(model_path,),
+            args=(model_path, progress_path, log_path),
             sync=False,
         )
 
@@ -233,6 +279,15 @@ class InpaintClient:
         instance_id = self._require_instance()
         return bridge.call_method(instance_id, 'finish_step',
                                   kwargs={'target_size': target_size, 'feather_px': feather_px}, sync=False)
+
+    def get_progress(self):
+        """Legge e restituisce il dict dello stato live del job dal progress_file (None se assente/invalido)."""
+        try:
+            with open(self._progress_path, 'r', encoding='utf-8') as fp:
+                data = json.load(fp)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
 
     def cancel(self):
         """Annulla il job in corso: chiude TUTTI i bridge (processo worker incluso) e azzera la cache.

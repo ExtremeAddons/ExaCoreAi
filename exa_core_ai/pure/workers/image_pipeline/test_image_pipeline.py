@@ -310,6 +310,65 @@ def test_orchestrator_three_steps_empty_mask():
     print("[OK] Orchestrator 3-step con maschera vuota == run()")
 
 
+def test_outward_feather_preserves_opaque_interior():
+    """Con feather_px=20 l'interno della maschera è 100% opaco e la sfumatura decresce solo verso l'esterno."""
+    from image_pipeline.cropper import _build_outward_alpha
+
+    h, w = 512, 512
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[200:300, 200:300] = 255
+
+    alpha = _build_outward_alpha(mask, 20)
+    assert alpha.dtype == np.float32 and alpha.shape == (h, w)
+
+    # Tutti i pixel dentro la maschera binaria: zero semitrasparenza interna
+    inner = mask > 127
+    assert np.all(alpha[inner] == 1.0), f"interno non opaco: min={float(alpha[inner].min())}"
+
+    # Sfumatura esterna: decrescita dolce e monotona tra 1 e 20 px dal bordo
+    row = 250
+    xs = np.arange(301, 321)  # distanze 1..20 dal bordo destro (x=300)
+    vals = alpha[row, xs]
+    assert np.all(vals >= 0.0), f"alpha negativa: min={float(vals.min())}"
+    assert np.all(vals < 1.0), "esterno subito al bordo non deve essere opaco"
+    assert np.all(np.diff(vals) <= 1e-6), f"la sfumatura deve decrescere verso l'esterno: {vals}"
+
+    try:
+        import cv2
+        have_cv2 = True
+    except ImportError:
+        have_cv2 = False
+    at_edge = float(alpha[row, 320])
+    if have_cv2:
+        # Con distanceTransform la caduta è esatta a zero a feather_px dal bordo
+        assert at_edge == 0.0, f"a d=feather_px atteso 0.0, ottenuto {at_edge}"
+    else:
+        # Fallback PIL (coda gaussiana): valore residuo piccolo ma non nullo
+        assert at_edge < 0.25, f"fallback: a d=feather_px atteso ~0, ottenuto {at_edge}"
+    print(f"[OK] Feather esterno: interno opaco, decrescita 1..20px (a(20)={at_edge:.4f}, cv2={have_cv2})")
+
+
+def test_match_exposure_ignores_masked_object():
+    """_match_exposure non deve scurire la pezza verso la mediana dell'oggetto mascherato."""
+    from image_pipeline.orchestrator import _match_exposure
+
+    h, w = 256, 256
+    # Pavimento chiaro (0.6) con oggetto quasi nero (0.02) dentro la maschera
+    base = np.full((h, w, 3), 0.6, dtype=np.float32)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[100:156, 100:156] = 255
+    base[mask > 127] = 0.02
+
+    # La pezza generata è pavimento chiaro coerente (0.6) su tutto il crop
+    patch = np.full((h, w, 3), 0.6, dtype=np.float32)
+    ctx = PipelineContext()
+
+    out = _match_exposure(base, patch, mask, (0, 0, w, h), infer_mask=mask, ctx=ctx)
+    med = float(np.median(out))
+    assert 0.4 < med < 0.8, f"pezza scurita verso l'oggetto: mediana={med} (atteso ~0.6)"
+    print(f"[OK] _match_exposure ignora l'oggetto mascherato (mediana out={med:.3f})")
+
+
 def test_worker_three_steps_matches_run():
     """A livello worker: prepare_step + infer_step + finish_step == run() su byte grezzi."""
     from pipeline_worker import ImagePipelineWorker
@@ -325,8 +384,10 @@ def test_worker_three_steps_matches_run():
             self.model_path = 'stub'
             self.engine = engine
             from image_pipeline.upscaler import AdaptiveUpscaler
+            from progress_reporter import ProgressReporter
             self.orchestrator = ImageAIOrchestrator(engine, AdaptiveUpscaler())
             self._job_state = None
+            self.reporter = ProgressReporter()
 
     one_shot = WorkerStub().run(img.tobytes(), mask.tobytes(), shape=(h, w, 3), prompt='p')
 
@@ -359,6 +420,8 @@ def main():
         test_orchestrator_empty_mask,
         test_orchestrator_three_steps_matches_run,
         test_orchestrator_three_steps_empty_mask,
+        test_outward_feather_preserves_opaque_interior,
+        test_match_exposure_ignores_masked_object,
         test_worker_three_steps_matches_run,
     ]
     failures = 0

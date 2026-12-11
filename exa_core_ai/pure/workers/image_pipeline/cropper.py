@@ -19,13 +19,52 @@ _TREE_DESC = "RegionCropper: crop attorno alla maschera (wrap-around 360) e stit
 
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image
+
+
+def _build_outward_alpha(mask_u8, feather_px):
+    """Costruisce l'alpha di fusione [0..1] float32 sfumando SOLO verso l'esterno della maschera.
+
+    L'interno della maschera resta 100% opaco (1.0); la caduta morbida (coseno) copre
+    esattamente `feather_px` pixel fuori dal bordo, dove alpha = 0. Con feather_px <= 0
+    restituisce la maschera binaria (0.0/1.0).
+
+    Args:
+        mask_u8 (np.ndarray): maschera HxW (o HxWx1), valori > 127 = area opaca.
+        feather_px (int | float): raggio esterno della sfumatura in pixel; <= 0 = bordo netto.
+
+    Returns:
+        np.ndarray: alpha float32 HxW in [0.0, 1.0].
+    """
+    if mask_u8.ndim == 3:
+        mask_u8 = mask_u8[..., 0]
+    mask_bin = (np.asarray(mask_u8) > 127).astype(np.float32)
+
+    if not feather_px or feather_px <= 0:
+        return mask_bin
+
+    try:
+        import cv2
+        dist = cv2.distanceTransform((~(np.asarray(mask_u8) > 127)).astype(np.uint8), cv2.DIST_L2, 5)
+        t = np.clip(dist / float(feather_px), 0.0, 1.0)
+        alpha = (0.5 * (1.0 + np.cos(np.pi * t))).astype(np.float32)
+    except ImportError:
+        # Fallback senza cv2: blur gaussiano della maschera (decrescente verso l'esterno)
+        # + vincolo di opacità interna con np.maximum
+        from PIL import ImageFilter
+        base = (mask_bin * 255).astype(np.uint8)
+        blurred = np.array(Image.fromarray(base).filter(ImageFilter.GaussianBlur(radius=int(feather_px)))).astype(np.float32) / 255.0
+        alpha = np.maximum(blurred, mask_bin).astype(np.float32)
+
+    # Garanzia: interno sempre opaco (zero semitrasparenza interna)
+    alpha[mask_bin > 0.5] = 1.0
+    return alpha
 
 
 class RegionCropper:
     """Estrae la regione di lavoro attorno alla maschera e ricompone il risultato con alpha morbido."""
 
-    def extract(self, img_arr, mask_arr, ctx, min_side=1024, pad_ratio=0.35, wrap_x=False):
+    def extract(self, img_arr, mask_arr, ctx, min_side=1024, pad_ratio=0.35, wrap_x=False, extra_pad=0):
         """Taglia una finestra quadrata attorno alla maschera.
 
         Args:
@@ -35,6 +74,8 @@ class RegionCropper:
             min_side (int): lato minimo della finestra di lavoro.
             pad_ratio (float): margine relativo (frazione della bbox) aggiunto su ogni lato.
             wrap_x (bool): se la maschera tocca il bordo 0/larghezza-1, centra la giunzione 360.
+            extra_pad (int): margine minimo assoluto (px) aggiunto al pad proporzionale,
+                così la sfumatura esterna non viene mai tagliata dal bordo del crop.
 
         Returns:
             tuple: (crop_img, crop_mask, work_img); crop è None se la maschera è vuota.
@@ -60,9 +101,10 @@ class RegionCropper:
         y_min, y_max = int(ys.min()), int(ys.max())
         x_min, x_max = int(xs.min()), int(xs.max())
 
-        # Margine proporzionale alla bbox su ogni lato
-        pad_y = max(1, int((y_max - y_min + 1) * pad_ratio))
-        pad_x = max(1, int((x_max - x_min + 1) * pad_ratio))
+        # Margine proporzionale alla bbox su ogni lato (con minimo assoluto extra_pad + 16 px,
+        # così la sfumatura esterna non viene mai tagliata dal bordo del crop)
+        pad_y = max(1, int((y_max - y_min + 1) * pad_ratio), int(extra_pad or 0) + 16)
+        pad_x = max(1, int((x_max - x_min + 1) * pad_ratio), int(extra_pad or 0) + 16)
         padded_h = (y_max - y_min + 1) + 2 * pad_y
         padded_w = (x_max - x_min + 1) + 2 * pad_x
 
@@ -97,10 +139,8 @@ class RegionCropper:
         if crop_mask.ndim == 3:
             crop_mask = crop_mask[..., 0]
 
-        # Alpha morbido [0..1] dal blur gaussiano della maschera
-        mask_pil = Image.fromarray(crop_mask)
-        alpha = np.array(mask_pil.filter(ImageFilter.GaussianBlur(radius=feather_px))).astype(np.float32) / 255.0
-        alpha = alpha[..., None]
+        # Alpha morbido [0..1]: interno opaco, sfumatura solo verso l'esterno
+        alpha = _build_outward_alpha(crop_mask, feather_px)[..., None]
 
         is_float_base = (base_img.dtype == np.float32)
         orig_patch = base_img[y0:y1, x0:x1].astype(np.float32)
@@ -129,11 +169,11 @@ class RegionCropper:
             base_img[:] = np.roll(base_img, -ctx.shift_x, axis=1)
         return base_img
 
-    def place_patch(self, full_img, patch, crop_mask, ctx, feather_px=0):
+    def place_patch(self, full_img, patch, crop_mask, ctx, feather_px=0, extra_alpha=None):
         """Compone il risultato come pezza RGBA a dimensione piena.
 
-        RGB = contenuto inpaintato (patch), A = maschera utente (eventualmente
-        sfumata di `feather_px`). Fuori dalla regione di lavoro l'alpha è 0
+        RGB = contenuto inpaintato (patch), A = maschera utente opaca con sfumatura
+        solo verso l'esterno (`feather_px`). Fuori dalla regione di lavoro l'alpha è 0
         (trasparente): la pezza viene poi composta per trasparenza dal layer
         system sopra l'immagine originale.
 
@@ -142,7 +182,10 @@ class RegionCropper:
             patch (np.ndarray): risultato della pipeline sulla regione cropped (HxWxC).
             crop_mask (np.ndarray): maschera della regione (stessa geometria di patch).
             ctx (PipelineContext): contesto con crop_coords/shift_x da extract().
-            feather_px (int): raggio del blur gaussiano per l'alpha; 0 = bordo netto.
+            feather_px (int): raggio esterno della sfumatura alpha; 0 = bordo netto.
+            extra_alpha (np.ndarray | None): alpha aggiuntivo float32 [0..1] già alla
+                dimensione del crop (es. mappa alpha predetta dal modello); combinato
+                con l'alpha della maschera via np.maximum.
 
         Returns:
             np.ndarray: immagine completa RGBA (float32 se la base è float32, altrimenti uint8).
@@ -152,22 +195,23 @@ class RegionCropper:
         if crop_mask.ndim == 3:
             crop_mask = crop_mask[..., 0]
 
-        # Alpha: maschera netta (feather 0) o sfumata con blur gaussiano.
-        if feather_px and feather_px > 0:
-            alpha_u8 = np.array(
-                Image.fromarray(crop_mask).filter(ImageFilter.GaussianBlur(radius=feather_px))
-            )
-        else:
-            alpha_u8 = np.ascontiguousarray(crop_mask)
+        # Alpha: interno opaco + sfumatura solo verso l'esterno (mai blur simmetrico).
+        alpha = _build_outward_alpha(crop_mask, feather_px)
+        if extra_alpha is not None:
+            ea = np.asarray(extra_alpha, dtype=np.float32)
+            if ea.ndim == 3:
+                ea = ea[..., 0]
+            if ea.shape[:2] == alpha.shape[:2]:
+                alpha = np.maximum(alpha, np.clip(ea, 0.0, 1.0))
 
         is_float = (full_img.dtype == np.float32)
         result = np.zeros((h, w, channels + 1), dtype=np.float32 if is_float else np.uint8)
         x0, y0, x1, y1 = ctx.crop_coords
         result[y0:y1, x0:x1, :channels] = patch
         if is_float:
-            result[y0:y1, x0:x1, channels] = alpha_u8.astype(np.float32) / 255.0
+            result[y0:y1, x0:x1, channels] = alpha.astype(np.float32)
         else:
-            result[y0:y1, x0:x1, channels] = alpha_u8.astype(np.uint8)
+            result[y0:y1, x0:x1, channels] = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
 
         # Ripristino della rotazione wrap-around 360
         if ctx.shift_x != 0:

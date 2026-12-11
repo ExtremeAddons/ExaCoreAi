@@ -28,14 +28,14 @@ class DependencyRegistry:
         registry = {
             "onnxruntime": {
                 "windows": {
-                    "cuda13": {"pkg": "onnxruntime-gpu[cuda,cudnn]", "extra_args": []},
+                    "cuda13": {"pkg": "onnxruntime-gpu[cuda,cudnn]>=1.24.4,<1.27", "extra_args": []},
                     "cuda12": {"pkg": "onnxruntime-gpu[cuda,cudnn]>=1.24.4,<1.27", "extra_args": []},
                     "cuda": {"pkg": "onnxruntime-gpu[cuda,cudnn]>=1.24.4,<1.27", "extra_args": []},
                     "directml": {"pkg": "onnxruntime-directml", "extra_args": []},
                     "cpu": {"pkg": "onnxruntime", "extra_args": []}
                 },
                 "linux": {
-                    "cuda13": {"pkg": "onnxruntime-gpu[cuda,cudnn]", "extra_args": []},
+                    "cuda13": {"pkg": "onnxruntime-gpu[cuda,cudnn]>=1.24.4,<1.27", "extra_args": []},
                     "cuda12": {"pkg": "onnxruntime-gpu[cuda,cudnn]>=1.24.4,<1.27", "extra_args": []},
                     "cuda": {"pkg": "onnxruntime-gpu[cuda,cudnn]>=1.24.4,<1.27", "extra_args": []},
                     "rocm": {"pkg": "onnxruntime-rocm", "extra_args": []},

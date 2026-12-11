@@ -119,7 +119,11 @@ class DependencyManager:
         instructions = DependencyRegistry.get_install_instructions(self.hardware_profile, base_name)
         if instructions:
             packages = instructions['pkg'].split()
-            if version_spec and len(packages) == 1 and not re.search('[=<>!~]', packages[0]):
+            # Le varianti GPU gestite dal registry hanno gia vincoli di versione propri:
+            # non appendere mai il pin obsoleto di service_config.json (es. onnxruntime==1.19.2)
+            pkg_base = packages[0].lower().split('[')[0] if packages else ''
+            is_gpu_variant = base_name == 'onnxruntime' and pkg_base != 'onnxruntime'
+            if version_spec and len(packages) == 1 and not re.search('[=<>!~]', packages[0]) and not is_gpu_variant:
                 packages = [f'{packages[0]}{version_spec}']
             extra_args = list(instructions.get('extra_args', []))
             return (packages, extra_args)

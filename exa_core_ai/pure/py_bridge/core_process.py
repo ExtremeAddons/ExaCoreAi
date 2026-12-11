@@ -148,11 +148,19 @@ class CoreProcess:
         runtime_root = os.path.dirname(os.path.dirname(os.path.abspath(self.python_executable)))
 
         if sys.platform.startswith('linux'):
-            patterns = [
-                os.path.join(runtime_root, 'lib', 'python*', 'site-packages', 'nvidia', '*', 'lib'),
-                os.path.join(runtime_root, 'lib64', 'python*', 'site-packages', 'nvidia', '*', 'lib'),
-                os.path.join(runtime_root, 'site-packages', 'nvidia', '*', 'lib'),
-            ]
+            # Le librerie nvidia possono vivere sia nel runtime (parent^2)
+            # che nella cartella del python_executable (parent)
+            roots = [runtime_root, os.path.dirname(os.path.abspath(self.python_executable))]
+            patterns = []
+            for root in roots:
+                patterns.extend([
+                    os.path.join(root, 'lib', 'python*', 'site-packages', 'nvidia', '*', 'lib'),
+                    os.path.join(root, 'lib', 'python*', 'site-packages', 'nvidia', '*', 'lib64'),
+                    os.path.join(root, 'lib64', 'python*', 'site-packages', 'nvidia', '*', 'lib'),
+                    os.path.join(root, 'lib64', 'python*', 'site-packages', 'nvidia', '*', 'lib64'),
+                    os.path.join(root, 'site-packages', 'nvidia', '*', 'lib'),
+                    os.path.join(root, 'site-packages', 'nvidia', '*', 'lib64'),
+                ])
             dirs = []
             for pattern in patterns:
                 for path in glob.glob(pattern):

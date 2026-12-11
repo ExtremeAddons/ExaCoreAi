@@ -18,9 +18,10 @@
 _TREE_DESC = "LamaInpainter (BaseAIEngine): wrapper ONNX Runtime del modello LaMa per l'inpainting delle zone mascherate."
 
 import os
+import time
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from image_pipeline.base_engine import BaseAIEngine
 from ort_session import create_ort_session
@@ -72,7 +73,8 @@ class LamaInpainter(BaseAIEngine):
         self.config = config or {}
         # Il caricamento del modello avviene qui e i pesi restano ancorati in memoria RAM o VRAM
         cache_dir = os.path.join(os.path.dirname(model_path), '.ort_cache')
-        self.session = create_ort_session(model_path, provider=provider, cache_dir=cache_dir)
+        self._ort_info = {}
+        self.session = create_ort_session(model_path, provider=provider, cache_dir=cache_dir, info_out=self._ort_info)
 
         # Estrazione dinamica dei nomi di ingresso e uscita del modello
         self.input_name_image = self.session.get_inputs()[0].name
@@ -113,6 +115,13 @@ class LamaInpainter(BaseAIEngine):
         Returns:
             np.ndarray: immagine inpaintata uint8 HxWxC alla risoluzione in ingresso.
         """
+        reporter = kwargs.get('reporter')
+        if reporter is not None and self._ort_info:
+            try:
+                reporter.publish_ort_info(self._ort_info)
+            except Exception:
+                pass
+
         img_array = np.ascontiguousarray(image_u8)
         if mask_u8 is None:
             mask_array = np.zeros(img_array.shape[:2], dtype=np.uint8)
@@ -124,9 +133,9 @@ class LamaInpainter(BaseAIEngine):
 
         # Modelli dinamici su immagini grandi: tiling per evitare picchi di memoria
         if self.model_height is None and max(img_array.shape[:2]) > self.TILE_SIZE:
-            final_image = self._inpaint_tiled(img_array, mask_array)
+            final_image = self._inpaint_tiled(img_array, mask_array, reporter=reporter)
         else:
-            final_image = self._inpaint_direct(img_array, mask_array)
+            final_image = self._inpaint_direct(img_array, mask_array, reporter=reporter)
 
         return np.ascontiguousarray(final_image)
 
@@ -151,12 +160,22 @@ class LamaInpainter(BaseAIEngine):
             target_h = max(8, int(round(image_array.shape[0] / 8.0)) * 8)
 
         img = np.array(Image.fromarray(image_array).resize((target_w, target_h), Image.BILINEAR))
-        # NEAREST per preservare la natura binaria della maschera
-        mask = np.array(Image.fromarray(mask_array).resize((target_w, target_h), Image.NEAREST))
 
-        # I modelli IA ragionano con tensori di numeri decimali tra 0 e 1
+        # Downscale in atto: dilata la maschera di 2 pixel PRIMA del resize per non
+        # perdere bordi sottili (il NEAREST può campionare solo pixel fuori-maschera)
+        mask_in = np.asarray(mask_array)
+        if target_w < image_array.shape[1] or target_h < image_array.shape[0]:
+            m8 = (mask_in > 127).astype(np.uint8) * 255
+            for _ in range(2):
+                m8 = np.array(Image.fromarray(m8).filter(ImageFilter.MaxFilter(3)))
+            mask_in = m8
+        # NEAREST per preservare la natura binaria della maschera
+        mask = np.array(Image.fromarray(mask_in).resize((target_w, target_h), Image.NEAREST))
+
+        # I modelli IA ragionano con tensori di numeri decimali tra 0 e 1;
+        # la maschera resta esplicitamente binaria (0/1) dopo il resize
         img = img.astype(np.float32) / 255.0
-        mask = mask.astype(np.float32) / 255.0
+        mask = (mask > 127).astype(np.float32)
 
         # ONNX richiede il formato CHW (Canali, Altezza, Larghezza) e l'aggiunta del batch
         img = np.transpose(img, (2, 0, 1))
@@ -228,28 +247,36 @@ class LamaInpainter(BaseAIEngine):
 
         return final_image.tobytes()
 
-    def _inpaint_direct(self, img_array, mask_array):
+    def _inpaint_direct(self, img_array, mask_array, reporter=None):
         """Inferenza diretta su un'immagine singola (piccole o modelli a risoluzione fissa)."""
         tensor_img, tensor_mask = self.pre_elaborazione(img_array, mask_array)
         inputs = {
             self.input_name_image: tensor_img,
             self.input_name_mask: tensor_mask
         }
+        if reporter is not None:
+            try:
+                reporter.update(phase='inference', stage='lama_run', label='Running LaMa inference...', step=2, total_steps=3)
+            except Exception:
+                pass
+        t0 = time.monotonic()
         result_tensor = self.session.run([self.output_name], inputs)[0]
+        if reporter is not None:
+            try:
+                reporter.record_timing('lama_run', time.monotonic() - t0)
+            except Exception:
+                pass
         return self.post_elaborazione(result_tensor, (img_array.shape[0], img_array.shape[1]))
 
-    def _inpaint_tiled(self, img_array, mask_array):
-        """Inpainting a tile sovrapposti per immagini grandi.
+    def _tile_grid(self, img_array, mask_array):
+        """Calcola la griglia di tile e il numero di tile attivi (mask non nulla).
 
-        Divide la regione di interesse (bounding box della maschera + margine)
-        in tile di TILE_SIZE con OVERLAP di blending lineare ai bordi.
+        Restituisce (bbox, cols, rows, active_total); bbox = (y0, y1, x0, x1) o None se maschera vuota.
         """
         h, w = img_array.shape[:2]
-
-        # Bounding box della maschera con margine per il contesto
         ys, xs = np.where(mask_array > 0)
         if len(ys) == 0:
-            return img_array.copy()
+            return None, [], [], 0
 
         margin = self.OVERLAP
         y0 = max(0, int(ys.min()) - margin)
@@ -257,16 +284,36 @@ class LamaInpainter(BaseAIEngine):
         x0 = max(0, int(xs.min()) - margin)
         x1 = min(w, int(xs.max()) + margin + 1)
 
+        step = self.TILE_SIZE - self.OVERLAP
+        cols = list(range(x0, x1, step))
+        rows = list(range(y0, y1, step))
+        active_total = sum(
+            1 for c in cols for r in rows
+            if mask_array[r:min(r + self.TILE_SIZE, h), c:min(c + self.TILE_SIZE, w)].max() > 0
+        )
+        return (y0, y1, x0, x1), cols, rows, active_total
+
+    def _inpaint_tiled(self, img_array, mask_array, reporter=None):
+        """Inpainting a tile sovrapposti per immagini grandi.
+
+        Divide la regione di interesse (bounding box della maschera + margine)
+        in tile di TILE_SIZE con OVERLAP di blending lineare ai bordi.
+        """
+        h, w = img_array.shape[:2]
+
+        bbox, cols, rows, active_total = self._tile_grid(img_array, mask_array)
+        if bbox is None:
+            return img_array.copy()
+        y0, y1, x0, x1 = bbox
+
         # Accumulazione ponderata dei risultati
         result = np.zeros((h, w, 3), dtype=np.float64)
         weight = np.zeros((h, w), dtype=np.float64)
 
-        step = self.TILE_SIZE - self.OVERLAP
-
-        ty = y0
-        while ty < y1:
-            tx = x0
-            while tx < x1:
+        active_count = 0
+        t_total = time.monotonic()
+        for ty in rows:
+            for tx in cols:
                 # Bordi del tile (clampati all'immagine)
                 t_y0, t_y1 = ty, min(ty + self.TILE_SIZE, h)
                 t_x0, t_x1 = tx, min(tx + self.TILE_SIZE, w)
@@ -276,6 +323,16 @@ class LamaInpainter(BaseAIEngine):
 
                 # Processa solo i tile che contengono area da inpaintare
                 if tile_mask.max() > 0:
+                    active_count += 1
+                    if reporter is not None:
+                        try:
+                            reporter.update(
+                                phase='inference', stage='lama_run',
+                                label=f'Running LaMa tile {active_count}/{active_total}...',
+                                step=2, total_steps=3)
+                        except Exception:
+                            pass
+
                     tile_out = self._inpaint_direct(tile_img, tile_mask)
 
                     # Mappa di blending: rampa lineare nelle zone di overlap
@@ -297,9 +354,11 @@ class LamaInpainter(BaseAIEngine):
 
                     result[t_y0:t_y1, t_x0:t_x1] += tile_out.astype(np.float64) * w_map[..., None]
                     weight[t_y0:t_y1, t_x0:t_x1] += w_map
-
-                tx += step
-            ty += step
+        if reporter is not None:
+            try:
+                reporter.record_timing('lama_run', time.monotonic() - t_total)
+            except Exception:
+                pass
 
         # Normalizzazione ponderata e composizione finale
         weight_safe = np.maximum(weight, 1e-8)[..., None]

@@ -7,7 +7,7 @@
       "dependencies": [
         "Pillow==10.2.0",
         "opencv-python==4.9.0.80",
-        "onnxruntime==1.19.2",
+        "onnxruntime",
         "safetensors==0.4.5"
       ]
     }

@@ -23,8 +23,29 @@ from PIL import Image
 
 from .context import PipelineContext
 from .tone_mapper import ToneMapper
-from .cropper import RegionCropper
+from .cropper import RegionCropper, _build_outward_alpha
 from .upscaler import AdaptiveUpscaler
+
+
+def _dilate_mask_u8(mask_u8, radius_px):
+    """Espande la maschera verso l'esterno di `radius_px` pixel (kernel ellittico).
+
+    Fallback senza cv2: iterazioni di MaxFilter PIL (una per pixel di raggio).
+    """
+    if mask_u8.ndim == 3:
+        mask_u8 = mask_u8[..., 0]
+    m = (np.asarray(mask_u8) > 127).astype(np.uint8) * 255
+    if radius_px <= 0 or not np.any(m):
+        return m
+    try:
+        import cv2
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(radius_px) + 1, 2 * int(radius_px) + 1))
+        return cv2.dilate(m, kernel).astype(np.uint8)
+    except ImportError:
+        from PIL import ImageFilter
+        for _ in range(int(radius_px)):
+            m = np.array(Image.fromarray(m).filter(ImageFilter.MaxFilter(3)))
+        return m
 
 
 class ImageAIOrchestrator:
@@ -83,15 +104,19 @@ class ImageAIOrchestrator:
     # le 3 fasi sono chiamabili una alla volta (client async) o in sequenza via run().
     # ------------------------------------------------------------------
     def _run_local_inpainting(self, image_arr, mask_arr, prompt, target_size, wrap_x, feather_px, **kwargs):
-        state = self.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x)
+        state = self.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px)
         self.infer_local_inpainting(state, prompt=prompt, **kwargs)
         return self.finish_local_inpainting(state, target_size=target_size, feather_px=feather_px)
 
-    def prepare_local_inpainting(self, image_arr, mask_arr, wrap_x=False):
+    def prepare_local_inpainting(self, image_arr, mask_arr, wrap_x=False, feather_px=16):
         """Fase 1: crop & stitch setup, tone mapping forward, downscale alla native del modello.
 
+        Args:
+            feather_px (int): raggio esterno della sfumatura; usato per il pad minimo del crop
+                e per la dilatazione della maschera di inference.
+
         Returns:
-            dict: stato del job (ctx, in_img, in_mask, crop_mask, work_img, empty, src_dtype).
+            dict: stato del job (ctx, in_img, in_mask, crop_mask, infer_crop_mask, work_img, empty, src_dtype).
         """
         ctx = PipelineContext()
         ctx.original_shape = image_arr.shape
@@ -101,13 +126,16 @@ class ImageAIOrchestrator:
             'in_img': None,
             'in_mask': None,
             'crop_mask': None,
+            'infer_crop_mask': None,
             'work_img': None,
             'out_u8': None,
             'empty': False,
             'src_dtype': image_arr.dtype,
         }
 
-        crop_img, crop_mask, work_img = RegionCropper().extract(image_arr, mask_arr, ctx, wrap_x=wrap_x)
+        # Margine minimo assoluto: la sfumatura esterna non deve mai uscire dal crop
+        extra_pad = max(int(feather_px or 0), 16)
+        crop_img, crop_mask, work_img = RegionCropper().extract(image_arr, mask_arr, ctx, wrap_x=wrap_x, extra_pad=extra_pad)
         state['crop_mask'] = crop_mask
         state['work_img'] = work_img
         if crop_img is None:
@@ -115,8 +143,13 @@ class ImageAIOrchestrator:
             state['empty'] = True
             return state
 
+        # Maschera di inference: dilatazione verso l'esterno, così il modello (LaMa/OSOR)
+        # genera sfondo coerente anche sul bordo di contatto e sulla fascia di sfumatura.
+        dilate_px = max(6, int(feather_px or 0))
+        state['infer_crop_mask'] = _dilate_mask_u8(crop_mask, dilate_px)
+
         in_img = ToneMapper().forward(crop_img, ctx)
-        in_mask = crop_mask
+        in_mask = state['infer_crop_mask']
         if in_mask.ndim == 3:
             in_mask = in_mask[..., 0]
         in_mask = np.ascontiguousarray(in_mask)
@@ -165,24 +198,77 @@ class ImageAIOrchestrator:
         # L'espansione Reinhard di inverse() è valida solo per pixel compressi da forward():
         # i pixel generati dal modello sono contenuto nuovo in [0..1], quindi la loro
         # luminosità finale sarebbe scollegata dalla scena. Allineiamo l'esposizione
-        # (mediana) alla regione mascherata della sorgente prima della composizione.
-        restored = _match_exposure(work_img, restored, crop_mask, ctx.crop_coords)
+        # (mediana) al SOLO sfondo intatto attorno alla maschera, mai ai pixel dell'oggetto
+        # da rimuovere (che restano nella sorgente).
+        restored = _match_exposure(
+            work_img, restored, crop_mask, ctx.crop_coords,
+            infer_mask=state.get('infer_crop_mask'), ctx=ctx)
+
+        # Alpha aggiuntivo predetto dal modello (es. OSOR Phase II): vincolato dentro un
+        # alone sicuro attorno alla maschera utente, così il modello può rimuovere anche
+        # l'ombra/la sagoma attorno all'oggetto senza sporcare il resto del crop.
+        extra_alpha = None
+        pred_alpha = getattr(self.engine, 'last_pred_alpha', None)
+        if pred_alpha is not None and crop_mask is not None:
+            try:
+                pa = np.asarray(pred_alpha, dtype=np.float32)
+                if pa.ndim == 3:
+                    pa = pa[..., 0]
+                pa = np.array(Image.fromarray(pa, mode='F').resize((target[0], target[1]), Image.BILINEAR)).astype(np.float32)
+                halo_px = max(48, int(feather_px or 0) * 2)
+                extra_alpha = np.clip(pa * _build_outward_alpha(crop_mask, halo_px), 0.0, 1.0)
+            except Exception:
+                extra_alpha = None
+
         # Pezza RGBA trasparente: RGB = contenuto inpaintato, A = maschera utente (sfumata).
-        return RegionCropper().place_patch(work_img, restored, crop_mask, ctx, feather_px=feather_px)
+        return RegionCropper().place_patch(work_img, restored, crop_mask, ctx, feather_px=feather_px, extra_alpha=extra_alpha)
 
 
-def _match_exposure(base_img, patch_img, crop_mask, crop_coords):
-    """Rescala il patch generato perché la sua mediana di luminosità coincida con quella della sorgente nella regione mascherata."""
+def _match_exposure(base_img, patch_img, crop_mask, crop_coords, infer_mask=None, ctx=None):
+    """Rescala il patch generato sulla mediana di luminanza del SOLO sfondo intatto.
+
+    La mediana NON viene mai calcolata dentro la maschera (dove c'è l'oggetto da rimuovere):
+    si usa un anello di sfondo esterno alla maschera di inference; se l'anello è troppo
+    piccolo si usa tutto il crop fuori dalla maschera, e senza pixel di sfondo il patch
+    viene restituito invariato. Fattori per canale clampati in [0.75, 1.35] per stabilità.
+    """
     x0, y0, x1, y1 = crop_coords
-    mask = crop_mask[..., 0] if crop_mask.ndim == 3 else crop_mask
-    sel = mask > 127
-    if not np.any(sel):
+    base_mask = infer_mask if infer_mask is not None else crop_mask
+    if base_mask.ndim == 3:
+        base_mask = base_mask[..., 0]
+    base_crop = base_img[y0:y1, x0:x1]
+    if base_mask.shape[:2] != base_crop.shape[:2]:
         return patch_img
 
-    src_med = float(np.median(base_img[y0:y1, x0:x1][sel].astype(np.float32)))
-    out_med = float(np.median(patch_img[sel].astype(np.float32)))
-    if out_med <= 1e-6:
+    masked = base_mask > 127
+    ring = _dilate_mask_u8(base_mask, 32) > 127
+    ring &= ~masked
+    if np.count_nonzero(ring) < 64:
+        # Anello troppo stretto: usa tutto il sfondo disponibile nel crop
+        ring = ~masked
+    if not np.any(ring):
         return patch_img
 
-    scale = src_med / out_med
-    return np.clip(patch_img.astype(np.float32) * scale, 0.0, None).astype(patch_img.dtype)
+    src_sel = base_crop[ring].astype(np.float32)
+    out_sel = patch_img[ring].astype(np.float32)
+    n_ch = src_sel.shape[1] if src_sel.ndim == 2 else 1
+    scale = np.ones(n_ch, dtype=np.float32)
+    if src_sel.ndim == 2:
+        for c in range(n_ch):
+            src_med = float(np.median(src_sel[:, c]))
+            out_med = float(np.median(out_sel[:, c]))
+            if out_med > 1e-6:
+                scale[c] = float(np.clip(src_med / out_med, 0.75, 1.35))
+    else:
+        src_med = float(np.median(src_sel))
+        out_med = float(np.median(out_sel))
+        if out_med > 1e-6:
+            scale[0] = float(np.clip(src_med / out_med, 0.75, 1.35))
+
+    scaled = patch_img.astype(np.float32) * scale
+    # Clip corretto per tipo: uint8 [0,255]; float32 LDR [0,1]; float32 HDR non limitato in alto
+    if patch_img.dtype != np.float32:
+        return np.clip(scaled, 0.0, 255.0).astype(patch_img.dtype)
+    if ctx is not None and getattr(ctx, 'is_hdr', False):
+        return np.clip(scaled, 0.0, None).astype(np.float32)
+    return np.clip(scaled, 0.0, 1.0).astype(np.float32)

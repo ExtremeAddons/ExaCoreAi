@@ -19,9 +19,11 @@
 _TREE_DESC = "ImagePipelineWorker: entry-point bridge per l'orchestratore (registry engine + manifest + run/3-step su buffer byte)."
 import json
 import os
+import time
 import numpy as np
 from image_pipeline.orchestrator import ImageAIOrchestrator
 from image_pipeline.upscaler import AdaptiveUpscaler
+from progress_reporter import ProgressReporter
 
 
 def _get_engine_registry() -> dict:
@@ -80,12 +82,31 @@ class ImagePipelineWorker:
         orchestrator (ImageAIOrchestrator): pipeline tone mapping/crop/upscale/infer.
     """
 
-    def __init__(self, model_path):
-        """Carica il modello e prepara l'orchestratore con upscaler adattivo (nessun upscaler AI configurato)."""
+    def __init__(self, model_path, progress_file=None, log_path=''):
+        """Carica il modello e prepara l'orchestratore con upscaler adattivo (nessun upscaler AI configurato).
+
+        Args:
+            model_path (str): percorso del modello o della cartella modello.
+            progress_file (str | None): JSON di stato live del job, scritto dal ProgressReporter.
+            log_path (str): percorso del log stderr del bridge, pubblicato per la UI.
+        """
         self.model_path = model_path
         self.engine = select_engine(model_path)
         self.orchestrator = ImageAIOrchestrator(self.engine, AdaptiveUpscaler())
         self._job_state = None
+        self.reporter = ProgressReporter(progress_file, log_path=log_path)
+        ort_info = getattr(self.engine, '_ort_info', None)
+        if isinstance(ort_info, dict) and ort_info:
+            try:
+                self.reporter.publish_ort_info(ort_info)
+            except Exception:
+                pass
+
+    def _total_steps(self):
+        """Numero totale di step della UI: 7 per OSOR SDXL (stadio extra), 3 per gli altri engine."""
+        if type(self.engine).__name__ == 'OsorSdxlEngine':
+            return 7
+        return 3
 
     def _rebuild_arrays(self, image_bytes, mask_bytes, image_dtype, shape):
         """Ricostruisce gli array NumPy dai byte grezzi (shape obbligatoria)."""
@@ -106,19 +127,57 @@ class ImagePipelineWorker:
             mask_arr = None
         return image_arr, mask_arr
 
-    def prepare_step(self, image_bytes, mask_bytes, image_dtype="uint8", shape=None, wrap_x=False):
-        """Fase 1 (preprocess): crop/tone map/downscale. Salva lo stato del job sull'istanza."""
+    def prepare_step(self, image_bytes, mask_bytes, image_dtype="uint8", shape=None, wrap_x=False,
+                     feather_px=16, input_info='', progress_file=None, log_path=''):
+        """Fase 1 (preprocess): crop/tone map/downscale. Salva lo stato del job sull'istanza.
+
+        feather_px: raggio esterno della sfumatura (pad minimo del crop + dilatazione
+        della maschera di inference). progress_file/log_path: per istanze worker riusate
+        (già costruite), aggiorna i path del ProgressReporter prima di pubblicare lo stato live.
+        """
+        if progress_file or log_path:
+            if progress_file:
+                self.reporter.progress_file = progress_file
+            self.reporter.log_path = str(log_path or '')
+            self.reporter.state['log_path'] = self.reporter.log_path
+
         image_arr, mask_arr = self._rebuild_arrays(image_bytes, mask_bytes, image_dtype, shape)
         if image_arr is None:
             raise ValueError("prepare_step richiede un'immagine sorgente (inpainting locale).")
-        self._job_state = self.orchestrator.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x)
+
+        h, w = image_arr.shape[0], image_arr.shape[1]
+        info = str(input_info or '') or f'{w}x{h} {image_arr.dtype.name}'
+        self.reporter.reset(keep_ort=bool(getattr(self.engine, '_ort_info', None)))
+        self.reporter.update(phase='preparing', stage='prep', label='Preparing crop & tone map...',
+                             step=1, total_steps=self._total_steps(), input_info=info)
+
+        t0 = time.monotonic()
+        state = self.orchestrator.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px)
+        self._job_state = state
+
+        ctx = state.get('ctx')
+        crop_parts = []
+        try:
+            native = self.engine.native_size
+            crop_size = getattr(ctx, 'crop_size', None)
+            if crop_size:
+                cw, ch = crop_size
+                crop_parts.append(f'{cw}x{ch}')
+                if native and (cw, ch) != (native[0], native[1]):
+                    crop_parts.append(f'-> {native[0]}x{native[1]}')
+        except Exception:
+            pass
+        self.reporter.update(
+            input_info=(info + ' HDR') if getattr(ctx, 'is_hdr', False) else info,
+            crop_info=' '.join(crop_parts))
+        self.reporter.record_timing('prep', time.monotonic() - t0)
         return True
 
     def infer_step(self, prompt="", **kwargs):
         """Fase 2 (inference GPU): esegue il passo lungo usando lo stato di prepare_step."""
         if self._job_state is None:
             raise ValueError("infer_step senza prepare_step: nessun job in corso.")
-        self.orchestrator.infer_local_inpainting(self._job_state, prompt=prompt, **kwargs)
+        self.orchestrator.infer_local_inpainting(self._job_state, prompt=prompt, reporter=self.reporter, **kwargs)
         return True
 
     def finish_step(self, target_size=None, feather_px=16):
@@ -129,11 +188,17 @@ class ImagePipelineWorker:
         """
         if self._job_state is None:
             raise ValueError("finish_step senza prepare_step: nessun job in corso.")
+        self.reporter.update(phase='finishing', stage='post', label='Post processing & feather...',
+                             step=self._total_steps(), total_steps=self._total_steps())
+        t0 = time.monotonic()
         try:
             result = self.orchestrator.finish_local_inpainting(
                 self._job_state, target_size=target_size, feather_px=feather_px)
         finally:
             self._job_state = None
+
+        self.reporter.record_timing('post', time.monotonic() - t0)
+        self.reporter.update(percent=100, detail='done')
 
         result_dtype_str = "float32" if result.dtype == np.float32 else "uint8"
         return result.tobytes(), result_dtype_str, tuple(result.shape)

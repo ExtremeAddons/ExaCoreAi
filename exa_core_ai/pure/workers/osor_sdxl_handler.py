@@ -20,6 +20,7 @@ _TREE_DESC = 'OsorSdxlEngine (BaseAIEngine): inference 1-step SDXL inpaint ONNX 
 import gc
 import json
 import os
+import time
 import numpy as np
 from image_pipeline.base_engine import BaseAIEngine
 from ort_session import create_ort_session
@@ -130,6 +131,9 @@ class OsorSdxlEngine(BaseAIEngine):
         self._decoder_path = os.path.join(self.model_dir, 'vae_decoder.onnx')
         self._prompt_tensors = _load_safetensors_dict(os.path.join(self.model_dir, 'osor-prompt.safetensors'))
 
+        # Mappa alpha predetta dall'ultima inferenza (OSOR Phase II), None se assente
+        self.last_pred_alpha = None
+
     @staticmethod
     def _pick_input(names, keywords, required=True):
         lowered = {n.lower(): n for n in names}
@@ -159,8 +163,22 @@ class OsorSdxlEngine(BaseAIEngine):
     def native_size(self):
         return self._native_size
 
+    @staticmethod
+    def _publish_ort_info(reporter, info, timing_key):
+        """Pubblica device/provider/fallback del caricamento ORT nel reporter (se presente)."""
+        if reporter is None or not isinstance(info, dict) or not info:
+            return
+        try:
+            reporter.publish_ort_info(info)
+            reporter.record_timing(timing_key, info.get('load_seconds') or 0.0)
+        except Exception:
+            pass
+
     def infer(self, image_u8=None, mask_u8=None, prompt='', **kwargs):
         from PIL import Image
+
+        self.last_pred_alpha = None
+        reporter = kwargs.get('reporter')
 
         w, h = self._native_size
         if image_u8 is not None:
@@ -171,9 +189,19 @@ class OsorSdxlEngine(BaseAIEngine):
             img_nchw = np.zeros((1, 3, h, w), dtype=np.float32)
 
         # Stadio 1/3: VAE encoder (sessione aperta solo per questo stadio)
-        enc_sess = create_ort_session(self._encoder_path, provider=self._provider, cache_dir=self._cache_dir)
+        if reporter is not None:
+            reporter.update(phase='inference', stage='vae_enc_load', label='Loading VAE Encoder...', step=2, total_steps=7)
+        enc_info = {}
+        _t0 = time.monotonic()
+        enc_sess = create_ort_session(self._encoder_path, provider=self._provider, cache_dir=self._cache_dir, info_out=enc_info)
+        self._publish_ort_info(reporter, enc_info, 'vae_enc_load')
+        if reporter is not None:
+            reporter.update(phase='inference', stage='vae_enc_run', label='Encoding image (VAE)...')
+        _t0 = time.monotonic()
         enc_in = enc_sess.get_inputs()[0]
         z_lq = enc_sess.run(None, {enc_in.name: _cast_to_ort_input(img_nchw, enc_in)})[0].astype(np.float32)
+        if reporter is not None:
+            reporter.record_timing('vae_enc_run', time.monotonic() - _t0)
         del enc_sess
         gc.collect()
         # Il fattore di scala SDXL è già integrato nell'encoder (vae_scale=1.0).
@@ -181,10 +209,9 @@ class OsorSdxlEngine(BaseAIEngine):
         if mask_u8 is not None:
             mask_full = np.array(Image.fromarray(mask_u8).resize((w, h), Image.NEAREST)).astype(np.float32) / 255.0
             mask_bin = (mask_full > 0.5).astype(np.float32)
-            mask_lat = np.array(
-                Image.fromarray((mask_bin * 255.0).astype(np.uint8)).resize((w // 8, h // 8), Image.NEAREST)
-            ).astype(np.float32) / 255.0
-            mask_lat = mask_lat[None, None]
+            # Max pooling 8x8: nessun bordo dell'oggetto resta escluso dal latente
+            # (il NEAREST poteva campionare il pixel sbagliato al confine del blocco)
+            mask_lat = mask_bin.reshape(h // 8, 8, w // 8, 8).max(axis=(1, 3))[None, None].astype(np.float32)
         else:
             mask_lat = np.zeros((1, 1, h // 8, w // 8), dtype=np.float32)
 
@@ -195,7 +222,12 @@ class OsorSdxlEngine(BaseAIEngine):
         sample_in = np.concatenate([z, mask_lat, z_lq], axis=1)
 
         # Stadio 2/3: UNet (sessione aperta solo per questo stadio)
-        unet_sess = create_ort_session(self._unet_path, provider=self._provider, cache_dir=self._cache_dir)
+        if reporter is not None:
+            reporter.update(phase='inference', stage='unet_load', label='Loading UNet SDXL...', step=3, total_steps=7)
+        unet_info = {}
+        _t0 = time.monotonic()
+        unet_sess = create_ort_session(self._unet_path, provider=self._provider, cache_dir=self._cache_dir, info_out=unet_info)
+        self._publish_ort_info(reporter, unet_info, 'unet_load')
         unet_inputs_by_name = {inp.name: inp for inp in unet_sess.get_inputs()}
         unet_names = list(unet_inputs_by_name.keys())
         in_sample = self._pick_input(unet_names, ('sample', 'latent', 'hidden', 'x'))
@@ -240,22 +272,44 @@ class OsorSdxlEngine(BaseAIEngine):
                 time_ids, unet_inputs_by_name[in_time_ids]
             )
 
-        # Output UNet OSOR: [eps(4), mask_logits(1)] = 5 canali.
-        # L'alpha head OSOR non interessa: la pezza viene composta per trasparenza
-        # dal layer system, quindi usiamo solo eps (rimozione piena, senza blending
-        # con l'originale che produrrebbe il "ghost" semi-trasparente).
+        # Output UNet OSOR: [eps(4)] + opzionalmente alpha head (1 canale, Phase II).
+        if reporter is not None:
+            reporter.update(phase='inference', stage='unet_run', label=f'Running UNet SDXL ({w}x{h})...', step=4, total_steps=7)
+            _t0 = time.monotonic()
         unet_out = unet_sess.run(None, unet_inputs)[0].astype(np.float32)
+        if reporter is not None:
+            reporter.record_timing('unet_run', time.monotonic() - _t0)
         del unet_sess
         gc.collect()
         eps = unet_out[:, :4, :, :]
 
         # Denoise one-step: pred_original_sample = (z - sqrt(1-alpha_prod) * eps) / sqrt(alpha_prod).
-        z_out = (z - self._sqrt_one_minus_alpha_prod * eps) / self._sqrt_alpha_prod
+        z0_pred = (z - self._sqrt_one_minus_alpha_prod * eps) / self._sqrt_alpha_prod
+
+        if unet_out.shape[1] >= 5:
+            # OSOR Phase II con alpha head: blending latente predetto e mappa alpha
+            # esposta via last_pred_alpha (per il post-processing della pezza).
+            alpha_logits = np.clip(unet_out[:, 4:5, :, :], -30.0, 30.0)
+            alpha_lat = 1.0 / (1.0 + np.exp(-alpha_logits))
+            z_out = alpha_lat * z0_pred + (1.0 - alpha_lat) * z_lq
+            self.last_pred_alpha = alpha_lat[0, 0].astype(np.float32)
+        else:
+            z_out = z0_pred
 
         # Stadio 3/3: VAE decoder (sessione aperta solo per questo stadio)
-        dec_sess = create_ort_session(self._decoder_path, provider=self._provider, cache_dir=self._cache_dir)
+        if reporter is not None:
+            reporter.update(phase='inference', stage='vae_dec_load', label='Loading VAE Decoder...', step=5, total_steps=7)
+        dec_info = {}
+        _t0 = time.monotonic()
+        dec_sess = create_ort_session(self._decoder_path, provider=self._provider, cache_dir=self._cache_dir, info_out=dec_info)
+        self._publish_ort_info(reporter, dec_info, 'vae_dec_load')
+        if reporter is not None:
+            reporter.update(phase='inference', stage='vae_dec_run', label='Decoding patch (VAE)...', step=6, total_steps=7)
+            _t0 = time.monotonic()
         dec_in = dec_sess.get_inputs()[0]
         img_out = dec_sess.run(None, {dec_in.name: _cast_to_ort_input(z_out, dec_in)})[0].astype(np.float32)
+        if reporter is not None:
+            reporter.record_timing('vae_dec_run', time.monotonic() - _t0)
         del dec_sess
         gc.collect()
         if img_out.ndim == 4:
