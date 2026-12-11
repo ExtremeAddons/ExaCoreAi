@@ -77,17 +77,43 @@ class ImageAIOrchestrator:
         return ToneMapper().inverse(out_u8, ctx)
 
     # ------------------------------------------------------------------
-    # Flusso B — Inpainting / generazione locale (con maschera)
+    # Flusso B — Inpainting / generazione locale (con maschera), in 3 fasi:
+    #   prepare -> infer -> finish
+    # Lo stato intermedio vive nel dict `state` (sull'istanza worker tra le chiamate);
+    # le 3 fasi sono chiamabili una alla volta (client async) o in sequenza via run().
     # ------------------------------------------------------------------
     def _run_local_inpainting(self, image_arr, mask_arr, prompt, target_size, wrap_x, feather_px, **kwargs):
+        state = self.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x)
+        self.infer_local_inpainting(state, prompt=prompt, **kwargs)
+        return self.finish_local_inpainting(state, target_size=target_size, feather_px=feather_px)
+
+    def prepare_local_inpainting(self, image_arr, mask_arr, wrap_x=False):
+        """Fase 1: crop & stitch setup, tone mapping forward, downscale alla native del modello.
+
+        Returns:
+            dict: stato del job (ctx, in_img, in_mask, crop_mask, work_img, empty, src_dtype).
+        """
         ctx = PipelineContext()
         ctx.original_shape = image_arr.shape
 
+        state = {
+            'ctx': ctx,
+            'in_img': None,
+            'in_mask': None,
+            'crop_mask': None,
+            'work_img': None,
+            'out_u8': None,
+            'empty': False,
+            'src_dtype': image_arr.dtype,
+        }
+
         crop_img, crop_mask, work_img = RegionCropper().extract(image_arr, mask_arr, ctx, wrap_x=wrap_x)
+        state['crop_mask'] = crop_mask
+        state['work_img'] = work_img
         if crop_img is None:
-            # Maschera vuota: pezza completamente trasparente (nessuna area da inpaintare).
-            h, w = image_arr.shape[:2]
-            return np.zeros((h, w, 4), dtype=np.float32 if image_arr.dtype == np.float32 else np.uint8)
+            # Maschera vuota: infer diventa no-op e finish restituisce la pezza trasparente.
+            state['empty'] = True
+            return state
 
         in_img = ToneMapper().forward(crop_img, ctx)
         in_mask = crop_mask
@@ -101,7 +127,32 @@ class ImageAIOrchestrator:
             in_img = np.array(Image.fromarray(in_img).resize((native[0], native[1]), Image.LANCZOS))
             in_mask = np.array(Image.fromarray(in_mask).resize((native[0], native[1]), Image.NEAREST))
 
-        out_u8 = self.engine.infer(image_u8=in_img, mask_u8=in_mask, prompt=prompt, **kwargs)
+        state['in_img'] = in_img
+        state['in_mask'] = in_mask
+        return state
+
+    def infer_local_inpainting(self, state, prompt='', **kwargs):
+        """Fase 2: inference GPU (il passo lungo). Salva out_u8 in `state` e la ritorna."""
+        if state.get('empty'):
+            return state
+        state['out_u8'] = self.engine.infer(image_u8=state['in_img'], mask_u8=state['in_mask'], prompt=prompt, **kwargs)
+        return state
+
+    def finish_local_inpainting(self, state, target_size=None, feather_px=16):
+        """Fase 3: upscale adattivo, inverse tone map, allineamento esposizione e stitch.
+
+        Returns:
+            np.ndarray: pezza RGBA finale (float32 lineare se la sorgente era float32, altrimenti uint8).
+        """
+        ctx = state['ctx']
+        if state.get('empty'):
+            # Maschera vuota: pezza completamente trasparente (nessuna area da inpaintare).
+            h, w = ctx.original_shape[:2]
+            return np.zeros((h, w, 4), dtype=np.float32 if state['src_dtype'] == np.float32 else np.uint8)
+
+        out_u8 = state['out_u8']
+        work_img = state['work_img']
+        crop_mask = state['crop_mask']
 
         # Upscale adattivo alla dimensione del crop (o target esplicito)
         if target_size is None:

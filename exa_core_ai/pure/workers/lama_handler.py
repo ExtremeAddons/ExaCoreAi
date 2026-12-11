@@ -19,11 +19,11 @@ _TREE_DESC = "LamaInpainter (BaseAIEngine): wrapper ONNX Runtime del modello LaM
 
 import os
 
-import onnxruntime as ort
 import numpy as np
 from PIL import Image
 
 from image_pipeline.base_engine import BaseAIEngine
+from ort_session import create_ort_session
 
 
 class LamaInpainter(BaseAIEngine):
@@ -65,20 +65,14 @@ class LamaInpainter(BaseAIEngine):
             model_path (str): Path to the LaMa ONNX model file.
             provider (str or None): ONNX Runtime execution provider forced
                 for inference (e.g. ``"CUDAExecutionProvider"``). When None,
-                the best available provider is auto-detected from
-                ``ort.get_available_providers()`` following
-                ``PREFERRED_PROVIDERS`` priority.
+                la factory ``create_ort_session`` (ort_session.py) sceglie il
+                miglior provider disponibile con fallback CPU.
             config (dict | None): configurazione opzionale (es. da model_manifest.json); conservata per uniformita' col registry.
         """
         self.config = config or {}
         # Il caricamento del modello avviene qui e i pesi restano ancorati in memoria RAM o VRAM
-        if provider is None:
-            available = ort.get_available_providers()
-            selected = [p for p in self.PREFERRED_PROVIDERS if p in available] or ['CPUExecutionProvider']
-            providers = selected
-        else:
-            providers = [provider]
-        self.session = ort.InferenceSession(model_path, providers=providers)
+        cache_dir = os.path.join(os.path.dirname(model_path), '.ort_cache')
+        self.session = create_ort_session(model_path, provider=provider, cache_dir=cache_dir)
 
         # Estrazione dinamica dei nomi di ingresso e uscita del modello
         self.input_name_image = self.session.get_inputs()[0].name
@@ -204,7 +198,7 @@ class LamaInpainter(BaseAIEngine):
         return out
 
     # Parametri per il tiling su immagini grandi (modelli dinamici)
-    TILE_SIZE = 2048
+    TILE_SIZE = 1024
     OVERLAP = 128
 
     def inpaint(self, image_bytes, mask_bytes, shape, **kwargs):

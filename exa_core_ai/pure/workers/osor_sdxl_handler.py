@@ -17,10 +17,12 @@
 
 
 _TREE_DESC = 'OsorSdxlEngine (BaseAIEngine): inference 1-step SDXL inpaint ONNX (VAE enc/dec + UNet + prompt safetensors).'
+import gc
 import json
 import os
 import numpy as np
 from image_pipeline.base_engine import BaseAIEngine
+from ort_session import create_ort_session
 
 _SAFETENSORS_DTYPES = {
     'F16': np.float16,
@@ -119,33 +121,14 @@ class OsorSdxlEngine(BaseAIEngine):
         self._timestep_val = int(self.config.get('timestep', 400))
         self._sqrt_alpha_prod, self._sqrt_one_minus_alpha_prod = _ddpm_noise_ratios(self._timestep_val)
 
-        import onnxruntime as ort
-        if provider is None:
-            available = ort.get_available_providers()
-            providers = [p for p in self.PREFERRED_PROVIDERS if p in available] or ['CPUExecutionProvider']
-        else:
-            providers = [provider]
-
-        self._encoder = ort.InferenceSession(os.path.join(self.model_dir, 'vae_encoder.onnx'), providers=providers)
-        self._unet = ort.InferenceSession(os.path.join(self.model_dir, 'unet.onnx'), providers=providers)
-        self._decoder = ort.InferenceSession(os.path.join(self.model_dir, 'vae_decoder.onnx'), providers=providers)
+        self._provider = provider
+        self._cache_dir = os.path.join(self.model_dir, '.ort_cache')
+        # I tre modelli ONNX NON vengono aperti qui: infer() li carica in sequenza
+        # liberando la VRAM tra uno stadio e l'altro (mai 3 sessioni aperte insieme)
+        self._encoder_path = os.path.join(self.model_dir, 'vae_encoder.onnx')
+        self._unet_path = os.path.join(self.model_dir, 'unet.onnx')
+        self._decoder_path = os.path.join(self.model_dir, 'vae_decoder.onnx')
         self._prompt_tensors = _load_safetensors_dict(os.path.join(self.model_dir, 'osor-prompt.safetensors'))
-
-        self._unet_inputs_by_name = {inp.name: inp for inp in self._unet.get_inputs()}
-        unet_names = list(self._unet_inputs_by_name.keys())
-
-        self._in_sample = self._pick_input(unet_names, ('sample', 'latent', 'hidden', 'x'))
-        self._in_timestep = self._pick_input(unet_names, ('timestep', 't_emb', 't'))
-        self._in_encoder_hidden = self._pick_input(
-            unet_names, ('encoder_hidden_states', 'prompt', 'context', 'caption'), required=False
-        )
-        self._in_text_embeds = self._pick_input(
-            unet_names, ('text_embeds', 'pooled', 'add_text_embeds'), required=False
-        )
-        self._in_time_ids = self._pick_input(
-            unet_names, ('time_ids', 'add_time_ids'), required=False
-        )
-        self._in_mask = self._pick_input(unet_names, ('mask',), required=False)
 
     @staticmethod
     def _pick_input(names, keywords, required=True):
@@ -187,8 +170,12 @@ class OsorSdxlEngine(BaseAIEngine):
         else:
             img_nchw = np.zeros((1, 3, h, w), dtype=np.float32)
 
-        enc_in = self._encoder.get_inputs()[0]
-        z_lq = self._encoder.run(None, {enc_in.name: _cast_to_ort_input(img_nchw, enc_in)})[0].astype(np.float32)
+        # Stadio 1/3: VAE encoder (sessione aperta solo per questo stadio)
+        enc_sess = create_ort_session(self._encoder_path, provider=self._provider, cache_dir=self._cache_dir)
+        enc_in = enc_sess.get_inputs()[0]
+        z_lq = enc_sess.run(None, {enc_in.name: _cast_to_ort_input(img_nchw, enc_in)})[0].astype(np.float32)
+        del enc_sess
+        gc.collect()
         # Il fattore di scala SDXL è già integrato nell'encoder (vae_scale=1.0).
 
         if mask_u8 is not None:
@@ -207,48 +194,70 @@ class OsorSdxlEngine(BaseAIEngine):
         z = self._sqrt_alpha_prod * z_lq + self._sqrt_one_minus_alpha_prod * noise
         sample_in = np.concatenate([z, mask_lat, z_lq], axis=1)
 
+        # Stadio 2/3: UNet (sessione aperta solo per questo stadio)
+        unet_sess = create_ort_session(self._unet_path, provider=self._provider, cache_dir=self._cache_dir)
+        unet_inputs_by_name = {inp.name: inp for inp in unet_sess.get_inputs()}
+        unet_names = list(unet_inputs_by_name.keys())
+        in_sample = self._pick_input(unet_names, ('sample', 'latent', 'hidden', 'x'))
+        in_timestep = self._pick_input(unet_names, ('timestep', 't_emb', 't'))
+        in_encoder_hidden = self._pick_input(
+            unet_names, ('encoder_hidden_states', 'prompt', 'context', 'caption'), required=False
+        )
+        in_text_embeds = self._pick_input(
+            unet_names, ('text_embeds', 'pooled', 'add_text_embeds'), required=False
+        )
+        in_time_ids = self._pick_input(
+            unet_names, ('time_ids', 'add_time_ids'), required=False
+        )
+
         unet_inputs = {
-            self._in_sample: _cast_to_ort_input(sample_in, self._unet_inputs_by_name[self._in_sample]),
-            self._in_timestep: _cast_to_ort_input(
+            in_sample: _cast_to_ort_input(sample_in, unet_inputs_by_name[in_sample]),
+            in_timestep: _cast_to_ort_input(
                 np.array([self._timestep_val], dtype=np.int64),
-                self._unet_inputs_by_name[self._in_timestep],
+                unet_inputs_by_name[in_timestep],
             ),
         }
 
-        if self._in_encoder_hidden is not None:
+        if in_encoder_hidden is not None:
             prompt_emb = self._pick_prompt_tensor(('prompt_embeds', 'encoder_hidden_states', 'prompt'))
             if prompt_emb is None:
                 raise RuntimeError(f"Tensore prompt_embeds non trovato in osor-prompt.safetensors. Chiavi: {list(self._prompt_tensors.keys())}")
-            unet_inputs[self._in_encoder_hidden] = _cast_to_ort_input(
-                prompt_emb, self._unet_inputs_by_name[self._in_encoder_hidden]
+            unet_inputs[in_encoder_hidden] = _cast_to_ort_input(
+                prompt_emb, unet_inputs_by_name[in_encoder_hidden]
             )
 
-        if self._in_text_embeds is not None:
+        if in_text_embeds is not None:
             pooled_emb = self._pick_prompt_tensor(('pooled_prompt_embeds', 'text_embeds', 'pooled'))
             if pooled_emb is None:
                 raise RuntimeError(f"Tensore pooled_prompt_embeds non trovato in osor-prompt.safetensors. Chiavi: {list(self._prompt_tensors.keys())}")
-            unet_inputs[self._in_text_embeds] = _cast_to_ort_input(
-                pooled_emb, self._unet_inputs_by_name[self._in_text_embeds]
+            unet_inputs[in_text_embeds] = _cast_to_ort_input(
+                pooled_emb, unet_inputs_by_name[in_text_embeds]
             )
 
-        if self._in_time_ids is not None:
+        if in_time_ids is not None:
             time_ids = np.array([[h, w, 0, 0, h, w]], dtype=np.float32)
-            unet_inputs[self._in_time_ids] = _cast_to_ort_input(
-                time_ids, self._unet_inputs_by_name[self._in_time_ids]
+            unet_inputs[in_time_ids] = _cast_to_ort_input(
+                time_ids, unet_inputs_by_name[in_time_ids]
             )
 
         # Output UNet OSOR: [eps(4), mask_logits(1)] = 5 canali.
         # L'alpha head OSOR non interessa: la pezza viene composta per trasparenza
         # dal layer system, quindi usiamo solo eps (rimozione piena, senza blending
         # con l'originale che produrrebbe il "ghost" semi-trasparente).
-        unet_out = self._unet.run(None, unet_inputs)[0].astype(np.float32)
+        unet_out = unet_sess.run(None, unet_inputs)[0].astype(np.float32)
+        del unet_sess
+        gc.collect()
         eps = unet_out[:, :4, :, :]
 
         # Denoise one-step: pred_original_sample = (z - sqrt(1-alpha_prod) * eps) / sqrt(alpha_prod).
         z_out = (z - self._sqrt_one_minus_alpha_prod * eps) / self._sqrt_alpha_prod
 
-        dec_in = self._decoder.get_inputs()[0]
-        img_out = self._decoder.run(None, {dec_in.name: _cast_to_ort_input(z_out, dec_in)})[0].astype(np.float32)
+        # Stadio 3/3: VAE decoder (sessione aperta solo per questo stadio)
+        dec_sess = create_ort_session(self._decoder_path, provider=self._provider, cache_dir=self._cache_dir)
+        dec_in = dec_sess.get_inputs()[0]
+        img_out = dec_sess.run(None, {dec_in.name: _cast_to_ort_input(z_out, dec_in)})[0].astype(np.float32)
+        del dec_sess
+        gc.collect()
         if img_out.ndim == 4:
             img_out = np.transpose(img_out[0], (1, 2, 0))
         img_out = np.clip((img_out + 1.0) * 127.5, 0, 255).astype(np.uint8)

@@ -16,13 +16,16 @@
 #   Copyright 2019-2026(C) Andrea Donati
 
 
+import glob
 import hashlib
 import os
 import subprocess
+import sys
 import threading
 import atexit
 
 DAEMON_CODE = '''import sys
+import gc
 import pickle
 import struct
 import traceback
@@ -95,7 +98,8 @@ def main():
 
             elif action == "free_instance":
                 instance_id = payload["instance_id"]
-                del active_instances[instance_id]
+                active_instances.pop(instance_id, None)
+                gc.collect()
                 result = True
                 
             response = {"success": True, "result": result}
@@ -138,6 +142,41 @@ class CoreProcess:
         with open(self.daemon_script_path, "w", encoding="utf8") as f:
             f.write(DAEMON_CODE)
 
+    def _build_bridge_env(self):
+        bridge_env = os.environ.copy()
+        bridge_env.pop('PYTHONPATH', None)
+        runtime_root = os.path.dirname(os.path.dirname(os.path.abspath(self.python_executable)))
+
+        if sys.platform.startswith('linux'):
+            patterns = [
+                os.path.join(runtime_root, 'lib', 'python*', 'site-packages', 'nvidia', '*', 'lib'),
+                os.path.join(runtime_root, 'lib64', 'python*', 'site-packages', 'nvidia', '*', 'lib'),
+                os.path.join(runtime_root, 'site-packages', 'nvidia', '*', 'lib'),
+            ]
+            dirs = []
+            for pattern in patterns:
+                for path in glob.glob(pattern):
+                    if os.path.isdir(path) and path not in dirs:
+                        dirs.append(path)
+            if dirs:
+                existing = bridge_env.get('LD_LIBRARY_PATH', '')
+                bridge_env['LD_LIBRARY_PATH'] = os.pathsep.join(dirs + ([existing] if existing else []))
+        if os.name == 'nt':
+            patterns = [
+                os.path.join(runtime_root, 'Lib', 'site-packages', 'nvidia', '*', 'bin'),
+                os.path.join(runtime_root, 'site-packages', 'nvidia', '*', 'bin'),
+            ]
+            dirs = []
+            for pattern in patterns:
+                for path in glob.glob(pattern):
+                    if os.path.isdir(path) and path not in dirs:
+                        dirs.append(path)
+            if dirs:
+                existing = bridge_env.get('PATH', '')
+                bridge_env['PATH'] = os.pathsep.join(dirs + ([existing] if existing else []))
+
+        return bridge_env
+
     def start(self):
         with self.lock:
             if self.process is not None:
@@ -155,12 +194,7 @@ class CoreProcess:
                     os.path.join(logs_dir, "bridge_stderr.log"), "a", encoding="utf8"
                 )
 
-            bridge_env = os.environ.copy()
-            # Il daemon eredita il cwd di Blender: se il working directory
-            # (o una voce di PYTHONPATH) contiene un package dell'addon che
-            # shadowa un modulo stdlib (es. `socket`), il worker crasha con
-            # AttributeError. sys.path dei worker è gestito via payload.
-            bridge_env.pop("PYTHONPATH", None)
+            bridge_env = self._build_bridge_env()
 
             self.process = subprocess.Popen(
                 [

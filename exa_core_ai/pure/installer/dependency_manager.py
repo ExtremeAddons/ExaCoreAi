@@ -119,11 +119,25 @@ class DependencyManager:
         instructions = DependencyRegistry.get_install_instructions(self.hardware_profile, base_name)
         if instructions:
             packages = instructions['pkg'].split()
-            if version_spec and len(packages) == 1:
+            if version_spec and len(packages) == 1 and not re.search('[=<>!~]', packages[0]):
                 packages = [f'{packages[0]}{version_spec}']
             extra_args = list(instructions.get('extra_args', []))
             return (packages, extra_args)
         return ([clean_dep], [])
+
+    def _uninstall_onnxruntime_variants(self, executable_path, env):
+        try:
+            subprocess.run(
+                [executable_path, '-m', 'pip', 'uninstall', '-y',
+                 'onnxruntime', 'onnxruntime-gpu', 'onnxruntime-directml',
+                 'onnxruntime-rocm', 'onnxruntime-openvino'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                cwd=os.path.expanduser('~')
+            )
+        except Exception:
+            pass
 
     def _format_pip_line(self, dep_label, line, current_idx, total_deps):
         prefix = f"[{current_idx}/{total_deps}] {dep_label}"
@@ -136,6 +150,35 @@ class DependencyManager:
         if line.startswith("Installing collected dependencies:"):
             return f"{prefix}: installing dependencies..."
         return None
+
+    def _run_pip_install(self, executable_path, args, extra_args, packages, env, dep_label, current_step, total_deps, step_progress):
+        cmd = [executable_path] + args + extra_args + packages
+
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=env,
+            cwd=os.path.expanduser("~")
+        )
+
+        recent_logs = deque(maxlen=25)
+        for raw_line in iter(process.stdout.readline, ""):
+            self._check_cancel(process)
+            clean_line = raw_line.strip()
+            if not clean_line:
+                continue
+
+            recent_logs.append(clean_line)
+            status_msg = self._format_pip_line(dep_label, clean_line, current_step, total_deps)
+            if status_msg:
+                self._emit(status_msg, step_progress)
+
+        process.stdout.close()
+        process.wait()
+        return process.returncode, recent_logs
 
     def execute_installations(self):
         jobs = self.plan.get("jobs", [])
@@ -198,41 +241,45 @@ class DependencyManager:
                 self._emit(f"[{current_step}/{total_deps}] Preparing {dep}...", step_progress)
 
                 resolved_deps, extra_args = self._resolve_single_dependency(dep)
-                cmd = [executable_path] + args + extra_args + resolved_deps
 
-                process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                    env=env,
-                    cwd=os.path.expanduser("~")
+                if dep.strip().lower().startswith('onnxruntime'):
+                    self._uninstall_onnxruntime_variants(executable_path, env)
+
+                returncode, recent_logs = self._run_pip_install(
+                    executable_path, args, extra_args, resolved_deps, env, dep,
+                    current_step, total_deps, step_progress
                 )
 
-                recent_logs = deque(maxlen=25)
-                for raw_line in iter(process.stdout.readline, ""):
-                    self._check_cancel(process)
-                    clean_line = raw_line.strip()
-                    if not clean_line:
-                        continue
-
-                    recent_logs.append(clean_line)
-                    status_msg = self._format_pip_line(dep, clean_line, current_step, total_deps)
-                    if status_msg:
-                        self._emit(status_msg, step_progress)
-
-                process.stdout.close()
-                process.wait()
-
-                if process.returncode != 0:
-                    error_tail = "\n".join(recent_logs)
-                    raise RuntimeError(
-                        f"Errore durante l'installazione di '{dep}':\n{error_tail}"
+                if returncode != 0:
+                    is_gpu_onnxruntime = (
+                        resolved_deps != ['onnxruntime']
+                        and dep.strip().lower().startswith('onnxruntime')
                     )
-
-                # Record the actually installed dependency names
-                installed_dependencies.extend(resolved_deps)
+                    if self.hardware_profile.compute_backend != 'cpu' and is_gpu_onnxruntime:
+                        # Fallback automatico: riprova con onnxruntime CPU senza extra_args
+                        self._emit(
+                            f"[{current_step}/{total_deps}] Install GPU fallita, fallback onnxruntime CPU...",
+                            step_progress
+                        )
+                        self._uninstall_onnxruntime_variants(executable_path, env)
+                        fb_code, fb_logs = self._run_pip_install(
+                            executable_path, args, [], ['onnxruntime'], env, dep,
+                            current_step, total_deps, step_progress
+                        )
+                        if fb_code != 0:
+                            error_tail = "\n".join(fb_logs)
+                            raise RuntimeError(
+                                f"Errore durante l'installazione di '{dep}' (anche il fallback CPU è fallito):\n{error_tail}"
+                            )
+                        installed_dependencies.extend(['onnxruntime'])
+                    else:
+                        error_tail = "\n".join(recent_logs)
+                        raise RuntimeError(
+                            f"Errore durante l'installazione di '{dep}':\n{error_tail}"
+                        )
+                else:
+                    # Record the actually installed dependency names
+                    installed_dependencies.extend(resolved_deps)
 
                 completed_deps += 1
                 self._emit(f"[{completed_deps}/{total_deps}] Installed {dep}", completed_deps / total_deps)

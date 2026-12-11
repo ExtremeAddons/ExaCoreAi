@@ -17,11 +17,30 @@
 
 _TREE_DESC = "InpaintClient: client puro per l'orchestratore image AI (modelli ONNX + cartella) via bridge (zero bpy)."
 
+import concurrent.futures
 import json
 import os
 
 from .local_config_reader import LocalConfigReader
-from .py_bridge import bridge
+from .py_bridge import bridge, close_all_bridges
+
+
+_CHAIN_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix='inpaint-chain')
+
+
+def _chained(fut, fn):
+    """Ritorna un Future che si risolve con il risultato (eventualmente incatenato) di fn(fut.result()).
+
+    `fn` riceve il valore del future e restituisce il prossimo Future o un valore finale;
+    la catena viene risolta in un thread dedicato, senza mai bloccare chi chiama.
+    """
+    def _run(f):
+        value = fn(f.result())
+        while isinstance(value, concurrent.futures.Future):
+            value = value.result()
+        return value
+
+    return _CHAIN_EXECUTOR.submit(_run, fut)
 
 
 def _read_manifest_label(model_path, fallback):
@@ -44,16 +63,19 @@ class InpaintClient:
     def __init__(self):
         self._cached_model_path = None
         self._cached_instance_id = None
+        self._pending_future = None
+        self._daemon_alive = False  # False dopo cancel(): evita di ri-avviare un daemon per free_instance
 
     def release(self):
         """Libera l'istanza worker in cache (cambio modello o chiusura)."""
-        if self._cached_instance_id is not None:
+        if self._cached_instance_id is not None and self._daemon_alive:
             try:
                 bridge.free_instance(self._cached_instance_id)
             except Exception:
                 pass
             self._cached_instance_id = None
             self._cached_model_path = None
+            self._daemon_alive = False
 
     def list_models(self):
         """Ritorna i modelli di inpainting installati ([] se la config non c'è).
@@ -107,16 +129,19 @@ class InpaintClient:
         )
         self._cached_model_path = model_path
         self._cached_instance_id = instance_id
+        self._daemon_alive = True
         return instance_id
 
     def inpaint(self, model_name, image_bytes, mask_bytes, shape,
                 dtype="uint8", wrap_x=False, prompt="", feather_px=16,
-                target_size=None, model_path=None):
+                target_size=None, model_path=None, release_after: bool = True):
         """Esegue la pipeline sul worker in cache (istanza riusata finché il modello non cambia).
 
         Args:
             model_name (str): nome del modello come registrato in list_models()/config.
             model_path (str | None): percorso esplicito del modello (prende il posto della lookup by name).
+            release_after (bool): se True, libera l'istanza al termine dell'inferenza
+                restituingendo subito RAM/VRAM a Blender (default True).
 
         Returns:
             tuple: (result_bytes, result_dtype_str, result_shape).
@@ -142,3 +167,93 @@ class InpaintClient:
             # Errore di inference: l'istanza è potenzialmente corrotta, si libera al prossimo tentativo
             self.release()
             raise
+        finally:
+            if release_after:
+                self.release()
+
+    # ------------------------------------------------------------------
+    # API async a 3 passi (prepare -> infer -> finish): ogni chiamata restituisce
+    # un concurrent.futures.Future (worker nel processo isolato, main thread libero).
+    # L'istanza worker resta viva tra i 3 passi; release() solo al termine.
+    # ------------------------------------------------------------------
+    def _require_instance(self):
+        if self._cached_instance_id is None or not self._daemon_alive:
+            raise RuntimeError('Nessun job in corso: chiamare prima inpaint_prepare().')
+        return self._cached_instance_id
+
+    def inpaint_prepare(self, model_name, image_bytes, mask_bytes, shape,
+                        dtype='uint8', wrap_x=False, model_path=None):
+        """Fase 1 (preprocess) in background. Restituisce un Future.
+
+        Se l'istanza worker non è già calda, l'instantiation (caricamento modello)
+        resta asincrona e la catena si risolve con il risultato di prepare_step.
+        """
+        if model_path is None:
+            model_path = LocalConfigReader().get_asset(model_name)
+        kwargs = {'image_dtype': dtype, 'shape': shape, 'wrap_x': wrap_x}
+
+        def _prepare(instance_id):
+            return bridge.call_method(instance_id, 'prepare_step',
+                                      args=(image_bytes, mask_bytes), kwargs=kwargs, sync=False)
+
+        if self._cached_instance_id is not None and self._cached_model_path == model_path and self._daemon_alive:
+            self._pending_future = _prepare(self._cached_instance_id)
+            return self._pending_future
+
+        # Nuova istanza worker: instantiation + prepare in catena (mai il main thread)
+        self.release()
+        self._pending_future = None
+        instantiate_fut = bridge.instantiate(
+            module='pipeline_worker',
+            class_name='ImagePipelineWorker',
+            args=(model_path,),
+            sync=False,
+        )
+
+        def _on_instantiated(data):
+            instance_id = data['instance_id'] if isinstance(data, dict) else data
+            self._cached_model_path = model_path
+            self._cached_instance_id = instance_id
+            self._daemon_alive = True
+            return _prepare(instance_id)
+
+        self._pending_future = _chained(instantiate_fut, _on_instantiated)
+        return self._pending_future
+
+    def inpaint_infer(self, prompt=''):
+        """Fase 2 (inference GPU) in background. Restituisce un Future."""
+        instance_id = self._require_instance()
+        return bridge.call_method(instance_id, 'infer_step', kwargs={'prompt': prompt}, sync=False)
+
+    def inpaint_finish(self, feather_px=16, target_size=None):
+        """Fase 3 (postprocess) in background.
+
+        Restituisce un Future che si risolve con (result_bytes, result_dtype_str, result_shape).
+        """
+        instance_id = self._require_instance()
+        return bridge.call_method(instance_id, 'finish_step',
+                                  kwargs={'target_size': target_size, 'feather_px': feather_px}, sync=False)
+
+    def cancel(self):
+        """Annulla il job in corso: chiude TUTTI i bridge (processo worker incluso) e azzera la cache.
+
+        Usa close_all_bridges() (mai bridge.close(): lascerebbe l'istanza con ThreadPoolExecutor
+        spento nei registri, rompendo il run successivo). Idempotente, non solleva eccezioni.
+        """
+        try:
+            close_all_bridges()
+        except Exception:
+            pass
+
+        pending = getattr(self, '_pending_future', None)
+        self._pending_future = None
+        if pending is not None:
+            # Drena il future in volo (il processo è appena stato chiuso: si risolve subito con errore)
+            try:
+                pending.result(timeout=2.0)
+            except Exception:
+                pass
+
+        self._cached_instance_id = None
+        self._cached_model_path = None
+        self._daemon_alive = False

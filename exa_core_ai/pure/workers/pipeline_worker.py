@@ -16,7 +16,7 @@
 #   Copyright 2019-2026(C) Andrea Donati
 
 
-_TREE_DESC = "ImagePipelineWorker: entry-point bridge per l'orchestratore (registry engine + manifest + run su buffer byte)."
+_TREE_DESC = "ImagePipelineWorker: entry-point bridge per l'orchestratore (registry engine + manifest + run/3-step su buffer byte)."
 import json
 import os
 import numpy as np
@@ -85,6 +85,58 @@ class ImagePipelineWorker:
         self.model_path = model_path
         self.engine = select_engine(model_path)
         self.orchestrator = ImageAIOrchestrator(self.engine, AdaptiveUpscaler())
+        self._job_state = None
+
+    def _rebuild_arrays(self, image_bytes, mask_bytes, image_dtype, shape):
+        """Ricostruisce gli array NumPy dai byte grezzi (shape obbligatoria)."""
+        if shape is None or len(shape) < 2:
+            raise ValueError("shape (h, w[, c]) obbligatoria per ricostruire gli array.")
+        h, w = int(shape[0]), int(shape[1])
+
+        if image_bytes:
+            dtype = np.float32 if str(image_dtype).lower() == "float32" else np.uint8
+            channels = int(shape[2]) if len(shape) > 2 and shape[2] else 3
+            image_arr = np.frombuffer(image_bytes, dtype=dtype).reshape((h, w, channels))
+        else:
+            image_arr = None
+
+        if mask_bytes:
+            mask_arr = np.frombuffer(mask_bytes, dtype=np.uint8).reshape((h, w))
+        else:
+            mask_arr = None
+        return image_arr, mask_arr
+
+    def prepare_step(self, image_bytes, mask_bytes, image_dtype="uint8", shape=None, wrap_x=False):
+        """Fase 1 (preprocess): crop/tone map/downscale. Salva lo stato del job sull'istanza."""
+        image_arr, mask_arr = self._rebuild_arrays(image_bytes, mask_bytes, image_dtype, shape)
+        if image_arr is None:
+            raise ValueError("prepare_step richiede un'immagine sorgente (inpainting locale).")
+        self._job_state = self.orchestrator.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x)
+        return True
+
+    def infer_step(self, prompt="", **kwargs):
+        """Fase 2 (inference GPU): esegue il passo lungo usando lo stato di prepare_step."""
+        if self._job_state is None:
+            raise ValueError("infer_step senza prepare_step: nessun job in corso.")
+        self.orchestrator.infer_local_inpainting(self._job_state, prompt=prompt, **kwargs)
+        return True
+
+    def finish_step(self, target_size=None, feather_px=16):
+        """Fase 3 (postprocess): upscale/inverse tone map/stitch. Pulisce lo stato del job.
+
+        Returns:
+            tuple: (result_bytes, result_dtype_str, result_shape).
+        """
+        if self._job_state is None:
+            raise ValueError("finish_step senza prepare_step: nessun job in corso.")
+        try:
+            result = self.orchestrator.finish_local_inpainting(
+                self._job_state, target_size=target_size, feather_px=feather_px)
+        finally:
+            self._job_state = None
+
+        result_dtype_str = "float32" if result.dtype == np.float32 else "uint8"
+        return result.tobytes(), result_dtype_str, tuple(result.shape)
 
     def run(self, image_bytes, mask_bytes, image_dtype="uint8", shape=None,
             prompt="", target_size=None, wrap_x=False, feather_px=16, **kwargs):
@@ -104,22 +156,7 @@ class ImagePipelineWorker:
         Returns:
             tuple: (result_bytes, result_dtype_str, result_shape).
         """
-        if shape is None or len(shape) < 2:
-            raise ValueError("shape (h, w[, c]) obbligatoria per ricostruire gli array.")
-        h, w = int(shape[0]), int(shape[1])
-
-        # Ricostruzione degli array NumPy dai byte grezzi ricevuti dal client
-        if image_bytes:
-            dtype = np.float32 if str(image_dtype).lower() == "float32" else np.uint8
-            channels = int(shape[2]) if len(shape) > 2 and shape[2] else 3
-            image_arr = np.frombuffer(image_bytes, dtype=dtype).reshape((h, w, channels))
-        else:
-            image_arr = None
-
-        if mask_bytes:
-            mask_arr = np.frombuffer(mask_bytes, dtype=np.uint8).reshape((h, w))
-        else:
-            mask_arr = None
+        image_arr, mask_arr = self._rebuild_arrays(image_bytes, mask_bytes, image_dtype, shape)
 
         result = self.orchestrator.run(
             image_arr=image_arr,

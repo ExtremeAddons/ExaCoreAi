@@ -28,14 +28,18 @@ class DependencyRegistry:
         registry = {
             "onnxruntime": {
                 "windows": {
-                    "cuda": {"pkg": "onnxruntime_gpu", "extra_args": []},
-                    "directml": {"pkg": "onnxruntime_directml", "extra_args": []},
+                    "cuda13": {"pkg": "onnxruntime-gpu[cuda,cudnn]", "extra_args": []},
+                    "cuda12": {"pkg": "onnxruntime-gpu[cuda,cudnn]>=1.24.4,<1.27", "extra_args": []},
+                    "cuda": {"pkg": "onnxruntime-gpu[cuda,cudnn]>=1.24.4,<1.27", "extra_args": []},
+                    "directml": {"pkg": "onnxruntime-directml", "extra_args": []},
                     "cpu": {"pkg": "onnxruntime", "extra_args": []}
                 },
                 "linux": {
-                    "cuda": {"pkg": "onnxruntime_gpu", "extra_args": []},
-                    "rocm": {"pkg": "onnxruntime_rocm", "extra_args": []},
-                    "openvino": {"pkg": "onnxruntime_openvino", "extra_args": []},
+                    "cuda13": {"pkg": "onnxruntime-gpu[cuda,cudnn]", "extra_args": []},
+                    "cuda12": {"pkg": "onnxruntime-gpu[cuda,cudnn]>=1.24.4,<1.27", "extra_args": []},
+                    "cuda": {"pkg": "onnxruntime-gpu[cuda,cudnn]>=1.24.4,<1.27", "extra_args": []},
+                    "rocm": {"pkg": "onnxruntime-rocm", "extra_args": []},
+                    "openvino": {"pkg": "onnxruntime-openvino", "extra_args": []},
                     "cpu": {"pkg": "onnxruntime", "extra_args": []}
                 },
                 'macos': {

@@ -270,6 +270,78 @@ def test_orchestrator_empty_mask():
     print("[OK] Orchestrator maschera vuota -> pezza completamente trasparente")
 
 
+def test_orchestrator_three_steps_matches_run():
+    """prepare + infer + finish (3 chiamate separate) deve coincidere byte-a-byte con run() unico."""
+    engine = StubEngine(size=(1024, 1024))
+    h, w = 2048, 4096
+    img = np.random.default_rng(7).integers(0, 255, (h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[1000:1200, 2000:2200] = 255
+
+    one_shot = ImageAIOrchestrator(engine).run(image_arr=img, mask_arr=mask, prompt='p')
+
+    orch = ImageAIOrchestrator(engine)
+    state = orch.prepare_local_inpainting(img, mask, wrap_x=False)
+    assert state['empty'] is False and state['in_img'] is not None
+    orch.infer_local_inpainting(state, prompt='p')
+    assert state['out_u8'] is not None
+    three_steps = orch.finish_local_inpainting(state, target_size=None, feather_px=16)
+
+    assert three_steps.dtype == one_shot.dtype
+    assert np.array_equal(three_steps, one_shot), "3-step diverge da run() byte-a-byte"
+    print("[OK] Orchestrator 3-step (prepare/infer/finish) == run() byte-a-byte")
+
+
+def test_orchestrator_three_steps_empty_mask():
+    """Con maschera vuota: infer è no-op e finish restituisce la pezza trasparente."""
+    engine = StubEngine(size=(512, 512))
+    img = np.random.default_rng(3).integers(0, 255, (512, 512, 3), dtype=np.uint8)
+    mask = np.zeros((512, 512), dtype=np.uint8)
+
+    one_shot = ImageAIOrchestrator(engine).run(image_arr=img, mask_arr=mask)
+
+    orch = ImageAIOrchestrator(engine)
+    state = orch.prepare_local_inpainting(img, mask)
+    assert state['empty'] is True
+    orch.infer_local_inpainting(state)
+    assert state['out_u8'] is None, "infer con maschera vuota deve essere no-op"
+    three_steps = orch.finish_local_inpainting(state)
+    assert np.array_equal(three_steps, one_shot), "3-step (maska vuota) diverge da run()"
+    print("[OK] Orchestrator 3-step con maschera vuota == run()")
+
+
+def test_worker_three_steps_matches_run():
+    """A livello worker: prepare_step + infer_step + finish_step == run() su byte grezzi."""
+    from pipeline_worker import ImagePipelineWorker
+
+    engine = StubEngine(size=(1024, 1024))
+    h, w = 2048, 4096
+    img = np.random.default_rng(7).integers(0, 255, (h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[1000:1200, 2000:2200] = 255
+
+    class WorkerStub(ImagePipelineWorker):
+        def __init__(self):
+            self.model_path = 'stub'
+            self.engine = engine
+            from image_pipeline.upscaler import AdaptiveUpscaler
+            self.orchestrator = ImageAIOrchestrator(engine, AdaptiveUpscaler())
+            self._job_state = None
+
+    one_shot = WorkerStub().run(img.tobytes(), mask.tobytes(), shape=(h, w, 3), prompt='p')
+
+    worker = WorkerStub()
+    worker.prepare_step(img.tobytes(), mask.tobytes(), shape=(h, w, 3))
+    assert worker._job_state is not None
+    worker.infer_step(prompt='p')
+    three_steps = worker.finish_step()
+    assert worker._job_state is None, "finish_step deve pulire lo stato del job"
+
+    assert one_shot[1] == three_steps[1] and one_shot[2] == three_steps[2]
+    assert one_shot[0] == three_steps[0], "worker 3-step diverge da run() byte-a-byte"
+    print("[OK] Worker 3-step (prepare/infer/finish_step) == run() byte-a-byte")
+
+
 def main():
     tests = [
         test_tone_mapper_hdr_roundtrip,
@@ -285,6 +357,9 @@ def main():
         test_orchestrator_local_inpainting,
         test_orchestrator_float32_below_one,
         test_orchestrator_empty_mask,
+        test_orchestrator_three_steps_matches_run,
+        test_orchestrator_three_steps_empty_mask,
+        test_worker_three_steps_matches_run,
     ]
     failures = 0
     for t in tests:
