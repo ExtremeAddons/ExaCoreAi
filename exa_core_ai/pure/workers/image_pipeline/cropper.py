@@ -64,7 +64,7 @@ def _build_outward_alpha(mask_u8, feather_px):
 class RegionCropper:
     """Estrae la regione di lavoro attorno alla maschera e ricompone il risultato con alpha morbido."""
 
-    def extract(self, img_arr, mask_arr, ctx, min_side=1024, pad_ratio=0.35, wrap_x=False, extra_pad=0):
+    def extract(self, img_arr, mask_arr, ctx, min_side=1024, pad_ratio=0.65, wrap_x=False, extra_pad=0):
         """Taglia una finestra quadrata attorno alla maschera.
 
         Args:

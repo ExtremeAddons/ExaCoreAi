@@ -20,6 +20,7 @@ _TREE_DESC = 'OsorSdxlEngine (BaseAIEngine): inference 1-step SDXL inpaint ONNX 
 import gc
 import json
 import os
+import sys
 import time
 import numpy as np
 from image_pipeline.base_engine import BaseAIEngine
@@ -88,7 +89,9 @@ def _ddpm_noise_ratios(timestep, num_train_timesteps=1000, beta_start=0.00085, b
 
 class OsorSdxlEngine(BaseAIEngine):
     REQUIRED_FILES = ('vae_encoder.onnx', 'unet.onnx', 'vae_decoder.onnx', 'osor-prompt.safetensors')
-    DEFAULT_NATIVE_SIZE = (1024, 1024)
+    # Risoluzione reale di addestramento/inferenza di OSOR SDXL Inpainting Phase II;
+    # sovrascrivibile via 'native_size' in model_manifest.json
+    DEFAULT_NATIVE_SIZE = (512, 512)
     PREFERRED_PROVIDERS = [
         'CUDAExecutionProvider',
         'DmlExecutionProvider',
@@ -217,7 +220,11 @@ class OsorSdxlEngine(BaseAIEngine):
 
         # OSOR one-step: l'UNet riceve il latente NOISY z = add_noise(z_lq, noise, t=model_t),
         # non il latente pulito; il terzo canale è z_lq (pulito), non l'immagine mascherata.
-        noise = np.random.randn(*z_lq.shape).astype(np.float32)
+        seed = self.config.get('seed')
+        if isinstance(seed, int):
+            noise = np.random.default_rng(int(seed)).standard_normal(z_lq.shape).astype(np.float32)
+        else:
+            noise = np.random.randn(*z_lq.shape).astype(np.float32)
         z = self._sqrt_alpha_prod * z_lq + self._sqrt_one_minus_alpha_prod * noise
         sample_in = np.concatenate([z, mask_lat, z_lq], axis=1)
 
@@ -291,8 +298,22 @@ class OsorSdxlEngine(BaseAIEngine):
             # esposta via last_pred_alpha (per il post-processing della pezza).
             alpha_logits = np.clip(unet_out[:, 4:5, :, :], -30.0, 30.0)
             alpha_lat = 1.0 / (1.0 + np.exp(-alpha_logits))
-            z_out = alpha_lat * z0_pred + (1.0 - alpha_lat) * z_lq
-            self.last_pred_alpha = alpha_lat[0, 0].astype(np.float32)
+            # Copertura totale dentro la maschera utente: nessun pixel di z_lq
+            # (l'oggetto originale) può trasparire; fuori, alpha_lat resta attivo
+            # per rimuovere le ombre di contatto
+            alpha_blend = np.maximum(alpha_lat, mask_lat)
+            z_out = alpha_blend * z0_pred + (1.0 - alpha_blend) * z_lq
+            self.last_pred_alpha = alpha_blend[0, 0].astype(np.float32)
+
+            # Diagnostica compatta per la taratura futura del timestep via model_manifest.json
+            inside = mask_lat > 0.5
+            if bool(inside.any()):
+                a = alpha_lat[0, 0][inside[0, 0]]
+                print(
+                    f"[OSOR] {w}x{h} t={self._timestep_val} "
+                    f"alpha_lat(min={a.min():.3f} mean={a.mean():.3f} max={a.max():.3f})",
+                    file=sys.stderr,
+                )
         else:
             z_out = z0_pred
 

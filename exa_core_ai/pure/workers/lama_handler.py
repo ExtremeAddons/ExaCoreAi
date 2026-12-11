@@ -71,6 +71,9 @@ class LamaInpainter(BaseAIEngine):
             config (dict | None): configurazione opzionale (es. da model_manifest.json); conservata per uniformita' col registry.
         """
         self.config = config or {}
+        # Lato lungo massimo (px) per i modelli a dimensioni dinamiche: sopra questo limite
+        # pre_elaborazione ridimensiona in sicurezza invece di passare al tiling. <= 0 disabilita.
+        self.max_dynamic_side = int(self.config.get('max_dynamic_side', 512))
         # Il caricamento del modello avviene qui e i pesi restano ancorati in memoria RAM o VRAM
         cache_dir = os.path.join(os.path.dirname(model_path), '.ort_cache')
         self._ort_info = {}
@@ -131,8 +134,10 @@ class LamaInpainter(BaseAIEngine):
                 mask_array = mask_array[..., 0]
             mask_array = np.ascontiguousarray(mask_array)
 
-        # Modelli dinamici su immagini grandi: tiling per evitare picchi di memoria
-        if self.model_height is None and max(img_array.shape[:2]) > self.TILE_SIZE:
+        # Modelli dinamici su immagini grandi: tiling per evitare picchi di memoria;
+        # con max_dynamic_side attivo la pre_elaborazione ridimensiona in sicurezza,
+        # quindi il crop non viene mai spezzato tra tile indipendenti
+        if self.model_height is None and max(img_array.shape[:2]) > self.TILE_SIZE and self.max_dynamic_side <= 0:
             final_image = self._inpaint_tiled(img_array, mask_array, reporter=reporter)
         else:
             final_image = self._inpaint_direct(img_array, mask_array, reporter=reporter)
@@ -152,12 +157,19 @@ class LamaInpainter(BaseAIEngine):
             the image is transposed to CHW layout as required by ONNX.
         """
         # Modelli a risoluzione fissa: ricalchiamo immagine e maschera sulle dimensioni del modello;
-        # modelli dinamici: usiamo la dimensione in ingresso allineata al multiplo di 8 (stride LaMa)
+        # modelli dinamici: partiamo dalla dimensione in ingresso allineata al multiplo di 8 (stride LaMa);
+        # con max_dynamic_side attivo (>0) il lato lungo non lo supera mai, così infer() resta diretto
         if self.model_height is not None and self.model_width is not None:
             target_w, target_h = self.model_width, self.model_height
         else:
-            target_w = max(8, int(round(image_array.shape[1] / 8.0)) * 8)
-            target_h = max(8, int(round(image_array.shape[0] / 8.0)) * 8)
+            orig_w, orig_h = image_array.shape[1], image_array.shape[0]
+            target_w, target_h = orig_w, orig_h
+            if self.max_dynamic_side > 0 and max(orig_w, orig_h) > self.max_dynamic_side:
+                scale = self.max_dynamic_side / float(max(orig_w, orig_h))
+                target_w = int(round(orig_w * scale))
+                target_h = int(round(orig_h * scale))
+            target_w = max(8, int(round(target_w / 8.0)) * 8)
+            target_h = max(8, int(round(target_h / 8.0)) * 8)
 
         img = np.array(Image.fromarray(image_array).resize((target_w, target_h), Image.BILINEAR))
 
@@ -239,8 +251,9 @@ class LamaInpainter(BaseAIEngine):
         img_array = np.frombuffer(image_bytes, dtype=np.uint8).reshape(shape)
         mask_array = np.frombuffer(mask_bytes, dtype=np.uint8).reshape((shape[0], shape[1]))
 
-        # Modelli dinamici su immagini grandi: usa il tiling per evitare picchi di memoria
-        if self.model_height is None and max(img_array.shape[:2]) > self.TILE_SIZE:
+        # Modelli dinamici su immagini grandi: usa il tiling per evitare picchi di memoria;
+        # con max_dynamic_side attivo la pre_elaborazione ridimensiona in sicurezza
+        if self.model_height is None and max(img_array.shape[:2]) > self.TILE_SIZE and self.max_dynamic_side <= 0:
             final_image = self._inpaint_tiled(img_array, mask_array)
         else:
             final_image = self._inpaint_direct(img_array, mask_array)

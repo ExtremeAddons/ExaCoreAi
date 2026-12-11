@@ -403,6 +403,70 @@ def test_worker_three_steps_matches_run():
     print("[OK] Worker 3-step (prepare/infer/finish_step) == run() byte-a-byte")
 
 
+def test_lama_dynamic_resize_no_tiling():
+    """Modello dinamico (model_height=None): pre_elaborazione limita il lato lungo a
+    max_dynamic_side (512) in multipli di 8 e infer restituisce la dimensione originale
+    senza attivare il tiling."""
+    from lama_handler import LamaInpainter
+
+    class StubInput:
+        def __init__(self, name):
+            self.name = name
+
+        def __repr__(self):
+            return f"Stub({self.name})"
+
+    class StubSession:
+        def __init__(self):
+            self.runs = 0
+            self.last_hw = None
+
+        def get_inputs(self):
+            return [StubInput('image'), StubInput('mask')]
+
+        def get_outputs(self):
+            return [StubInput('output')]
+
+        def run(self, output_names, inputs):
+            self.runs += 1
+            h, w = inputs['image'].shape[2], inputs['image'].shape[3]
+            self.last_hw = (h, w)
+            return [np.full((1, 3, h, w), 0.5, dtype=np.float32)]
+
+    session = StubSession()
+    inpainter = LamaInpainter.__new__(LamaInpainter)
+    inpainter.config = {}
+    inpainter.max_dynamic_side = 512
+    inpainter.session = session
+    inpainter.input_name_image = 'image'
+    inpainter.input_name_mask = 'mask'
+    inpainter.output_name = 'output'
+    inpainter.model_height = None
+    inpainter.model_width = None
+
+    h, w = 1024, 1024
+    img = np.random.default_rng(5).integers(0, 256, (h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[462:562, 462:562] = 255
+
+    # pre_elaborazione: lato lungo limitato a 512 (multiplo di 8)
+    t_img, t_mask = inpainter.pre_elaborazione(img, mask)
+    assert t_img.shape == (1, 3, 512, 512), f"shape atteso (1,3,512,512), ottenuto {t_img.shape}"
+    assert t_mask.shape == (1, 1, 512, 512)
+
+    # infer: una sola chiamata di sessione (nessun tiling), output alla dimensione originale
+    out = inpainter.infer(image_u8=img, mask_u8=mask)
+    assert session.runs == 1, f"attesa 1 chiamata (no tiling), ottenute {session.runs}"
+    assert session.last_hw == (512, 512), f"input modello atteso 512x512, ottenuto {session.last_hw}"
+    assert out.shape == (h, w, 3) and out.dtype == np.uint8, f"out atteso ({h},{w},3) uint8, ottenuto {out.shape} {out.dtype}"
+
+    # max_dynamic_side <= 0 disabilita il limite: pre_elaborazione usa la dimensione in ingresso
+    inpainter.max_dynamic_side = 0
+    t_img2, _ = inpainter.pre_elaborazione(img, mask)
+    assert t_img2.shape == (1, 3, h, w), f"limite disabilitato: atteso (1,3,{h},{w}), ottenuto {t_img2.shape}"
+    print("[OK] LamaInpainter dinamico: 1024x1024 -> modello 512x512 (multipli di 8), no tiling, out 1024x1024")
+
+
 def main():
     tests = [
         test_tone_mapper_hdr_roundtrip,
@@ -423,6 +487,7 @@ def main():
         test_outward_feather_preserves_opaque_interior,
         test_match_exposure_ignores_masked_object,
         test_worker_three_steps_matches_run,
+        test_lama_dynamic_resize_no_tiling,
     ]
     failures = 0
     for t in tests:
