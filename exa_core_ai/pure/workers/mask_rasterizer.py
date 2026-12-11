@@ -29,7 +29,7 @@ class MaskRasterizer:
     attraversa il seam equirettangolare (coordinate RAW, senza modulo).
     """
 
-    def rasterize(self, polygons, width, height, wrap_around=False, blur=0):
+    def rasterize(self, polygons, width, height, wrap_around=False, blur=0, expand=0):
         """Disegna i poligoni su una maschera nera e restituisce i byte grezzi.
 
         Args:
@@ -42,6 +42,8 @@ class MaskRasterizer:
                 equirettangolare (seam left/right).
             blur (int): raggio del GaussianBlur applicato dopo il fill;
                 0 = nessun blur.
+            expand (int): dilatazione (>0) o erosione (<0) della maschera in
+                pixel; 0 = nessuna modifica.
 
         Returns:
             bytes: maschera grigia uint8 (W x H), 255 = area da inpaintare.
@@ -69,6 +71,15 @@ class MaskRasterizer:
 
         for polygon in all_polygons:
             draw.polygon(polygon, fill=255)
+
+        # Dilatazione/erosione morfologica della maschera (MaxFilter = dilata,
+        # MinFilter = erode). Kernel di lato 2*|expand|+1 ≈ spostamento di |expand| px.
+        if expand:
+            kernel = 2 * abs(int(expand)) + 1
+            if expand > 0:
+                mask = mask.filter(ImageFilter.MaxFilter(kernel))
+            else:
+                mask = mask.filter(ImageFilter.MinFilter(kernel))
 
         if blur and blur > 0:
             mask = mask.filter(ImageFilter.GaussianBlur(radius=blur))

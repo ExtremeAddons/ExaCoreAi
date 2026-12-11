@@ -128,3 +128,48 @@ class RegionCropper:
         if ctx.shift_x != 0:
             base_img[:] = np.roll(base_img, -ctx.shift_x, axis=1)
         return base_img
+
+    def place_patch(self, full_img, patch, crop_mask, ctx, feather_px=0):
+        """Compone il risultato come pezza RGBA a dimensione piena.
+
+        RGB = contenuto inpaintato (patch), A = maschera utente (eventualmente
+        sfumata di `feather_px`). Fuori dalla regione di lavoro l'alpha è 0
+        (trasparente): la pezza viene poi composta per trasparenza dal layer
+        system sopra l'immagine originale.
+
+        Args:
+            full_img (np.ndarray): immagine completa (riferimento per dtype/dimensione).
+            patch (np.ndarray): risultato della pipeline sulla regione cropped (HxWxC).
+            crop_mask (np.ndarray): maschera della regione (stessa geometria di patch).
+            ctx (PipelineContext): contesto con crop_coords/shift_x da extract().
+            feather_px (int): raggio del blur gaussiano per l'alpha; 0 = bordo netto.
+
+        Returns:
+            np.ndarray: immagine completa RGBA (float32 se la base è float32, altrimenti uint8).
+        """
+        h, w = full_img.shape[:2]
+        channels = patch.shape[2]
+        if crop_mask.ndim == 3:
+            crop_mask = crop_mask[..., 0]
+
+        # Alpha: maschera netta (feather 0) o sfumata con blur gaussiano.
+        if feather_px and feather_px > 0:
+            alpha_u8 = np.array(
+                Image.fromarray(crop_mask).filter(ImageFilter.GaussianBlur(radius=feather_px))
+            )
+        else:
+            alpha_u8 = np.ascontiguousarray(crop_mask)
+
+        is_float = (full_img.dtype == np.float32)
+        result = np.zeros((h, w, channels + 1), dtype=np.float32 if is_float else np.uint8)
+        x0, y0, x1, y1 = ctx.crop_coords
+        result[y0:y1, x0:x1, :channels] = patch
+        if is_float:
+            result[y0:y1, x0:x1, channels] = alpha_u8.astype(np.float32) / 255.0
+        else:
+            result[y0:y1, x0:x1, channels] = alpha_u8.astype(np.uint8)
+
+        # Ripristino della rotazione wrap-around 360
+        if ctx.shift_x != 0:
+            result[:] = np.roll(result, -ctx.shift_x, axis=1)
+        return result

@@ -232,12 +232,14 @@ def test_orchestrator_local_inpainting():
     mask[1000:1200, 2000:2200] = 255
 
     out = ImageAIOrchestrator(engine).run(image_arr=img, mask_arr=mask)
-    assert out.shape == (h, w, 3) and out.dtype == np.uint8
-    # Fuori dalla regione di lavoro l'immagine resta identica al sorgente
-    assert np.array_equal(out[0:100, 0:100], img_before[0:100, 0:100])
+    assert out.shape == (h, w, 4) and out.dtype == np.uint8
+    # Fuori dalla regione di lavoro: completamente trasparente (alpha 0)
+    assert np.all(out[0:100, 0:100] == 0)
+    # Nella regione mascherata l'alpha è opaco (255)
+    assert out[1100, 2100, 3] == 255
     # L'array in ingresso non deve essere mai mutato dalla pipeline
     assert np.array_equal(img, img_before), "image_arr di ingresso è stato mutato da run()"
-    print("[OK] Orchestrator inpainting locale: fuori crop invariato, input non mutato")
+    print("[OK] Orchestrator inpainting locale -> pezza RGBA trasparente, input non mutato")
 
 
 def test_orchestrator_float32_below_one():
@@ -250,20 +252,22 @@ def test_orchestrator_float32_below_one():
     mask[400:600, 900:1100] = 255
 
     out = ImageAIOrchestrator(engine).run(image_arr=img, mask_arr=mask)
+    assert out.shape == (h, w, 4), f"shape atteso (h, w, 4), ottenuto {out.shape}"
     assert out.dtype == np.float32, f"dtype atteso float32, ottenuto {out.dtype}"
     assert out.max() <= 1.0, f"scala 0..1 violata: max={out.max()} (sovracodifica 0..255?)"
-    # Fuori dal crop il valore lineare originale resta intatto
-    assert abs(float(out[10, 10, 0]) - float(img_before[10, 10, 0])) < 1e-6, "fuori crop mutato"
+    # Fuori dal crop l'alpha è 0 (trasparente)
+    assert float(out[10, 10, 3]) == 0.0, "alpha fuori crop non trasparente"
     assert np.array_equal(img, img_before), "image_arr di ingresso è stato mutato da run()"
-    print("[OK] Orchestrator float32 <= 1.0: output float32 in scala 0..1, input non mutato")
+    print("[OK] Orchestrator float32 <= 1.0: pezza RGBA float32 in scala 0..1, input non mutato")
 
 
 def test_orchestrator_empty_mask():
     engine = StubEngine()
     img = np.random.default_rng(3).integers(0, 255, (512, 512, 3), dtype=np.uint8)
     out = ImageAIOrchestrator(engine).run(image_arr=img, mask_arr=np.zeros((512, 512), dtype=np.uint8))
-    assert np.array_equal(out, img)
-    print("[OK] Orchestrator maschera vuota -> immagine invariata")
+    assert out.shape == (512, 512, 4)
+    assert np.all(out == 0)
+    print("[OK] Orchestrator maschera vuota -> pezza completamente trasparente")
 
 
 def main():

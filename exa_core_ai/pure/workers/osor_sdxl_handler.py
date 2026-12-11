@@ -71,6 +71,18 @@ def _cast_to_ort_input(arr: np.ndarray, ort_input) -> np.ndarray:
     return np.ascontiguousarray(arr.astype(target_dtype))
 
 
+def _ddpm_noise_ratios(timestep, num_train_timesteps=1000, beta_start=0.00085, beta_end=0.012):
+    """Rapporti DDPM (scaled_linear) di SDXL-Inpainting 0.1 per il timestep OSOR one-step.
+
+    Restituisce (sqrt_alpha_prod, sqrt_one_minus_alpha_prod), gli stessi valori usati da
+    add_noise() e step() del DDPMScheduler di diffusers per il timestep indicato.
+    """
+    betas = np.linspace(beta_start ** 0.5, beta_end ** 0.5, num_train_timesteps, dtype=np.float64) ** 2
+    alphas_cumprod = np.cumprod(1.0 - betas)
+    alpha_prod = float(alphas_cumprod[int(timestep)])
+    return float(np.sqrt(alpha_prod)), float(np.sqrt(1.0 - alpha_prod))
+
+
 class OsorSdxlEngine(BaseAIEngine):
     REQUIRED_FILES = ('vae_encoder.onnx', 'unet.onnx', 'vae_decoder.onnx', 'osor-prompt.safetensors')
     DEFAULT_NATIVE_SIZE = (1024, 1024)
@@ -104,7 +116,8 @@ class OsorSdxlEngine(BaseAIEngine):
             self._native_size = self.DEFAULT_NATIVE_SIZE
 
         self._vae_scale = float(self.config.get('vae_scale', 1.0))
-        self._timestep_val = float(self.config.get('timestep', 999.0))
+        self._timestep_val = int(self.config.get('timestep', 400))
+        self._sqrt_alpha_prod, self._sqrt_one_minus_alpha_prod = _ddpm_noise_ratios(self._timestep_val)
 
         import onnxruntime as ort
         if provider is None:
@@ -133,9 +146,6 @@ class OsorSdxlEngine(BaseAIEngine):
             unet_names, ('time_ids', 'add_time_ids'), required=False
         )
         self._in_mask = self._pick_input(unet_names, ('mask',), required=False)
-
-        sample_shape = self._unet_inputs_by_name[self._in_sample].shape
-        self._latent_channels = int(sample_shape[1]) if len(sample_shape) >= 4 and isinstance(sample_shape[1], int) else None
 
     @staticmethod
     def _pick_input(names, keywords, required=True):
@@ -178,9 +188,8 @@ class OsorSdxlEngine(BaseAIEngine):
             img_nchw = np.zeros((1, 3, h, w), dtype=np.float32)
 
         enc_in = self._encoder.get_inputs()[0]
-        latent = self._encoder.run(None, {enc_in.name: _cast_to_ort_input(img_nchw, enc_in)})[0].astype(np.float32)
-        if self._vae_scale != 1.0:
-            latent = latent * self._vae_scale
+        z_lq = self._encoder.run(None, {enc_in.name: _cast_to_ort_input(img_nchw, enc_in)})[0].astype(np.float32)
+        # Il fattore di scala SDXL è già integrato nell'encoder (vae_scale=1.0).
 
         if mask_u8 is not None:
             mask_full = np.array(Image.fromarray(mask_u8).resize((w, h), Image.NEAREST)).astype(np.float32) / 255.0
@@ -190,32 +199,21 @@ class OsorSdxlEngine(BaseAIEngine):
             ).astype(np.float32) / 255.0
             mask_lat = mask_lat[None, None]
         else:
-            mask_bin = np.zeros((h, w), dtype=np.float32)
             mask_lat = np.zeros((1, 1, h // 8, w // 8), dtype=np.float32)
 
-        if self._latent_channels == 9 and latent.shape[1] == 4:
-            masked_img_nchw = img_nchw * (1.0 - mask_bin[None, None])
-            masked_latent = self._encoder.run(
-                None, {enc_in.name: _cast_to_ort_input(masked_img_nchw, enc_in)}
-            )[0].astype(np.float32)
-            if self._vae_scale != 1.0:
-                masked_latent = masked_latent * self._vae_scale
-            sample_in = np.concatenate([latent, mask_lat, masked_latent], axis=1)
-        elif self._latent_channels == 5 and latent.shape[1] == 4:
-            sample_in = np.concatenate([latent, mask_lat], axis=1)
-        else:
-            sample_in = latent
+        # OSOR one-step: l'UNet riceve il latente NOISY z = add_noise(z_lq, noise, t=model_t),
+        # non il latente pulito; il terzo canale è z_lq (pulito), non l'immagine mascherata.
+        noise = np.random.randn(*z_lq.shape).astype(np.float32)
+        z = self._sqrt_alpha_prod * z_lq + self._sqrt_one_minus_alpha_prod * noise
+        sample_in = np.concatenate([z, mask_lat, z_lq], axis=1)
 
         unet_inputs = {
             self._in_sample: _cast_to_ort_input(sample_in, self._unet_inputs_by_name[self._in_sample]),
             self._in_timestep: _cast_to_ort_input(
-                np.array([self._timestep_val], dtype=np.float32),
+                np.array([self._timestep_val], dtype=np.int64),
                 self._unet_inputs_by_name[self._in_timestep],
             ),
         }
-
-        if self._in_mask is not None:
-            unet_inputs[self._in_mask] = _cast_to_ort_input(mask_lat, self._unet_inputs_by_name[self._in_mask])
 
         if self._in_encoder_hidden is not None:
             prompt_emb = self._pick_prompt_tensor(('prompt_embeds', 'encoder_hidden_states', 'prompt'))
@@ -239,16 +237,18 @@ class OsorSdxlEngine(BaseAIEngine):
                 time_ids, self._unet_inputs_by_name[self._in_time_ids]
             )
 
+        # Output UNet OSOR: [eps(4), mask_logits(1)] = 5 canali.
+        # L'alpha head OSOR non interessa: la pezza viene composta per trasparenza
+        # dal layer system, quindi usiamo solo eps (rimozione piena, senza blending
+        # con l'originale che produrrebbe il "ghost" semi-trasparente).
         unet_out = self._unet.run(None, unet_inputs)[0].astype(np.float32)
+        eps = unet_out[:, :4, :, :]
+
+        # Denoise one-step: pred_original_sample = (z - sqrt(1-alpha_prod) * eps) / sqrt(alpha_prod).
+        z_out = (z - self._sqrt_one_minus_alpha_prod * eps) / self._sqrt_alpha_prod
+
         dec_in = self._decoder.get_inputs()[0]
-        dec_channels = dec_in.shape[1] if len(dec_in.shape) >= 4 and isinstance(dec_in.shape[1], int) else 4
-        if unet_out.ndim == 4 and unet_out.shape[1] > dec_channels:
-            unet_out = unet_out[:, :dec_channels, :, :]
-
-        if self._vae_scale != 1.0:
-            unet_out = unet_out / self._vae_scale
-
-        img_out = self._decoder.run(None, {dec_in.name: _cast_to_ort_input(unet_out, dec_in)})[0].astype(np.float32)
+        img_out = self._decoder.run(None, {dec_in.name: _cast_to_ort_input(z_out, dec_in)})[0].astype(np.float32)
         if img_out.ndim == 4:
             img_out = np.transpose(img_out[0], (1, 2, 0))
         img_out = np.clip((img_out + 1.0) * 127.5, 0, 255).astype(np.uint8)

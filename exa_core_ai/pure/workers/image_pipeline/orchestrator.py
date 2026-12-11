@@ -85,7 +85,9 @@ class ImageAIOrchestrator:
 
         crop_img, crop_mask, work_img = RegionCropper().extract(image_arr, mask_arr, ctx, wrap_x=wrap_x)
         if crop_img is None:
-            return image_arr.copy()
+            # Maschera vuota: pezza completamente trasparente (nessuna area da inpaintare).
+            h, w = image_arr.shape[:2]
+            return np.zeros((h, w, 4), dtype=np.float32 if image_arr.dtype == np.float32 else np.uint8)
 
         in_img = ToneMapper().forward(crop_img, ctx)
         in_mask = crop_mask
@@ -109,4 +111,27 @@ class ImageAIOrchestrator:
         out_u8 = self.upscaler.resize_to_target(out_u8, target)
 
         restored = ToneMapper().inverse(out_u8, ctx)
-        return RegionCropper().stitch(work_img, restored, crop_mask, ctx, feather_px=feather_px)
+        # L'espansione Reinhard di inverse() è valida solo per pixel compressi da forward():
+        # i pixel generati dal modello sono contenuto nuovo in [0..1], quindi la loro
+        # luminosità finale sarebbe scollegata dalla scena. Allineiamo l'esposizione
+        # (mediana) alla regione mascherata della sorgente prima della composizione.
+        restored = _match_exposure(work_img, restored, crop_mask, ctx.crop_coords)
+        # Pezza RGBA trasparente: RGB = contenuto inpaintato, A = maschera utente (sfumata).
+        return RegionCropper().place_patch(work_img, restored, crop_mask, ctx, feather_px=feather_px)
+
+
+def _match_exposure(base_img, patch_img, crop_mask, crop_coords):
+    """Rescala il patch generato perché la sua mediana di luminosità coincida con quella della sorgente nella regione mascherata."""
+    x0, y0, x1, y1 = crop_coords
+    mask = crop_mask[..., 0] if crop_mask.ndim == 3 else crop_mask
+    sel = mask > 127
+    if not np.any(sel):
+        return patch_img
+
+    src_med = float(np.median(base_img[y0:y1, x0:x1][sel].astype(np.float32)))
+    out_med = float(np.median(patch_img[sel].astype(np.float32)))
+    if out_med <= 1e-6:
+        return patch_img
+
+    scale = src_med / out_med
+    return np.clip(patch_img.astype(np.float32) * scale, 0.0, None).astype(patch_img.dtype)
