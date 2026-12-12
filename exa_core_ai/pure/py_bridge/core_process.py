@@ -33,16 +33,30 @@ import importlib
 
 active_instances = {}
 
+_CHUNK_SIZE = 16 * 1024 * 1024
+
 def read_exact(stream, n):
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = stream.read(remaining)
-        if not chunk:
+    buf = bytearray(n)
+    view = memoryview(buf)
+    offset = 0
+    while offset < n:
+        end = min(offset + _CHUNK_SIZE, n)
+        got = stream.readinto(view[offset:end])
+        if not got:
             return b""
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
+        offset += got
+    return buf
+
+def write_all(stream, data):
+    view = memoryview(data)
+    total = len(view)
+    offset = 0
+    while offset < total:
+        end = min(offset + _CHUNK_SIZE, total)
+        written = stream.write(view[offset:end])
+        if not written:
+            raise OSError("Short write on IPC pipe")
+        offset += written
 
 def resolve_target(module_name, target_path):
     mod = importlib.import_module(module_name)
@@ -59,10 +73,10 @@ def main():
 
     while True:
         try:
-            raw_len = read_exact(sys.stdin.buffer, 4)
+            raw_len = read_exact(sys.stdin.buffer, 8)
             if not raw_len:
                 break
-            length = struct.unpack(">I", raw_len)[0]
+            length = struct.unpack(">Q", raw_len)[0]
             payload_data = read_exact(sys.stdin.buffer, length)
             if not payload_data:
                 break
@@ -107,7 +121,8 @@ def main():
             response = {"success": False, "error": str(e), "trace": traceback.format_exc()}
         
         resp_data = pickle.dumps(response)
-        ipc_out.write(struct.pack(">I", len(resp_data)) + resp_data)
+        write_all(ipc_out, struct.pack(">Q", len(resp_data)))
+        write_all(ipc_out, resp_data)
         ipc_out.flush()
 
 if __name__ == "__main__":
@@ -145,6 +160,9 @@ class CoreProcess:
     def _build_bridge_env(self):
         bridge_env = os.environ.copy()
         bridge_env.pop('PYTHONPATH', None)
+        # PYTHONUNBUFFERED rende stdout non bufferizzato: write() su pipe di
+        # payload >= 2 GiB verrebbe troncato dal kernel (limite 0x7ffff000).
+        bridge_env.pop('PYTHONUNBUFFERED', None)
         runtime_root = os.path.dirname(os.path.dirname(os.path.abspath(self.python_executable)))
 
         if sys.platform.startswith('linux'):

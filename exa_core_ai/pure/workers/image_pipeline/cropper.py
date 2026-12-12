@@ -172,6 +172,47 @@ class RegionCropper:
             base_img[:] = np.roll(base_img, -ctx.shift_x, axis=1)
         return base_img
 
+    def build_patch_rgba(self, patch, crop_mask, is_float, feather_px=0, extra_alpha=None):
+        """Costruisce la sola pezza RGBA croppata (RGB = patch, A = alpha feathered).
+
+        RGB = contenuto inpaintato (patch), A = maschera utente opaca con sfumatura
+        solo verso l'esterno (`feather_px`). La pezza ha le dimensioni del crop,
+        non della tela piena: il posizionamento è responsabilità del chiamante.
+
+        Args:
+            patch (np.ndarray): risultato della pipeline sulla regione cropped (HxWxC).
+            crop_mask (np.ndarray): maschera della regione (stessa geometria di patch).
+            is_float (bool): dtype di output; True = float32, False = uint8.
+            feather_px (int): raggio esterno della sfumatura alpha; 0 = bordo netto.
+            extra_alpha (np.ndarray | None): alpha aggiuntivo float32 [0..1] già alla
+                dimensione del crop (es. mappa alpha predetta dal modello); combinato
+                con l'alpha della maschera via np.maximum.
+
+        Returns:
+            np.ndarray: pezza RGBA C-contigua (float32 se is_float, altrimenti uint8).
+        """
+        channels = patch.shape[2]
+        if crop_mask.ndim == 3:
+            crop_mask = crop_mask[..., 0]
+
+        # Alpha: interno opaco + sfumatura solo verso l'esterno (mai blur simmetrico).
+        alpha = _build_outward_alpha(crop_mask, feather_px)
+        if extra_alpha is not None:
+            ea = np.asarray(extra_alpha, dtype=np.float32)
+            if ea.ndim == 3:
+                ea = ea[..., 0]
+            if ea.shape[:2] == alpha.shape[:2]:
+                alpha = np.maximum(alpha, np.clip(ea, 0.0, 1.0))
+
+        out_dtype = np.float32 if is_float else np.uint8
+        patch_rgba = np.empty((patch.shape[0], patch.shape[1], channels + 1), dtype=out_dtype)
+        patch_rgba[:, :, :channels] = patch
+        if is_float:
+            patch_rgba[:, :, channels] = alpha.astype(np.float32)
+        else:
+            patch_rgba[:, :, channels] = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(patch_rgba)
+
     def place_patch(self, full_img, patch, crop_mask, ctx, feather_px=0, extra_alpha=None):
         """Compone il risultato come pezza RGBA a dimensione piena.
 
@@ -194,27 +235,11 @@ class RegionCropper:
             np.ndarray: immagine completa RGBA (float32 se la base è float32, altrimenti uint8).
         """
         h, w = full_img.shape[:2]
-        channels = patch.shape[2]
-        if crop_mask.ndim == 3:
-            crop_mask = crop_mask[..., 0]
-
-        # Alpha: interno opaco + sfumatura solo verso l'esterno (mai blur simmetrico).
-        alpha = _build_outward_alpha(crop_mask, feather_px)
-        if extra_alpha is not None:
-            ea = np.asarray(extra_alpha, dtype=np.float32)
-            if ea.ndim == 3:
-                ea = ea[..., 0]
-            if ea.shape[:2] == alpha.shape[:2]:
-                alpha = np.maximum(alpha, np.clip(ea, 0.0, 1.0))
-
         is_float = (full_img.dtype == np.float32)
-        result = np.zeros((h, w, channels + 1), dtype=np.float32 if is_float else np.uint8)
+        patch_rgba = self.build_patch_rgba(patch, crop_mask, is_float, feather_px=feather_px, extra_alpha=extra_alpha)
+        result = np.zeros((h, w, 4), dtype=np.float32 if is_float else np.uint8)
         x0, y0, x1, y1 = ctx.crop_coords
-        result[y0:y1, x0:x1, :channels] = patch
-        if is_float:
-            result[y0:y1, x0:x1, channels] = alpha.astype(np.float32)
-        else:
-            result[y0:y1, x0:x1, channels] = np.clip(np.rint(alpha * 255.0), 0, 255).astype(np.uint8)
+        result[y0:y1, x0:x1] = patch_rgba
 
         # Ripristino della rotazione wrap-around 360
         if ctx.shift_x != 0:

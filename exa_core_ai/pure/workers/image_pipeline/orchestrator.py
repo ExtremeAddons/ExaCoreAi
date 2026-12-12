@@ -163,17 +163,24 @@ class ImageAIOrchestrator:
         state['out_u8'] = self.engine.infer(image_u8=state['in_img'], mask_u8=state['in_mask'], prompt=prompt, **kwargs)
         return state
 
-    def finish_local_inpainting(self, state, target_size=None, feather_px=16, reporter=None):
+    def finish_local_inpainting(self, state, target_size=None, feather_px=16, reporter=None, return_cropped=False):
         """Fase 3: upscale adattivo, inverse tone map, allineamento esposizione e stitch.
 
         Args:
             reporter (ProgressReporter | None): pubblicato sull'upscale (stage/label/timings).
+            return_cropped (bool): se True restituisce la sola pezza RGBA croppata
+                come tupla `(patch_rgba, placement)` invece della tela piena; il
+                posizionamento (crop_coords/shift_x/full_shape) è in `placement`.
 
         Returns:
             np.ndarray: pezza RGBA finale (float32 lineare se la sorgente era float32, altrimenti uint8).
+            tuple[np.ndarray, dict]: con return_cropped=True, `(patch_rgba, placement)`;
+                `(None, None)` se la maschera era vuota.
         """
         ctx = state['ctx']
         if state.get('empty'):
+            if return_cropped:
+                return (None, None)
             # Maschera vuota: pezza completamente trasparente (nessuna area da inpaintare).
             h, w = ctx.original_shape[:2]
             return np.zeros((h, w, 4), dtype=np.float32 if state['src_dtype'] == np.float32 else np.uint8)
@@ -211,6 +218,16 @@ class ImageAIOrchestrator:
                 extra_alpha = np.clip(pa * _build_outward_alpha(crop_mask, halo_px), 0.0, 1.0)
             except Exception:
                 extra_alpha = None
+        if return_cropped:
+            patch_rgba = RegionCropper().build_patch_rgba(
+                restored, crop_mask, is_float=(work_img.dtype == np.float32),
+                feather_px=feather_px, extra_alpha=extra_alpha)
+            placement = {
+                'crop_coords': tuple(int(v) for v in ctx.crop_coords),
+                'shift_x': int(ctx.shift_x),
+                'full_shape': (int(ctx.original_shape[0]), int(ctx.original_shape[1])),
+            }
+            return (patch_rgba, placement)
         return RegionCropper().place_patch(work_img, restored, crop_mask, ctx, feather_px=feather_px, extra_alpha=extra_alpha)
 
 

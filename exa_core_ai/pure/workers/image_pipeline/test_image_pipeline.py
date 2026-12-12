@@ -374,6 +374,50 @@ def test_orchestrator_three_steps_empty_mask():
     print("[OK] Orchestrator 3-step con maschera vuota == run()")
 
 
+def test_orchestrator_cropped_patch_matches_full_with_wrap_x():
+    """La patch croppata + placement ricostruisce la tela piena (byte-a-byte), incluso wrap_x con shift_x != 0."""
+    engine = StubEngine(size=(1024, 1024))
+    h, w = 1024, 4096
+    img = np.random.default_rng(11).random((h, w, 3), dtype=np.float32) * 2.0
+    mask = np.zeros((h, w), dtype=np.uint8)
+    # Maschera a cavallo della giunzione 360 (bordi sinistro/destro) -> wrap_x=True
+    mask[400:700, 0:80] = 255
+    mask[400:700, 4016:4096] = 255
+
+    orch = ImageAIOrchestrator(engine)
+    state_ref = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=16)
+    orch.infer_local_inpainting(state_ref)
+    full_ref = orch.finish_local_inpainting(state_ref, feather_px=16, return_cropped=False)
+
+    state_crop = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=16)
+    orch.infer_local_inpainting(state_crop)
+    patch_rgba, placement = orch.finish_local_inpainting(state_crop, feather_px=16, return_cropped=True)
+
+    x0, y0, x1, y1 = placement['crop_coords']
+    shift_x = placement['shift_x']
+    assert (x0, y0, x1, y1) == state_ref['ctx'].crop_coords
+    assert shift_x == w // 2, f"wrap_x non attivato: shift_x={shift_x}"
+    assert patch_rgba.shape[:2] == (y1 - y0, x1 - x0), f"patch shape {patch_rgba.shape} != crop {(y1 - y0, x1 - x0)}"
+    assert (y1 - y0) * (x1 - x0) < h * w, "la patch croppata deve essere molto più piccola della tela"
+
+    # Ricostruzione bottom-up con la stessa logica di pixels.write_rgba_patch_to_image
+    full_np = np.zeros((h, w, 4), dtype=np.float32)
+    patch_f32 = patch_rgba.astype(np.float32)[::-1]
+    by0 = h - y1
+    by1 = h - y0
+    pw = x1 - x0
+    dst_x0 = (x0 - shift_x) % w
+    if dst_x0 + pw <= w:
+        full_np[by0:by1, dst_x0:dst_x0 + pw] = patch_f32
+    else:
+        first = w - dst_x0
+        full_np[by0:by1, dst_x0:w] = patch_f32[:, :first]
+        full_np[by0:by1, 0:pw - first] = patch_f32[:, first:]
+
+    assert np.array_equal(full_np, np.flipud(full_ref)), "patch croppata ricostruita != tela piena di riferimento"
+    print(f"[OK] Patch croppata == tela piena (wrap_x, shift_x={shift_x}, crop {x1 - x0}x{y1 - y0})")
+
+
 def test_outward_feather_preserves_opaque_interior():
     """Con feather_px=20 l'interno della maschera è 100% opaco e la sfumatura decresce solo verso l'esterno."""
     from image_pipeline.cropper import _build_outward_alpha
@@ -857,6 +901,7 @@ def main():
         test_orchestrator_empty_mask,
         test_orchestrator_three_steps_matches_run,
         test_orchestrator_three_steps_empty_mask,
+        test_orchestrator_cropped_patch_matches_full_with_wrap_x,
         test_outward_feather_preserves_opaque_interior,
         test_match_exposure_ignores_masked_object,
         test_worker_three_steps_matches_run,

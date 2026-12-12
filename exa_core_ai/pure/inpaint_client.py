@@ -271,14 +271,16 @@ class InpaintClient:
         instance_id = self._require_instance()
         return bridge.call_method(instance_id, 'infer_step', kwargs={'prompt': prompt}, sync=False)
 
-    def inpaint_finish(self, feather_px=16, target_size=None):
+    def inpaint_finish(self, feather_px=16, target_size=None, return_cropped=False):
         """Fase 3 (postprocess) in background.
 
-        Restituisce un Future che si risolve con (result_bytes, result_dtype_str, result_shape).
+        Restituisce un Future che si risolve con (result_bytes, result_dtype_str, result_shape);
+        con return_cropped=True la tupla include il placement (4-tupla).
         """
         instance_id = self._require_instance()
         return bridge.call_method(instance_id, 'finish_step',
-                                  kwargs={'target_size': target_size, 'feather_px': feather_px}, sync=False)
+                                  kwargs={'target_size': target_size, 'feather_px': feather_px,
+                                          'return_cropped': return_cropped}, sync=False)
 
     def get_progress(self):
         """Legge e restituisce il dict dello stato live del job dal progress_file (None se assente/invalido)."""

@@ -187,26 +187,39 @@ class ImagePipelineWorker:
         self.orchestrator.infer_local_inpainting(self._job_state, prompt=prompt, reporter=self.reporter, **kwargs)
         return True
 
-    def finish_step(self, target_size=None, feather_px=16):
+    def finish_step(self, target_size=None, feather_px=16, return_cropped=False):
         """Fase 3 (postprocess): upscale/inverse tone map/stitch. Pulisce lo stato del job.
 
+        Args:
+            return_cropped (bool): se True restituisce la sola pezza RGBA croppata
+                con i metadati di posizionamento (4-tupla) invece della tela piena.
+
         Returns:
-            tuple: (result_bytes, result_dtype_str, result_shape).
+            tuple: (result_bytes, result_dtype_str, result_shape);
+                con return_cropped=True (result_bytes, result_dtype_str, result_shape, placement).
         """
         if self._job_state is None:
             raise ValueError("finish_step senza prepare_step: nessun job in corso.")
+        src_dtype = self._job_state.get('src_dtype', np.uint8)
         self.reporter.update(phase='finishing', stage='post', label='Post processing & feather...',
                              step=self._total_steps(), total_steps=self._total_steps())
         t0 = time.monotonic()
         try:
             result = self.orchestrator.finish_local_inpainting(
                 self._job_state, target_size=target_size, feather_px=feather_px,
-                reporter=self.reporter)
+                reporter=self.reporter, return_cropped=return_cropped)
         finally:
             self._job_state = None
 
         self.reporter.record_timing('post', time.monotonic() - t0)
-        self.reporter.update(percent=100, detail='done')
+        self.reporter.update(stage='transfer', label='Transferring result to Blender...', percent=100, detail='done')
+
+        if return_cropped:
+            patch_rgba, placement = result
+            if patch_rgba is None:
+                return (b'', "float32" if src_dtype == np.float32 else "uint8", (0, 0, 4), None)
+            patch_dtype_str = "float32" if patch_rgba.dtype == np.float32 else "uint8"
+            return patch_rgba.tobytes(), patch_dtype_str, tuple(patch_rgba.shape), placement
 
         result_dtype_str = "float32" if result.dtype == np.float32 else "uint8"
         return result.tobytes(), result_dtype_str, tuple(result.shape)

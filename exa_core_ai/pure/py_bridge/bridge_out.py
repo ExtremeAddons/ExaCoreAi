@@ -23,24 +23,40 @@ from concurrent.futures import ThreadPoolExecutor
 from .core_process import CoreProcess
 
 
+_CHUNK_SIZE = 16 * 1024 * 1024
+
+
 def _read_exact(stream, n):
     """Read exactly n bytes from a binary stream, or b'' on EOF."""
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = stream.read(remaining)
-        if not chunk:
+    buf = bytearray(n)
+    view = memoryview(buf)
+    offset = 0
+    while offset < n:
+        end = min(offset + _CHUNK_SIZE, n)
+        got = stream.readinto(view[offset:end])
+        if not got:
             return b""
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
+        offset += got
+    return buf
+
+
+def _write_all(stream, data):
+    view = memoryview(data)
+    total = len(view)
+    offset = 0
+    while offset < total:
+        end = min(offset + _CHUNK_SIZE, total)
+        written = stream.write(view[offset:end])
+        if not written:
+            raise OSError("Short write on IPC pipe")
+        offset += written
 
 
 class Bridge:
     """Client-side bridge that communicates with an isolated Python worker process.
 
     The Bridge serializes requests using pickle and exchanges them over the
-    subprocess stdin/stdout pipes, framing each payload with a 4-byte big-endian
+    subprocess stdin/stdout pipes, framing each payload with an 8-byte big-endian
     length header. It supports both synchronous and asynchronous execution modes.
     """
 
@@ -64,8 +80,8 @@ class Bridge:
         """Serialize and send a request to the worker, then read the response.
 
         The communication protocol is:
-            1. Write a 4-byte big-endian length header followed by pickled payload.
-            2. Read a 4-byte length header from stdout.
+            1. Write an 8-byte big-endian length header followed by pickled payload.
+            2. Read an 8-byte length header from stdout.
             3. Read the pickled response and deserialize it.
 
         Args:
@@ -81,18 +97,19 @@ class Bridge:
             process = self._core.start()
             serialized_request = pickle.dumps(request_data)
 
-            # Frame the payload with a 4-byte big-endian length header
-            header = struct.pack('>I', len(serialized_request))
-            process.stdin.write(header + serialized_request)
+            # Frame the payload with an 8-byte big-endian length header,
+            # sent separately from the body (no buffer duplication).
+            _write_all(process.stdin, struct.pack('>Q', len(serialized_request)))
+            _write_all(process.stdin, serialized_request)
             process.stdin.flush()
 
             # Read the response length header (read_exact: su pipe read(n)
             # può restituire meno byte, troncando la risposta)
-            raw_len = _read_exact(process.stdout, 4)
+            raw_len = _read_exact(process.stdout, 8)
             if not raw_len:
                 raise RuntimeError("Connection closed unexpectedly.")
 
-            response_length = struct.unpack('>I', raw_len)[0]
+            response_length = struct.unpack('>Q', raw_len)[0]
             response_bytes = _read_exact(process.stdout, response_length)
             if len(response_bytes) < response_length:
                 raise RuntimeError("Connection closed unexpectedly (partial response).")
