@@ -103,7 +103,14 @@ class ResourceDownloader:
             job_type = job.get("type")
             name = job.get("name")
 
-            if job_type == "asset":
+            # Asset distribuito come archivio (.zip/.tar...) o con required_files: scarica
+            # dentro target_path e lascia a ResourceExtractor l'estrazione (come runtime/multipart).
+            url_lower = (url or "").lower()
+            is_archive_asset = job_type == "asset" and (
+                url_lower.endswith((".zip", ".tar.gz", ".tgz", ".tar.xz", ".tar"))
+                or bool(job.get("required_files"))
+            )
+            if job_type == "asset" and not is_archive_asset:
                 file_destination = target_path
                 parent_dir = os.path.dirname(target_path)
             else:

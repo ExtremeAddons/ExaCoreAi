@@ -26,6 +26,8 @@ class PipelineContext:
     """Stato condiviso dei passaggi di una singola esecuzione della pipeline."""
     is_float: bool = False  # True se la sorgente è float32 lineare (anche con picco <= 1.0)
     is_hdr: bool = False
+    hdr_max: float = 0.0  # picco reale del crop compresso da forward(); limita l'espansione Reinhard in inverse()
+    exposure_scale: float = 1.0
     original_shape: tuple = ()
     crop_coords: tuple | None = None  # (x0, y0, x1, y1)
     crop_size: tuple | None = None    # (w, h)

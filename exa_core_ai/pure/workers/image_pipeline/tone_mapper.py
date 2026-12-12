@@ -34,51 +34,40 @@ def _srgb_to_linear(arr):
 
 
 class ToneMapper:
-    """Tone mapping reversibile: comprime l'HDR in uint8 e lo ripristina in float lineare."""
 
     def forward(self, img_arr, ctx):
-        """Comprime l'immagine in uint8 [0..255] registrando lo stato HDR nel contesto.
-
-        Args:
-            img_arr (np.ndarray): immagine HxWxC, float32 (HDR/LDR) o uint8.
-            ctx (PipelineContext): contesto di esecuzione da aggiornare.
-
-        Returns:
-            np.ndarray: immagine uint8 [0..255].
-        """
-        ctx.is_float = (img_arr.dtype != np.uint8)
+        ctx.is_float = img_arr.dtype != np.uint8
+        ctx.exposure_scale = 1.0
         if img_arr.dtype == np.uint8:
             ctx.is_hdr = False
+            ctx.hdr_max = 0.0
             return img_arr.copy()
-
-        arr = img_arr.astype(np.float32)
-        if float(arr.max()) > 1.0:
-            # HDR: compressione reversibile safe/(1+safe), poi gamma sRGB per la quantizzazione
+        arr = np.maximum(img_arr.astype(np.float32), 0.0)
+        peak = float(np.max(arr))
+        if peak > 1.0:
             ctx.is_hdr = True
-            safe = np.maximum(arr, 0.0)
-            compressed = safe / (1.0 + safe)
+            ctx.hdr_max = peak
+            luma = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
+            valid = luma[luma > 1e-4]
+            if valid.size > 0:
+                med = float(np.median(valid))
+                ctx.exposure_scale = float(np.clip(0.18 / max(med, 1e-4), 0.1, 12.0))
+            scaled = arr * ctx.exposure_scale
+            compressed = scaled / (1.0 + scaled)
             return np.ascontiguousarray((np.clip(_linear_to_srgb(compressed), 0.0, 1.0) * 255.0).astype(np.uint8))
-
-        # LDR float [0..1]
         ctx.is_hdr = False
-        arr = np.where(arr <= 0.0031308, 12.92 * arr, 1.055 * np.power(np.clip(arr, 0.0, 1.0), 1.0 / 2.4) - 0.055)
-        return np.ascontiguousarray(np.clip(arr * 255.0, 0, 255).astype(np.uint8))
+        ctx.hdr_max = 0.0
+        return np.ascontiguousarray((np.clip(_linear_to_srgb(arr), 0.0, 1.0) * 255.0).astype(np.uint8))
 
     def inverse(self, img_u8, ctx):
-        """Ripristina l'immagine originale dal buffer uint8 prodotto da forward().
-
-        Args:
-            img_u8 (np.ndarray): immagine uint8 [0..255].
-            ctx (PipelineContext): contesto compilato da forward().
-
-        Returns:
-            np.ndarray: uint8 invariato se la sorgente era uint8; float32 lineare 0..1 se LDR float,
-            float32 lineare espansa (Reinhard inverso) se HDR.
-        """
         if not ctx.is_float:
             return img_u8
         linear = _srgb_to_linear(img_u8.astype(np.float32) / 255.0)
         if not ctx.is_hdr:
             return linear.astype(np.float32)
-        linear = np.clip(linear, 0.0, 0.9999)
-        return (linear / (1.0 - linear)).astype(np.float32)
+        scale = float(ctx.exposure_scale) if ctx.exposure_scale > 0.0 else 1.0
+        hdr_cap = (min(ctx.hdr_max, 100.0) if ctx.hdr_max > 0.0 else 100.0) * scale
+        max_lin = hdr_cap / (1.0 + hdr_cap)
+        linear = np.clip(linear, 0.0, max_lin)
+        restored = linear / (1.0 - linear)
+        return (restored / scale).astype(np.float32)

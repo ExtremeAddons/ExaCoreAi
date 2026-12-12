@@ -49,7 +49,34 @@ class StubEngine(BaseAIEngine):
         out = np.full((self._size[1], self._size[0], 3), 200, dtype=np.uint8)
         if mask_u8 is not None:
             h, w = mask_u8.shape[:2]
-            out[..., :min(8, w)] = 255  # marker per verificare che il flusso sia passato
+            out[:, :min(8, w), :] = 255  # marker per verificare che il flusso sia passato
+        return out
+
+
+class SkyExtrapolateEngine(BaseAIEngine):
+    """Engine stub realistico: dentro la maschera conserva le fasce luminose della sorgente
+    (cielo HDR) e riempie il resto con la mediana del contesto non mascherato,
+    così la fascia scura e il cielo luminoso restano entrambi presenti in output."""
+
+    def __init__(self, size=(512, 512)):
+        self._size = size
+
+    @property
+    def native_size(self):
+        return self._size
+
+    def infer(self, image_u8=None, mask_u8=None, prompt="", **kwargs):
+        out = image_u8.copy()
+        if mask_u8 is None:
+            return out
+        m = mask_u8 > 127
+        bg_sel = image_u8[~m]
+        if len(bg_sel):
+            bg = np.median(bg_sel, axis=0)
+        else:
+            bg = np.full(image_u8.shape[-1], 40.0, dtype=np.float32)
+        fill = np.full_like(image_u8, np.clip(bg, 0, 255).astype(np.uint8))
+        out[m] = np.maximum(image_u8[m], fill[m])
         return out
 
 
@@ -261,6 +288,43 @@ def test_orchestrator_float32_below_one():
     print("[OK] Orchestrator float32 <= 1.0: pezza RGBA float32 in scala 0..1, input non mutato")
 
 
+def test_orchestrator_hdr_bright_sky_no_white_blowout():
+    """Immagine HDR con fascia scura (0.08) + cielo HDR (500.0) che attraversa la maschera:
+    1) nessun blowout — nessun pixel sopra min(hdr_max, 100.0), mediana scura coerente;
+    2) i pixel del cielo (> 10.0 nella sorgente) ricostruiti dentro la maschera restano HDR (> 5.0)."""
+    engine = SkyExtrapolateEngine(size=(512, 512))
+    h, w = 1024, 2048
+    img = np.full((h, w, 3), 0.08, dtype=np.float32)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[560:760, 900:1100] = 255
+    # Fascia HDR (cielo) che attraversa la parte alta della maschera
+    img[480:620, 900:1100] = 500.0
+    assert float(img.max()) > 1.0, "l'immagine deve essere classificata HDR"
+
+    out = ImageAIOrchestrator(engine).run(image_arr=img, mask_arr=mask)
+    assert out.shape == (h, w, 4), f"shape atteso (h, w, 4), ottenuto {out.shape}"
+    assert out.dtype == np.float32, f"dtype atteso float32, ottenuto {out.dtype}"
+
+    rgb = out[mask > 127][:, :3]
+    assert np.isfinite(rgb).all(), "NaN/Inf dentro la maschera ricostruita"
+
+    # Requisito 1: nessun blowout — picco limitato a min(hdr_max, 100.0), mediana scura coerente
+    cap = min(float(img.max()), 100.0)
+    peak = float(np.max(rgb))
+    assert peak <= cap + 0.5, f"picco esploso dentro la maschera: max={peak} (atteso <= {cap})"
+    med = float(np.median(rgb))
+    assert 0.02 < med < 0.5, f"mediana scura non coerente: mediana={med} (atteso ~0.08)"
+
+    # Requisito 2: i pixel del cielo (> 10.0 nella sorgente) dentro la maschera restano HDR
+    sky_in_mask = (img[..., 0] > 10.0) & (mask > 127)
+    assert np.any(sky_in_mask), "nessun pixel di cielo della sorgente dentro la maschera"
+    sky_out = out[sky_in_mask][:, :3]
+    sky_med = float(np.median(sky_out))
+    assert sky_med > 5.0, f"cielo crollato sotto l'HDR: mediana={sky_med} (atteso > 5.0)"
+    print(f"[OK] Orchestrator HDR cielo: mediana={med:.3f}, max={peak:.2f} (cap={cap}), "
+          f"cielo mediana={sky_med:.1f} — nessun blowout, cielo resta HDR")
+
+
 def test_orchestrator_empty_mask():
     engine = StubEngine()
     img = np.random.default_rng(3).integers(0, 255, (512, 512, 3), dtype=np.uint8)
@@ -331,42 +395,34 @@ def test_outward_feather_preserves_opaque_interior():
     vals = alpha[row, xs]
     assert np.all(vals >= 0.0), f"alpha negativa: min={float(vals.min())}"
     assert np.all(vals < 1.0), "esterno subito al bordo non deve essere opaco"
+    assert float(vals[0]) > 0.95, f'scalino al bordo della maschera: a 1px atteso > 0.95, ottenuto {float(vals[0]):.4f}'
     assert np.all(np.diff(vals) <= 1e-6), f"la sfumatura deve decrescere verso l'esterno: {vals}"
 
-    try:
-        import cv2
-        have_cv2 = True
-    except ImportError:
-        have_cv2 = False
     at_edge = float(alpha[row, 320])
-    if have_cv2:
-        # Con distanceTransform la caduta è esatta a zero a feather_px dal bordo
-        assert at_edge == 0.0, f"a d=feather_px atteso 0.0, ottenuto {at_edge}"
-    else:
-        # Fallback PIL (coda gaussiana): valore residuo piccolo ma non nullo
-        assert at_edge < 0.25, f"fallback: a d=feather_px atteso ~0, ottenuto {at_edge}"
-    print(f"[OK] Feather esterno: interno opaco, decrescita 1..20px (a(20)={at_edge:.4f}, cv2={have_cv2})")
+    assert at_edge < 0.05, f'a d=feather_px atteso ~0.0, ottenuto {at_edge:.4f}'
+    print(f"[OK] Feather esterno: interno opaco, decrescita 1..20px (a(20)={at_edge:.4f})")
 
 
 def test_match_exposure_ignores_masked_object():
-    """_match_exposure non deve scurire la pezza verso la mediana dell'oggetto mascherato."""
+    """_match_exposure (uint8) non deve scurire la pezza verso la mediana dell'oggetto mascherato."""
     from image_pipeline.orchestrator import _match_exposure
 
     h, w = 256, 256
-    # Pavimento chiaro (0.6) con oggetto quasi nero (0.02) dentro la maschera
-    base = np.full((h, w, 3), 0.6, dtype=np.float32)
+    # Pavimento chiaro (153) con oggetto quasi nero (5) dentro la maschera
+    src = np.full((h, w, 3), 153, dtype=np.uint8)
     mask = np.zeros((h, w), dtype=np.uint8)
     mask[100:156, 100:156] = 255
-    base[mask > 127] = 0.02
+    src[mask > 127] = 5
 
-    # La pezza generata è pavimento chiaro coerente (0.6) su tutto il crop
-    patch = np.full((h, w, 3), 0.6, dtype=np.float32)
-    ctx = PipelineContext()
+    # La pezza generata è più scura (100): deve essere rialzata verso il pavimento
+    patch = np.full((h, w, 3), 100, dtype=np.uint8)
 
-    out = _match_exposure(base, patch, mask, (0, 0, w, h), infer_mask=mask, ctx=ctx)
+    out = _match_exposure(src, patch, mask)
+    assert out.dtype == np.uint8 and out.shape == (h, w, 3)
     med = float(np.median(out))
-    assert 0.4 < med < 0.8, f"pezza scurita verso l'oggetto: mediana={med} (atteso ~0.6)"
-    print(f"[OK] _match_exposure ignora l'oggetto mascherato (mediana out={med:.3f})")
+    # Fattore atteso: clip(153/100, 0.85, 1.18) = 1.18 → 100 * 1.18 ≈ 118
+    assert 114 <= med <= 122, f"mediana inattesa: {med} (atteso ~118)"
+    print(f"[OK] _match_exposure ignora l'oggetto mascherato (mediana out={med:.1f})")
 
 
 def test_worker_three_steps_matches_run():
@@ -467,6 +523,322 @@ def test_lama_dynamic_resize_no_tiling():
     print("[OK] LamaInpainter dinamico: 1024x1024 -> modello 512x512 (multipli di 8), no tiling, out 1024x1024")
 
 
+def test_lama_can_handle_zip_extracted_folder():
+    """LamaInpainter.can_handle: cartella estratta da .zip (lama.onnx + LICENSE + manifest) accettata,
+    file .onnx sciolto accettato, cartella OSOR (unet/vae) rifiutata."""
+    import tempfile
+    from lama_handler import LamaInpainter
+
+    with tempfile.TemporaryDirectory() as tmp:
+        onnx_path = os.path.join(tmp, 'lama.onnx')
+        with open(onnx_path, 'wb') as f:
+            f.write(b'')
+        with open(os.path.join(tmp, 'LICENSE'), 'w') as f:
+            f.write('MIT License')
+        with open(os.path.join(tmp, 'model_manifest.json'), 'w') as f:
+            f.write('{"name": "lama"}')
+
+        assert LamaInpainter.can_handle(tmp) is True, "cartella con unico .onnx + LICENSE deve essere accettata"
+        assert LamaInpainter.can_handle(onnx_path) is True, "file .onnx sciolto deve essere accettato"
+
+        # Cartella OSOR: pesi SDXL esclusi -> nessun .onnx unico -> rifiutata
+        osor_dir = os.path.join(tmp, 'osor')
+        os.makedirs(osor_dir)
+        for n in ('unet.onnx', 'vae_encoder.onnx'):
+            with open(os.path.join(osor_dir, n), 'wb') as f:
+                f.write(b'')
+        assert LamaInpainter.can_handle(osor_dir) is False, "cartella OSOR deve essere rifiutata"
+
+    print("[OK] LamaInpainter.can_handle: cartella .zip (lama.onnx + LICENSE) accettata, OSOR rifiutata")
+
+
+def test_cropper_rectangular_wide_mask():
+    """Mask larga e bassa: con allow_rectangular il crop è rettangolare (niente spreco verticale)."""
+    img = np.zeros((4096, 2048, 3), dtype=np.uint8)
+    mask = np.zeros((4096, 2048), dtype=np.uint8)
+    mask[900:1200, 100:2800] = 255
+
+    ctx = PipelineContext()
+    RegionCropper().extract(img, mask, ctx, allow_rectangular=True)
+    cw, ch = ctx.crop_size
+    assert cw > ch, f"crop atteso orizzontale (w>h), ottenuto {cw}x{ch}"
+    assert cw / ch <= 2.01, f"rapporto w/h oltre il limite 2:1, ottenuto {cw/ch:.2f}"
+    print(f"[OK] Cropper rettangolare: crop {cw}x{ch} per maschera larga 1800x300")
+
+
+def test_cropper_adaptive_padding():
+    """Padding adattivo: la maschera grande riceve un rapporto crop/mask sensibilmente inferiore."""
+    img = np.zeros((4096, 8192, 3), dtype=np.uint8)
+
+    mask_small = np.zeros((4096, 8192), dtype=np.uint8)
+    mask_small[1948:2148, 3996:4196] = 255  # 200x200
+    ctx_small = PipelineContext()
+    RegionCropper().extract(img, mask_small, ctx_small)
+    ratio_small = max(ctx_small.crop_size) / 200.0
+
+    mask_big = np.zeros((4096, 8192), dtype=np.uint8)
+    mask_big[1598:3398, 3196:4996] = 255  # 1800x1800
+    ctx_big = PipelineContext()
+    RegionCropper().extract(img, mask_big, ctx_big)
+    ratio_big = max(ctx_big.crop_size) / 1800.0
+
+    assert ratio_big < ratio_small * 0.9, (
+        f"padding non adattivo: ratio grande={ratio_big:.2f} vs piccolo={ratio_small:.2f}")
+    print(f"[OK] Padding adattivo: crop/mask piccolo={ratio_small:.2f}, grande={ratio_big:.2f}")
+
+
+def test_match_exposure_fast_gradient_2048():
+    """Crop uint8 2048x2048 con gradiente orizzontale: ricalibrazione mediana in < 1s."""
+    from image_pipeline.orchestrator import _match_exposure
+
+    side = 2048
+    ramp = np.linspace(51, 204, side).astype(np.uint8)
+    base = np.empty((side, side, 3), dtype=np.uint8)
+    base[..., 0] = ramp[None, :]
+    base[..., 1] = (ramp.astype(np.float32) * 0.9).astype(np.uint8)[None, :]
+    base[..., 2] = np.clip(ramp.astype(np.float32) * 1.1, 0, 255).astype(np.uint8)[None, :]
+
+    mask = np.zeros((side, side), dtype=np.uint8)
+    mask[974:1574, 974:1574] = 255  # maschera centrale 600x600
+
+    patch = np.full((side, side, 3), 128, dtype=np.uint8)
+
+    import time as _time
+    t0 = _time.monotonic()
+    out = _match_exposure(base, patch, mask)
+    elapsed = _time.monotonic() - t0
+    assert elapsed < 1.0, f"_match_exposure troppo lento su 2048px: {elapsed:.2f}s"
+    assert out.dtype == np.uint8, f"dtype atteso uint8, ottenuto {out.dtype}"
+    assert out.shape == (side, side, 3), f"shape atteso ({side},{side},3), ottenuto {out.shape}"
+    print(f"[OK] _match_exposure 2048px uint8: {elapsed * 1000:.0f}ms (< 1s)")
+
+
+def test_osor_double_pass_reuses_unet_session():
+    """Doppio passaggio OSOR: unet_sess creata una sola volta, run() chiamata 2 volte."""
+    import osor_sdxl_handler as _osor_mod
+
+    class StubInput:
+        def __init__(self, name, type='tensor(float)'):
+            self.name = name
+            self.type = type
+
+    class VaeStub:
+        def __init__(self, kind):
+            self.kind = kind  # 'enc' o 'dec'
+
+        def get_inputs(self):
+            return [StubInput('latent')]
+
+        def run(self, output_names, inputs):
+            x = inputs['latent']
+            if self.kind == 'enc':
+                h, w = x.shape[2], x.shape[3]
+                return [np.zeros((1, 4, h // 8, w // 8), dtype=np.float32)]
+            return [np.full((1, 3, x.shape[2], x.shape[3]), 0.0, dtype=np.float32)]
+
+    class UnetStub:
+        def __init__(self):
+            self.runs = 0
+
+        def get_inputs(self):
+            return [StubInput('sample'), StubInput('timestep', type='tensor(int64)')]
+
+        def run(self, output_names, inputs):
+            self.runs += 1
+            sample = inputs['sample']
+            h, w = sample.shape[2], sample.shape[3]
+            out = np.zeros((1, 5, h, w), dtype=np.float32)  # eps(4) + alpha head(1)
+            out[:, 4:5] = 0.0  # logit -> sigmoid 0.5
+            return [out]
+
+    unet_stub = UnetStub()
+    creations = {'unet': 0}
+
+    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
+        base = os.path.basename(str(model_path)).lower()
+        if 'unet' in base:
+            creations['unet'] += 1
+            return unet_stub
+        if 'encoder' in base:
+            return VaeStub('enc')
+        return VaeStub('dec')
+
+    original = _osor_mod.create_ort_session
+    _osor_mod.create_ort_session = fake_create
+    try:
+        engine = _osor_mod.OsorSdxlEngine.__new__(_osor_mod.OsorSdxlEngine)
+        engine.config = {'seed': 7, 'passes': 2}
+        engine._timestep_val = 400
+        engine._sqrt_alpha_prod, engine._sqrt_one_minus_alpha_prod = _osor_mod._ddpm_noise_ratios(400)
+        engine._provider = None
+        engine._cache_dir = None
+        engine._encoder_path = '/tmp/vae_encoder.onnx'
+        engine._unet_path = '/tmp/unet.onnx'
+        engine._decoder_path = '/tmp/vae_decoder.onnx'
+        engine._prompt_tensors = {}
+        engine._native_size = (512, 512)
+        engine._passes = 2
+        engine._min_side = 512
+        engine._max_side = 1024
+        engine.last_pred_alpha = None
+
+        img = np.full((512, 512, 3), 128, dtype=np.uint8)
+        mask = np.zeros((512, 512), dtype=np.uint8)
+        mask[200:320, 200:320] = 255
+
+        out = engine.infer(image_u8=img, mask_u8=mask, prompt='p')
+    finally:
+        _osor_mod.create_ort_session = original
+
+    assert creations['unet'] == 1, f"unet_sess attesa 1 volta, create {creations['unet']} volte"
+    assert unet_stub.runs == 2, f"unet.run atteso 2 volte (doppio pass), ottenute {unet_stub.runs}"
+    assert engine.last_pred_alpha is not None and engine.last_pred_alpha.shape == (64, 64), (
+        f"last_pred_alpha atteso 64x64, ottenuto {getattr(engine, 'last_pred_alpha', None)}")
+    print("[OK] OSOR doppio passaggio: 1 sessione UNet, 2 run(), alpha predetta popolata")
+
+
+def test_discover_upscalers():
+    """discover_upscalers trova x2/x4 nella cartella upscaling senza aprire sessioni ONNX."""
+    import tempfile
+    from upscaler_handler import discover_upscalers
+
+    with tempfile.TemporaryDirectory() as tmp:
+        inpaint_dir = os.path.join(tmp, 'models', 'inpainting')
+        upscale_dir = os.path.join(tmp, 'models', 'upscaling')
+        os.makedirs(inpaint_dir)
+        os.makedirs(upscale_dir)
+        for path in (os.path.join(inpaint_dir, 'model.onnx'),
+                     os.path.join(upscale_dir, 'real_esrgan_x2.onnx'),
+                     os.path.join(upscale_dir, 'real_esrgan_x4.onnx')):
+            with open(path, 'wb') as f:
+                f.write(b'')
+
+        model_path = os.path.join(inpaint_dir, 'model.onnx')
+        up_2x, up_4x = discover_upscalers(model_path)
+
+    assert up_2x is not None and up_2x.scale == 2, f"upscaler 2x mancante o scale errato: {up_2x}"
+    assert up_4x is not None and up_4x.scale == 4, f"upscaler 4x mancante o scale errato: {up_4x}"
+    assert up_2x._active_session is None and up_4x._active_session is None, (
+        "discover_upscalers non deve aprire sessioni ONNX")
+    assert discover_upscalers('') == (None, None)
+    print("[OK] discover_upscalers: x2 + x4 trovati in models/upscaling, nessuna sessione aperta")
+
+
+def test_discover_upscalers_subfolders():
+    """discover_upscalers trova anche i .onnx dentro sottocartelle di models/upscaling."""
+    import tempfile
+    from upscaler_handler import discover_upscalers
+
+    with tempfile.TemporaryDirectory() as tmp:
+        inpaint_dir = os.path.join(tmp, 'models', 'inpainting')
+        x2_dir = os.path.join(tmp, 'models', 'upscaling', 'realesrgan_x2')
+        x4_dir = os.path.join(tmp, 'models', 'upscaling', 'realesrgan_x4')
+        for d in (inpaint_dir, x2_dir, x4_dir):
+            os.makedirs(d)
+        for path in (os.path.join(inpaint_dir, 'model.onnx'),
+                     os.path.join(x2_dir, 'model.onnx'),
+                     os.path.join(x4_dir, 'model.onnx')):
+            with open(path, 'wb') as f:
+                f.write(b'')
+
+        model_path = os.path.join(inpaint_dir, 'model.onnx')
+        up_2x, up_4x = discover_upscalers(model_path)
+
+    assert up_2x is not None and up_2x.scale == 2, f"upscaler 2x non trovato in sottocartella: {up_2x}"
+    assert up_4x is not None and up_4x.scale == 4, f"upscaler 4x non trovato in sottocartella: {up_4x}"
+    assert 'realesrgan_x2' in os.path.normpath(up_2x.model_path).lower(), up_2x.model_path
+    assert 'realesrgan_x4' in os.path.normpath(up_4x.model_path).lower(), up_4x.model_path
+    print("[OK] discover_upscalers: modelli trovati dentro sottocartelle di models/upscaling")
+
+
+def test_osor_resolve_infer_size_default_2to1():
+    """resolve_infer_size((2027, 1014)) = (768, 512) con i default (min 512, max 768)."""
+    import osor_sdxl_handler as _osor_mod
+
+    assert _osor_mod.OsorSdxlEngine.DEFAULT_NATIVE_SIZE == (512, 512), (
+        f"DEFAULT_NATIVE_SIZE atteso (512, 512), ottenuto {_osor_mod.OsorSdxlEngine.DEFAULT_NATIVE_SIZE}")
+
+    # Istanza senza __init__ (nessun modello ONNX su disco): solo gli attributi di default
+    engine = _osor_mod.OsorSdxlEngine.__new__(_osor_mod.OsorSdxlEngine)
+    engine._native_size = _osor_mod.OsorSdxlEngine.DEFAULT_NATIVE_SIZE
+    engine._min_side = 512
+    engine._max_side = 768
+
+    resolved = engine.resolve_infer_size((2027, 1014))
+    assert resolved == (768, 512), f"risoluzione attesa (768, 512) per crop 2027x1014, ottenuta {resolved}"
+    print("[OK] OSOR resolve_infer_size: crop 2:1 (2027x1014) -> 768x512")
+
+
+def test_resize_to_target_4x_without_2x():
+    """ratio 1.98 con upscaler_2x=None: usa upscaler_4x (niente fallback silenzioso a Lanczos)."""
+    from image_pipeline.upscaler import BaseUpscaler, AdaptiveUpscaler
+
+    class UpscalerStub(BaseUpscaler):
+        def __init__(self, scale):
+            self.scale = scale
+            self.model_path = f'stub_{scale}x.onnx'
+            self.calls = 0
+
+        def run(self, img_u8):
+            self.calls += 1
+            return np.repeat(np.repeat(img_u8, 2, axis=0), 2, axis=1).astype(np.uint8)
+
+    class FakeReporter:
+        def __init__(self):
+            self.updates = []
+            self.timings = {}
+
+        def update(self, **fields):
+            self.updates.append(fields)
+
+        def record_timing(self, key, seconds):
+            self.timings[key] = seconds
+
+    up_4x = UpscalerStub(4)
+    reporter = FakeReporter()
+    img = np.random.default_rng(3).integers(0, 256, (100, 200, 3), dtype=np.uint8)
+    out = AdaptiveUpscaler(upscaler_2x=None, upscaler_4x=up_4x).resize_to_target(img, (396, 198), reporter=reporter)
+
+    assert up_4x.calls >= 1, "upscaler_4x non invocato (fallback silenzioso a Lanczos)"
+    assert out.shape == (198, 396, 3), f"shape atteso (198, 396, 3), ottenuto {out.shape}"
+    assert 'upscale_4x' in reporter.timings, f"timing upscale_4x mancante nel reporter: {reporter.timings}"
+    labels = [u.get('label') for u in reporter.updates]
+    assert any('Upscaling 4x' in str(label) for label in labels), f"label 'Upscaling 4x' mancante: {labels}"
+    print("[OK] AdaptiveUpscaler: ratio 1.98 senza 2x usa upscaler_4x + timing/label sul reporter")
+
+
+def test_run_tiled_seamless_ramp():
+    """run_tiled: rampe che partono da ~0 -> l'artefatto di bordo non crea cuciture visibili."""
+    from image_pipeline.upscaler import BaseUpscaler
+
+    class EdgeArtifactUpscaler(BaseUpscaler):
+        ARTIFACT = 20
+
+        def run(self, img_u8):
+            out = img_u8.copy()
+            # Simula l'artefatto di bordo tipico dei modelli su tile (ultima riga spostata)
+            out[-1, :, :] = np.clip(out[-1].astype(np.int32) + self.ARTIFACT, 0, 255).astype(np.uint8)
+            return out
+
+    rng = np.random.default_rng(5)
+    h, w = 400, 600
+    img = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    tile_size, overlap = 128, 32
+    out = EdgeArtifactUpscaler().run_tiled(img, tile_size=tile_size, overlap=overlap)
+
+    assert out.shape == img.shape and out.dtype == np.uint8
+    step = tile_size - overlap
+    # Righe di giunzione completamente blendate (ultimo rigo del tile superiore)
+    seam_rows = [ty + tile_size - 1 for ty in range(0, h, step) if 0 < ty + tile_size - 1 < h and ty + step < h]
+    assert seam_rows, "nessuna riga di giunzione trovata"
+    for row in seam_rows:
+        delta = np.abs(out[row].astype(np.int32) - img[row].astype(np.int32))
+        assert int(delta.max()) <= 2, (
+            f"cucitura visibile alla riga {row}: max delta {int(delta.max())} "
+            f"(peso rampa atteso 1/{overlap + 1}, con la vecchia rampa da 0.5 il delta sarebbe ~10)")
+    print("[OK] run_tiled: fusione senza cuciture sui bordi dei tile (rampa da ~0)")
+
+
 def main():
     tests = [
         test_tone_mapper_hdr_roundtrip,
@@ -481,6 +853,7 @@ def main():
         test_orchestrator_full_generation,
         test_orchestrator_local_inpainting,
         test_orchestrator_float32_below_one,
+        test_orchestrator_hdr_bright_sky_no_white_blowout,
         test_orchestrator_empty_mask,
         test_orchestrator_three_steps_matches_run,
         test_orchestrator_three_steps_empty_mask,
@@ -488,6 +861,16 @@ def main():
         test_match_exposure_ignores_masked_object,
         test_worker_three_steps_matches_run,
         test_lama_dynamic_resize_no_tiling,
+        test_lama_can_handle_zip_extracted_folder,
+        test_cropper_rectangular_wide_mask,
+        test_cropper_adaptive_padding,
+        test_match_exposure_fast_gradient_2048,
+        test_osor_double_pass_reuses_unet_session,
+        test_discover_upscalers,
+        test_discover_upscalers_subfolders,
+        test_osor_resolve_infer_size_default_2to1,
+        test_resize_to_target_4x_without_2x,
+        test_run_tiled_seamless_ramp,
     ]
     failures = 0
     for t in tests:

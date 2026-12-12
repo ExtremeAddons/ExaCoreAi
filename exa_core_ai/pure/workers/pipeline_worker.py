@@ -24,6 +24,7 @@ import numpy as np
 from image_pipeline.orchestrator import ImageAIOrchestrator
 from image_pipeline.upscaler import AdaptiveUpscaler
 from progress_reporter import ProgressReporter
+from upscaler_handler import discover_upscalers
 
 
 def _get_engine_registry() -> dict:
@@ -83,7 +84,7 @@ class ImagePipelineWorker:
     """
 
     def __init__(self, model_path, progress_file=None, log_path=''):
-        """Carica il modello e prepara l'orchestratore con upscaler adattivo (nessun upscaler AI configurato).
+        """Carica il modello e prepara l'orchestratore con upscaler adattivo (2x/4x ONNX se presenti).
 
         Args:
             model_path (str): percorso del modello o della cartella modello.
@@ -92,7 +93,11 @@ class ImagePipelineWorker:
         """
         self.model_path = model_path
         self.engine = select_engine(model_path)
-        self.orchestrator = ImageAIOrchestrator(self.engine, AdaptiveUpscaler())
+        up_2x, up_4x = discover_upscalers(model_path)
+        self.orchestrator = ImageAIOrchestrator(
+            self.engine,
+            AdaptiveUpscaler(upscaler_2x=up_2x, upscaler_4x=up_4x),
+        )
         self._job_state = None
         self.reporter = ProgressReporter(progress_file, log_path=log_path)
         ort_info = getattr(self.engine, '_ort_info', None)
@@ -158,13 +163,15 @@ class ImagePipelineWorker:
         ctx = state.get('ctx')
         crop_parts = []
         try:
-            native = self.engine.native_size
             crop_size = getattr(ctx, 'crop_size', None)
+            in_img = state.get('in_img')
             if crop_size:
                 cw, ch = crop_size
                 crop_parts.append(f'{cw}x{ch}')
-                if native and (cw, ch) != (native[0], native[1]):
-                    crop_parts.append(f'-> {native[0]}x{native[1]}')
+                if in_img is not None:
+                    iw, ih = int(in_img.shape[1]), int(in_img.shape[0])
+                    if (cw, ch) != (iw, ih):
+                        crop_parts.append(f'-> {iw}x{ih}')
         except Exception:
             pass
         self.reporter.update(
@@ -193,7 +200,8 @@ class ImagePipelineWorker:
         t0 = time.monotonic()
         try:
             result = self.orchestrator.finish_local_inpainting(
-                self._job_state, target_size=target_size, feather_px=feather_px)
+                self._job_state, target_size=target_size, feather_px=feather_px,
+                reporter=self.reporter)
         finally:
             self._job_state = None
 

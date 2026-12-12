@@ -18,64 +18,32 @@
 _TREE_DESC = "RegionCropper: crop attorno alla maschera (wrap-around 360) e stitch feathered nel quadro originale."
 
 
+import math
+
 import numpy as np
 from PIL import Image
 
-
-def _build_outward_alpha(mask_u8, feather_px):
-    """Costruisce l'alpha di fusione [0..1] float32 sfumando SOLO verso l'esterno della maschera.
-
-    L'interno della maschera resta 100% opaco (1.0); la caduta morbida (coseno) copre
-    esattamente `feather_px` pixel fuori dal bordo, dove alpha = 0. Con feather_px <= 0
-    restituisce la maschera binaria (0.0/1.0).
-
-    Args:
-        mask_u8 (np.ndarray): maschera HxW (o HxWx1), valori > 127 = area opaca.
-        feather_px (int | float): raggio esterno della sfumatura in pixel; <= 0 = bordo netto.
-
-    Returns:
-        np.ndarray: alpha float32 HxW in [0.0, 1.0].
-    """
-    if mask_u8.ndim == 3:
-        mask_u8 = mask_u8[..., 0]
-    mask_bin = (np.asarray(mask_u8) > 127).astype(np.float32)
-
-    if not feather_px or feather_px <= 0:
-        return mask_bin
-
-    try:
-        import cv2
-        dist = cv2.distanceTransform((~(np.asarray(mask_u8) > 127)).astype(np.uint8), cv2.DIST_L2, 5)
-        t = np.clip(dist / float(feather_px), 0.0, 1.0)
-        alpha = (0.5 * (1.0 + np.cos(np.pi * t))).astype(np.float32)
-    except ImportError:
-        # Fallback senza cv2: blur gaussiano della maschera (decrescente verso l'esterno)
-        # + vincolo di opacità interna con np.maximum
-        from PIL import ImageFilter
-        base = (mask_bin * 255).astype(np.uint8)
-        blurred = np.array(Image.fromarray(base).filter(ImageFilter.GaussianBlur(radius=int(feather_px)))).astype(np.float32) / 255.0
-        alpha = np.maximum(blurred, mask_bin).astype(np.float32)
-
-    # Garanzia: interno sempre opaco (zero semitrasparenza interna)
-    alpha[mask_bin > 0.5] = 1.0
-    return alpha
+from .mask_ops import build_outward_alpha as _build_outward_alpha
 
 
 class RegionCropper:
     """Estrae la regione di lavoro attorno alla maschera e ricompone il risultato con alpha morbido."""
 
-    def extract(self, img_arr, mask_arr, ctx, min_side=1024, pad_ratio=0.65, wrap_x=False, extra_pad=0):
-        """Taglia una finestra quadrata attorno alla maschera.
+    def extract(self, img_arr, mask_arr, ctx, min_side=1024, pad_ratio=0.65, wrap_x=False, extra_pad=0, allow_rectangular=False):
+        """Taglia una finestra attorno alla maschera (quadrata di default, rettangolare se `allow_rectangular`).
 
         Args:
             img_arr (np.ndarray): immagine sorgente HxWxC.
             mask_arr (np.ndarray): maschera HxW (o HxWx1), 255 = area da processare.
             ctx (PipelineContext): contesto da aggiornare con crop/shift.
             min_side (int): lato minimo della finestra di lavoro.
-            pad_ratio (float): margine relativo (frazione della bbox) aggiunto su ogni lato.
+            pad_ratio (float): margine relativo (frazione della bbox) aggiunto su ogni lato;
+                sulle maschere grandi (> 512px) il pad decresce gradualmente fino a min(pad_ratio, 0.22).
             wrap_x (bool): se la maschera tocca il bordo 0/larghezza-1, centra la giunzione 360.
             extra_pad (int): margine minimo assoluto (px) aggiunto al pad proporzionale,
                 così la sfumatura esterna non viene mai tagliata dal bordo del crop.
+            allow_rectangular (bool): se True la finestra segue l'aspetto reale della maschera
+                (ratio max 2:1), senza sprecare risoluzione su soffitto/pavimento sani.
 
         Returns:
             tuple: (crop_img, crop_mask, work_img); crop è None se la maschera è vuota.
@@ -101,25 +69,60 @@ class RegionCropper:
         y_min, y_max = int(ys.min()), int(ys.max())
         x_min, x_max = int(xs.min()), int(xs.max())
 
-        # Margine proporzionale alla bbox su ogni lato (con minimo assoluto extra_pad + 16 px,
-        # così la sfumatura esterna non viene mai tagliata dal bordo del crop)
-        pad_y = max(1, int((y_max - y_min + 1) * pad_ratio), int(extra_pad or 0) + 16)
-        pad_x = max(1, int((x_max - x_min + 1) * pad_ratio), int(extra_pad or 0) + 16)
-        padded_h = (y_max - y_min + 1) + 2 * pad_y
-        padded_w = (x_max - x_min + 1) + 2 * pad_x
+        # Margine adattivo: pad proporzionale pieno su maschere piccole, decrescente su
+        # quelle grandi (su HDRI 8K/16K un pad fisso 0.65 gonfierebbe enormemente il crop).
+        # Con minimo assoluto extra_pad + 16 px la sfumatura esterna non viene mai tagliata.
+        mask_h = y_max - y_min + 1
+        mask_w = x_max - x_min + 1
+        mask_max = max(mask_h, mask_w)
+        min_pad = min(float(pad_ratio), 0.22)
+        if mask_max <= 512:
+            effective_pad = float(pad_ratio)
+        elif mask_max >= 1536:
+            effective_pad = min_pad
+        else:
+            t = (float(mask_max) - 512.0) / (1536.0 - 512.0)
+            effective_pad = float(pad_ratio) + t * (min_pad - float(pad_ratio))
 
-        side = int(min(max(min_side, max(padded_h, padded_w)), h, w))
+        pad_y = max(1, int(mask_h * effective_pad), int(extra_pad or 0) + 16)
+        pad_x = max(1, int(mask_w * effective_pad), int(extra_pad or 0) + 16)
+        padded_h = mask_h + 2 * pad_y
+        padded_w = mask_w + 2 * pad_x
+
         cy = (y_min + y_max) // 2
         cx = (x_min + x_max) // 2
-
-        # Finestra centrata sul centro della maschera, clampata ai bordi dell'immagine
-        y0 = int(np.clip(cy - side // 2, 0, max(0, h - side)))
-        x0 = int(np.clip(cx - side // 2, 0, max(0, w - side)))
-        y1 = y0 + side
-        x1 = x0 + side
+        if not allow_rectangular:
+            # Finestra quadrata centrata sulla maschera, clampata ai bordi dell'immagine
+            side = int(min(max(min_side, max(padded_h, padded_w)), h, w))
+            y0 = int(np.clip(cy - side // 2, 0, max(0, h - side)))
+            x0 = int(np.clip(cx - side // 2, 0, max(0, w - side)))
+            y1 = y0 + side
+            x1 = x0 + side
+        else:
+            # Finestra rettangolare: segue l'aspetto reale della maschera (ratio max 2:1)
+            crop_w = max(512, padded_w)
+            crop_h = max(512, padded_h)
+            if max(crop_w, crop_h) < min_side:
+                if crop_w >= crop_h:
+                    crop_w = int(min_side)
+                else:
+                    crop_h = int(min_side)
+            if crop_w > 2 * crop_h:
+                crop_h = int(math.ceil(crop_w / 2.0))
+            elif crop_h > 2 * crop_w:
+                crop_w = int(math.ceil(crop_h / 2.0))
+            crop_w = int(min(crop_w, w))
+            crop_h = int(min(crop_h, h))
+            y0 = int(np.clip(cy - crop_h // 2, 0, max(0, h - crop_h)))
+            x0 = int(np.clip(cx - crop_w // 2, 0, max(0, w - crop_w)))
+            y1 = y0 + crop_h
+            x1 = x0 + crop_w
 
         ctx.crop_coords = (x0, y0, x1, y1)
-        ctx.crop_size = (side, side)
+        if allow_rectangular:
+            ctx.crop_size = (crop_w, crop_h)
+        else:
+            ctx.crop_size = (side, side)
         return work_img[y0:y1, x0:x1], work_mask[y0:y1, x0:x1], work_img
 
     def stitch(self, base_img, patch_img, crop_mask, ctx, feather_px=16):

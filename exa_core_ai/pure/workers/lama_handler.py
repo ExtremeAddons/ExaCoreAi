@@ -54,16 +54,47 @@ class LamaInpainter(BaseAIEngine):
         'CPUExecutionProvider'
     ]
 
+    @staticmethod
+    def _resolve_onnx_path(model_path):
+        """Risolvi il file .onnx LaMa a partire da un file sciolto o da una cartella estratta.
+
+        Supporta i modelli distribuiti come archivio .zip estratto in una sottocartella
+        (lama.onnx + LICENSE + eventuale model_manifest.json).
+
+        Args:
+            model_path (str): percorso del file .onnx oppure della cartella che lo contiene.
+
+        Returns:
+            str | None: percorso del singolo file .onnx; None se non risolvibile in modo univoco.
+        """
+        if os.path.isfile(model_path):
+            return model_path if model_path.lower().endswith('.onnx') else None
+        if not os.path.isdir(model_path):
+            return None
+        candidates = []
+        for entry in sorted(os.listdir(model_path)):
+            full = os.path.join(model_path, entry)
+            if not os.path.isfile(full):
+                continue
+            if not entry.lower().endswith('.onnx'):
+                continue
+            # Escludi i pesi SDXL di un modello OSOR (non e' LaMa)
+            if entry.lower() in ('unet.onnx', 'vae_encoder.onnx'):
+                continue
+            candidates.append(full)
+        return candidates[0] if len(candidates) == 1 else None
+
     @classmethod
     def can_handle(cls, model_path):
-        """Restituisce True se il modello e' un file .onnx singolo."""
-        return os.path.isfile(model_path) and model_path.lower().endswith('.onnx')
+        """Restituisce True se il modello e' un file .onnx singolo (sciolto o in cartella)."""
+        return cls._resolve_onnx_path(model_path) is not None
 
     def __init__(self, model_path, provider=None, config=None):
         """Initialize the inpainter and load the ONNX model.
 
         Args:
-            model_path (str): Path to the LaMa ONNX model file.
+            model_path (str): Path to the LaMa ONNX model file, or to a folder extracted
+                from a .zip archive containing exactly one .onnx (e.g. lama.onnx + LICENSE).
             provider (str or None): ONNX Runtime execution provider forced
                 for inference (e.g. ``"CUDAExecutionProvider"``). When None,
                 la factory ``create_ort_session`` (ort_session.py) sceglie il
@@ -74,10 +105,15 @@ class LamaInpainter(BaseAIEngine):
         # Lato lungo massimo (px) per i modelli a dimensioni dinamiche: sopra questo limite
         # pre_elaborazione ridimensiona in sicurezza invece di passare al tiling. <= 0 disabilita.
         self.max_dynamic_side = int(self.config.get('max_dynamic_side', 512))
+        # Risolvi il .onnx univoco: file sciolto o cartella estratta da .zip (lama.onnx + LICENSE)
+        onnx_path = self._resolve_onnx_path(model_path)
+        if onnx_path is None:
+            raise ValueError(f"Modello LaMa non risolvibile in un unico file .onnx: {model_path}")
+
         # Il caricamento del modello avviene qui e i pesi restano ancorati in memoria RAM o VRAM
-        cache_dir = os.path.join(os.path.dirname(model_path), '.ort_cache')
+        cache_dir = os.path.join(os.path.dirname(onnx_path), '.ort_cache')
         self._ort_info = {}
-        self.session = create_ort_session(model_path, provider=provider, cache_dir=cache_dir, info_out=self._ort_info)
+        self.session = create_ort_session(onnx_path, provider=provider, cache_dir=cache_dir, info_out=self._ort_info)
 
         # Estrazione dinamica dei nomi di ingresso e uscita del modello
         self.input_name_image = self.session.get_inputs()[0].name

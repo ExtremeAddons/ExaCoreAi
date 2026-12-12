@@ -24,6 +24,9 @@ from abc import ABC, abstractmethod
 class BaseAIEngine(ABC):
     """Contratto comune a tutti i modelli AI usati dalla pipeline (zero bpy)."""
 
+    supports_rectangular: bool = False
+    dilate_mask_for_feather: bool = True
+
     @classmethod
     def can_handle(cls, model_path):
         """Restituisce True se questo engine e in grado di caricare model_path."""

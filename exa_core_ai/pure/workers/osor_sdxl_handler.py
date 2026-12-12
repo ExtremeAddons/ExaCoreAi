@@ -16,7 +16,7 @@
 #   Copyright 2019-2026(C) Andrea Donati
 
 
-_TREE_DESC = 'OsorSdxlEngine (BaseAIEngine): inference 1-step SDXL inpaint ONNX (VAE enc/dec + UNet + prompt safetensors).'
+_TREE_DESC = 'OsorSdxlEngine (BaseAIEngine): inference multi-pass SDXL inpaint ONNX a risoluzione rettangolare dinamica (VAE enc/dec + UNet + prompt safetensors).'
 import gc
 import json
 import os
@@ -92,6 +92,10 @@ class OsorSdxlEngine(BaseAIEngine):
     # Risoluzione reale di addestramento/inferenza di OSOR SDXL Inpainting Phase II;
     # sovrascrivibile via 'native_size' in model_manifest.json
     DEFAULT_NATIVE_SIZE = (512, 512)
+    # Il motore accetta crop rettangolari: la risoluzione di inferenza è derivata
+    # dall'area target e dall'aspect ratio del crop (resolve_infer_size)
+    supports_rectangular = True
+    dilate_mask_for_feather = False
     PREFERRED_PROVIDERS = [
         'CUDAExecutionProvider',
         'DmlExecutionProvider',
@@ -121,7 +125,9 @@ class OsorSdxlEngine(BaseAIEngine):
         else:
             self._native_size = self.DEFAULT_NATIVE_SIZE
 
-        self._vae_scale = float(self.config.get('vae_scale', 1.0))
+        self._passes = max(1, int(self.config.get('passes', 1)))
+        self._min_side = max(512, int(self.config.get('min_side', 512)))
+        self._max_side = max(self._min_side, int(self.config.get('max_side', 768)))
         self._timestep_val = int(self.config.get('timestep', 400))
         self._sqrt_alpha_prod, self._sqrt_one_minus_alpha_prod = _ddpm_noise_ratios(self._timestep_val)
 
@@ -167,6 +173,26 @@ class OsorSdxlEngine(BaseAIEngine):
         return self._native_size
 
     @staticmethod
+    def _align_64(val: float, min_v: int, max_v: int) -> int:
+        clamped = max(float(min_v), min(float(max_v), float(val)))
+        aligned = int(round(clamped / 64.0)) * 64
+        return max(min_v, min(max_v, aligned))
+
+    def resolve_infer_size(self, crop_wh) -> tuple[int, int]:
+        cw = max(1, int(crop_wh[0]))
+        ch = max(1, int(crop_wh[1]))
+        aspect = max(0.5, min(2.0, float(cw) / float(ch)))
+        if aspect >= 1.0:
+            raw_h = float(self._min_side)
+            raw_w = min(float(self._max_side), raw_h * aspect)
+        else:
+            raw_w = float(self._min_side)
+            raw_h = min(float(self._max_side), raw_w / aspect)
+        tw = self._align_64(raw_w, self._min_side, self._max_side)
+        th = self._align_64(raw_h, self._min_side, self._max_side)
+        return (tw, th)
+
+    @staticmethod
     def _publish_ort_info(reporter, info, timing_key):
         """Pubblica device/provider/fallback del caricamento ORT nel reporter (se presente)."""
         if reporter is None or not isinstance(info, dict) or not info:
@@ -183,19 +209,25 @@ class OsorSdxlEngine(BaseAIEngine):
         self.last_pred_alpha = None
         reporter = kwargs.get('reporter')
 
-        w, h = self._native_size
+        # Risoluzione rettangolare dinamica dalle dimensioni effettive del crop
         if image_u8 is not None:
-            img = np.array(Image.fromarray(image_u8).resize((w, h), Image.LANCZOS)).astype(np.float32) / 255.0
+            in_h, in_w = int(image_u8.shape[0]), int(image_u8.shape[1])
+            w = self._align_64(in_w, self._min_side, self._max_side)
+            h = self._align_64(in_h, self._min_side, self._max_side)
+            if (in_w, in_h) != (w, h):
+                img = np.array(Image.fromarray(image_u8).resize((w, h), Image.LANCZOS)).astype(np.float32) / 255.0
+            else:
+                img = image_u8.astype(np.float32) / 255.0
             img_norm = (img - 0.5) * 2.0
             img_nchw = np.transpose(img_norm, (2, 0, 1))[None]
         else:
+            w, h = self._native_size
             img_nchw = np.zeros((1, 3, h, w), dtype=np.float32)
 
         # Stadio 1/3: VAE encoder (sessione aperta solo per questo stadio)
         if reporter is not None:
             reporter.update(phase='inference', stage='vae_enc_load', label='Loading VAE Encoder...', step=2, total_steps=7)
         enc_info = {}
-        _t0 = time.monotonic()
         enc_sess = create_ort_session(self._encoder_path, provider=self._provider, cache_dir=self._cache_dir, info_out=enc_info)
         self._publish_ort_info(reporter, enc_info, 'vae_enc_load')
         if reporter is not None:
@@ -210,29 +242,27 @@ class OsorSdxlEngine(BaseAIEngine):
         # Il fattore di scala SDXL è già integrato nell'encoder (vae_scale=1.0).
 
         if mask_u8 is not None:
-            mask_full = np.array(Image.fromarray(mask_u8).resize((w, h), Image.NEAREST)).astype(np.float32) / 255.0
-            mask_bin = (mask_full > 0.5).astype(np.float32)
-            # Max pooling 8x8: nessun bordo dell'oggetto resta escluso dal latente
-            # (il NEAREST poteva campionare il pixel sbagliato al confine del blocco)
-            mask_lat = mask_bin.reshape(h // 8, 8, w // 8, 8).max(axis=(1, 3))[None, None].astype(np.float32)
+            mask_lat_u8 = np.array(
+                Image.fromarray(mask_u8).resize((w // 8, h // 8), Image.BILINEAR)
+            ).astype(np.float32) / 255.0
+            mask_lat = (mask_lat_u8 > 0.5).astype(np.float32)[None, None]
         else:
             mask_lat = np.zeros((1, 1, h // 8, w // 8), dtype=np.float32)
 
-        # OSOR one-step: l'UNet riceve il latente NOISY z = add_noise(z_lq, noise, t=model_t),
-        # non il latente pulito; il terzo canale è z_lq (pulito), non l'immagine mascherata.
+        # OSOR multi-pass: a ogni passaggio l'UNet riceve il latente NOISY
+        # z = add_noise(z_cur, noise, t=model_t); il terzo canale è z_cur (pulito).
         seed = self.config.get('seed')
-        if isinstance(seed, int):
-            noise = np.random.default_rng(int(seed)).standard_normal(z_lq.shape).astype(np.float32)
-        else:
-            noise = np.random.randn(*z_lq.shape).astype(np.float32)
-        z = self._sqrt_alpha_prod * z_lq + self._sqrt_one_minus_alpha_prod * noise
-        sample_in = np.concatenate([z, mask_lat, z_lq], axis=1)
+        rng = np.random.default_rng(int(seed)) if isinstance(seed, int) else None
 
-        # Stadio 2/3: UNet (sessione aperta solo per questo stadio)
+        z_orig = z_lq
+        z_cur = z_lq
+        alpha_total = np.zeros_like(mask_lat, dtype=np.float32)
+        has_alpha_ch = False
+
+        # Stadio 2/3: UNet (sessione aperta solo per questo stadio, per tutti i passaggi)
         if reporter is not None:
             reporter.update(phase='inference', stage='unet_load', label='Loading UNet SDXL...', step=3, total_steps=7)
         unet_info = {}
-        _t0 = time.monotonic()
         unet_sess = create_ort_session(self._unet_path, provider=self._provider, cache_dir=self._cache_dir, info_out=unet_info)
         self._publish_ort_info(reporter, unet_info, 'unet_load')
         unet_inputs_by_name = {inp.name: inp for inp in unet_sess.get_inputs()}
@@ -249,8 +279,8 @@ class OsorSdxlEngine(BaseAIEngine):
             unet_names, ('time_ids', 'add_time_ids'), required=False
         )
 
+        # Input fissi per tutti i passaggi; l'input sample viene ricalcolato a ogni pass.
         unet_inputs = {
-            in_sample: _cast_to_ort_input(sample_in, unet_inputs_by_name[in_sample]),
             in_timestep: _cast_to_ort_input(
                 np.array([self._timestep_val], dtype=np.int64),
                 unet_inputs_by_name[in_timestep],
@@ -280,53 +310,64 @@ class OsorSdxlEngine(BaseAIEngine):
             )
 
         # Output UNet OSOR: [eps(4)] + opzionalmente alpha head (1 canale, Phase II).
-        if reporter is not None:
-            reporter.update(phase='inference', stage='unet_run', label=f'Running UNet SDXL ({w}x{h})...', step=4, total_steps=7)
-            _t0 = time.monotonic()
-        unet_out = unet_sess.run(None, unet_inputs)[0].astype(np.float32)
+        # Multi-pass: a ogni iterazione si re-noisa il latente corrente e si rinfra la
+        # predizione verso z_orig; l'alpha totale è il massimo cumulativo dei blend.
+        _t0 = time.monotonic()
+        for pass_idx in range(self._passes):
+            if reporter is not None:
+                pass_label = f'Running UNet SDXL ({w}x{h}) pass {pass_idx + 1}/{self._passes}...'
+                reporter.update(phase='inference', stage='unet_run', label=pass_label, step=4, total_steps=7)
+            if rng is not None:
+                noise = rng.standard_normal(z_cur.shape).astype(np.float32)
+            else:
+                noise = np.random.randn(*z_cur.shape).astype(np.float32)
+            z = self._sqrt_alpha_prod * z_cur + self._sqrt_one_minus_alpha_prod * noise
+            sample_in = np.concatenate([z, mask_lat, z_cur], axis=1)
+            unet_inputs[in_sample] = _cast_to_ort_input(sample_in, unet_inputs_by_name[in_sample])
+
+            unet_out = unet_sess.run(None, unet_inputs)[0].astype(np.float32)
+            eps = unet_out[:, :4, :, :]
+
+            # Denoise one-step: pred_original_sample = (z - sqrt(1-alpha_prod) * eps) / sqrt(alpha_prod).
+            z0_pred = (z - self._sqrt_one_minus_alpha_prod * eps) / self._sqrt_alpha_prod
+            if unet_out.shape[1] >= 5:
+                has_alpha_ch = True
+                alpha_logits = np.clip(unet_out[:, 4:5, :, :], -30.0, 30.0)
+                alpha_lat = 1.0 / (1.0 + np.exp(-alpha_logits))
+                alpha_blend = np.maximum(alpha_lat, mask_lat)
+                z_cur = alpha_blend * z0_pred + (1.0 - alpha_blend) * z_orig
+                alpha_total = np.maximum(alpha_total, alpha_lat)
+            else:
+                z_cur = z0_pred
+
         if reporter is not None:
             reporter.record_timing('unet_run', time.monotonic() - _t0)
         del unet_sess
         gc.collect()
-        eps = unet_out[:, :4, :, :]
 
-        # Denoise one-step: pred_original_sample = (z - sqrt(1-alpha_prod) * eps) / sqrt(alpha_prod).
-        z0_pred = (z - self._sqrt_one_minus_alpha_prod * eps) / self._sqrt_alpha_prod
-
-        if unet_out.shape[1] >= 5:
-            # OSOR Phase II con alpha head: blending latente predetto e mappa alpha
-            # esposta via last_pred_alpha (per il post-processing della pezza).
-            alpha_logits = np.clip(unet_out[:, 4:5, :, :], -30.0, 30.0)
-            alpha_lat = 1.0 / (1.0 + np.exp(-alpha_logits))
-            # Copertura totale dentro la maschera utente: nessun pixel di z_lq
-            # (l'oggetto originale) può trasparire; fuori, alpha_lat resta attivo
-            # per rimuovere le ombre di contatto
-            alpha_blend = np.maximum(alpha_lat, mask_lat)
-            z_out = alpha_blend * z0_pred + (1.0 - alpha_blend) * z_lq
-            self.last_pred_alpha = alpha_blend[0, 0].astype(np.float32)
+        z_out = z_cur
+        if has_alpha_ch:
+            self.last_pred_alpha = alpha_total[0, 0].astype(np.float32)
 
             # Diagnostica compatta per la taratura futura del timestep via model_manifest.json
             inside = mask_lat > 0.5
             if bool(inside.any()):
-                a = alpha_lat[0, 0][inside[0, 0]]
+                a = alpha_total[0, 0][inside[0, 0]]
                 print(
-                    f"[OSOR] {w}x{h} t={self._timestep_val} "
-                    f"alpha_lat(min={a.min():.3f} mean={a.mean():.3f} max={a.max():.3f})",
+                    f"[OSOR] {w}x{h} t={self._timestep_val} passes={self._passes} "
+                    f"alpha(min={a.min():.3f} mean={a.mean():.3f} max={a.max():.3f})",
                     file=sys.stderr,
                 )
-        else:
-            z_out = z0_pred
 
         # Stadio 3/3: VAE decoder (sessione aperta solo per questo stadio)
         if reporter is not None:
             reporter.update(phase='inference', stage='vae_dec_load', label='Loading VAE Decoder...', step=5, total_steps=7)
         dec_info = {}
-        _t0 = time.monotonic()
         dec_sess = create_ort_session(self._decoder_path, provider=self._provider, cache_dir=self._cache_dir, info_out=dec_info)
         self._publish_ort_info(reporter, dec_info, 'vae_dec_load')
         if reporter is not None:
             reporter.update(phase='inference', stage='vae_dec_run', label='Decoding patch (VAE)...', step=6, total_steps=7)
-            _t0 = time.monotonic()
+        _t0 = time.monotonic()
         dec_in = dec_sess.get_inputs()[0]
         img_out = dec_sess.run(None, {dec_in.name: _cast_to_ort_input(z_out, dec_in)})[0].astype(np.float32)
         if reporter is not None:

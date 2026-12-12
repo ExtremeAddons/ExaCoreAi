@@ -23,29 +23,9 @@ from PIL import Image
 
 from .context import PipelineContext
 from .tone_mapper import ToneMapper
-from .cropper import RegionCropper, _build_outward_alpha
+from .cropper import RegionCropper
+from .mask_ops import build_outward_alpha as _build_outward_alpha, dilate_mask_u8 as _dilate_mask_u8
 from .upscaler import AdaptiveUpscaler
-
-
-def _dilate_mask_u8(mask_u8, radius_px):
-    """Espande la maschera verso l'esterno di `radius_px` pixel (kernel ellittico).
-
-    Fallback senza cv2: iterazioni di MaxFilter PIL (una per pixel di raggio).
-    """
-    if mask_u8.ndim == 3:
-        mask_u8 = mask_u8[..., 0]
-    m = (np.asarray(mask_u8) > 127).astype(np.uint8) * 255
-    if radius_px <= 0 or not np.any(m):
-        return m
-    try:
-        import cv2
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(radius_px) + 1, 2 * int(radius_px) + 1))
-        return cv2.dilate(m, kernel).astype(np.uint8)
-    except ImportError:
-        from PIL import ImageFilter
-        for _ in range(int(radius_px)):
-            m = np.array(Image.fromarray(m).filter(ImageFilter.MaxFilter(3)))
-        return m
 
 
 class ImageAIOrchestrator:
@@ -135,7 +115,9 @@ class ImageAIOrchestrator:
 
         # Margine minimo assoluto: la sfumatura esterna non deve mai uscire dal crop
         extra_pad = max(int(feather_px or 0), 16)
-        crop_img, crop_mask, work_img = RegionCropper().extract(image_arr, mask_arr, ctx, wrap_x=wrap_x, extra_pad=extra_pad)
+        allow_rectangular = bool(getattr(self.engine, 'supports_rectangular', False))
+        crop_img, crop_mask, work_img = RegionCropper().extract(
+            image_arr, mask_arr, ctx, wrap_x=wrap_x, extra_pad=extra_pad, allow_rectangular=allow_rectangular)
         state['crop_mask'] = crop_mask
         state['work_img'] = work_img
         if crop_img is None:
@@ -145,8 +127,12 @@ class ImageAIOrchestrator:
 
         # Maschera di inference: dilatazione verso l'esterno, così il modello (LaMa/OSOR)
         # genera sfondo coerente anche sul bordo di contatto e sulla fascia di sfumatura.
-        dilate_px = max(6, int(feather_px or 0))
-        state['infer_crop_mask'] = _dilate_mask_u8(crop_mask, dilate_px)
+        dilate_for_feather = bool(getattr(self.engine, 'dilate_mask_for_feather', True))
+        if dilate_for_feather:
+            dilate_px = max(6, min(int(feather_px or 0), 24))
+            state['infer_crop_mask'] = _dilate_mask_u8(crop_mask, dilate_px)
+        else:
+            state['infer_crop_mask'] = (np.asarray(crop_mask) > 127).astype(np.uint8) * 255
 
         in_img = ToneMapper().forward(crop_img, ctx)
         in_mask = state['infer_crop_mask']
@@ -154,11 +140,17 @@ class ImageAIOrchestrator:
             in_mask = in_mask[..., 0]
         in_mask = np.ascontiguousarray(in_mask)
 
-        # Downscale alla risoluzione nativa del modello solo se necessaria (Lanczos img / Nearest mask)
-        native = self.engine.native_size
-        if native and (in_img.shape[1], in_img.shape[0]) != (native[0], native[1]):
-            in_img = np.array(Image.fromarray(in_img).resize((native[0], native[1]), Image.LANCZOS))
-            in_mask = np.array(Image.fromarray(in_mask).resize((native[0], native[1]), Image.NEAREST))
+        # Downscale alla risoluzione di inference del modello solo se necessaria
+        # (Lanczos img / Nearest mask); i motori a crop rettangolare la risolvono dinamicamente.
+        resolve_fn = getattr(self.engine, 'resolve_infer_size', None)
+        if callable(resolve_fn):
+            target_wh = resolve_fn((in_img.shape[1], in_img.shape[0]))
+        else:
+            target_wh = self.engine.native_size
+        if target_wh and (in_img.shape[1], in_img.shape[0]) != (int(target_wh[0]), int(target_wh[1])):
+            tw, th = int(target_wh[0]), int(target_wh[1])
+            in_img = np.array(Image.fromarray(in_img).resize((tw, th), Image.LANCZOS))
+            in_mask = np.array(Image.fromarray(in_mask).resize((tw, th), Image.NEAREST))
 
         state['in_img'] = in_img
         state['in_mask'] = in_mask
@@ -171,8 +163,11 @@ class ImageAIOrchestrator:
         state['out_u8'] = self.engine.infer(image_u8=state['in_img'], mask_u8=state['in_mask'], prompt=prompt, **kwargs)
         return state
 
-    def finish_local_inpainting(self, state, target_size=None, feather_px=16):
+    def finish_local_inpainting(self, state, target_size=None, feather_px=16, reporter=None):
         """Fase 3: upscale adattivo, inverse tone map, allineamento esposizione e stitch.
+
+        Args:
+            reporter (ProgressReporter | None): pubblicato sull'upscale (stage/label/timings).
 
         Returns:
             np.ndarray: pezza RGBA finale (float32 lineare se la sorgente era float32, altrimenti uint8).
@@ -192,21 +187,18 @@ class ImageAIOrchestrator:
             target = (ctx.crop_size[0], ctx.crop_size[1])
         else:
             target = (int(target_size[0]), int(target_size[1]))
-        out_u8 = self.upscaler.resize_to_target(out_u8, target)
-
+        out_u8 = self.upscaler.resize_to_target(out_u8, target, reporter=reporter)
         restored = ToneMapper().inverse(out_u8, ctx)
-        # L'espansione Reinhard di inverse() è valida solo per pixel compressi da forward():
-        # i pixel generati dal modello sono contenuto nuovo in [0..1], quindi la loro
-        # luminosità finale sarebbe scollegata dalla scena. Allineiamo l'esposizione
-        # (mediana) al SOLO sfondo intatto attorno alla maschera, mai ai pixel dell'oggetto
-        # da rimuovere (che restano nella sorgente).
-        restored = _match_exposure(
-            work_img, restored, crop_mask, ctx.crop_coords,
-            infer_mask=state.get('infer_crop_mask'), ctx=ctx)
-
-        # Alpha aggiuntivo predetto dal modello (es. OSOR Phase II): vincolato dentro un
-        # alone sicuro attorno alla maschera utente, così il modello può rimuovere anche
-        # l'ombra/la sagoma attorno all'oggetto senza sporcare il resto del crop.
+        x0, y0, x1, y1 = ctx.crop_coords
+        src_crop = work_img[y0:y1, x0:x1]
+        base_mask = state.get('infer_crop_mask')
+        if base_mask is None:
+            base_mask = crop_mask
+        if target_size is None:
+            restored = _match_exposure(src_crop, restored, base_mask)
+            if ctx.is_hdr:
+                hdr_cap = min(ctx.hdr_max, 100.0) if ctx.hdr_max > 0.0 else 100.0
+                restored = np.clip(restored, 0.0, hdr_cap).astype(np.float32)
         extra_alpha = None
         pred_alpha = getattr(self.engine, 'last_pred_alpha', None)
         if pred_alpha is not None and crop_mask is not None:
@@ -215,60 +207,44 @@ class ImageAIOrchestrator:
                 if pa.ndim == 3:
                     pa = pa[..., 0]
                 pa = np.array(Image.fromarray(pa, mode='F').resize((target[0], target[1]), Image.BILINEAR)).astype(np.float32)
-                halo_px = max(48, int(feather_px or 0) * 2)
+                halo_px = max(48, int(feather_px or 0) + 24)
                 extra_alpha = np.clip(pa * _build_outward_alpha(crop_mask, halo_px), 0.0, 1.0)
             except Exception:
                 extra_alpha = None
-
-        # Pezza RGBA trasparente: RGB = contenuto inpaintato, A = maschera utente (sfumata).
         return RegionCropper().place_patch(work_img, restored, crop_mask, ctx, feather_px=feather_px, extra_alpha=extra_alpha)
 
 
-def _match_exposure(base_img, patch_img, crop_mask, crop_coords, infer_mask=None, ctx=None):
-    """Rescala il patch generato sulla mediana di luminanza del SOLO sfondo intatto.
-
-    La mediana NON viene mai calcolata dentro la maschera (dove c'è l'oggetto da rimuovere):
-    si usa un anello di sfondo esterno alla maschera di inference; se l'anello è troppo
-    piccolo si usa tutto il crop fuori dalla maschera, e senza pixel di sfondo il patch
-    viene restituito invariato. Fattori per canale clampati in [0.75, 1.35] per stabilità.
-    """
-    x0, y0, x1, y1 = crop_coords
-    base_mask = infer_mask if infer_mask is not None else crop_mask
+def _match_exposure(src_arr, out_arr, base_mask):
+    if src_arr is None or out_arr is None or base_mask is None:
+        return out_arr
     if base_mask.ndim == 3:
         base_mask = base_mask[..., 0]
-    base_crop = base_img[y0:y1, x0:x1]
-    if base_mask.shape[:2] != base_crop.shape[:2]:
-        return patch_img
-
+    if src_arr.shape[:2] != out_arr.shape[:2] or base_mask.shape[:2] != src_arr.shape[:2]:
+        return out_arr
     masked = base_mask > 127
-    ring = _dilate_mask_u8(base_mask, 32) > 127
+    ring_radius = max(8, min(src_arr.shape[:2]) // 24)
+    ring = _dilate_mask_u8(base_mask, ring_radius) > 127
     ring &= ~masked
     if np.count_nonzero(ring) < 64:
-        # Anello troppo stretto: usa tutto il sfondo disponibile nel crop
         ring = ~masked
     if not np.any(ring):
-        return patch_img
-
-    src_sel = base_crop[ring].astype(np.float32)
-    out_sel = patch_img[ring].astype(np.float32)
+        return out_arr
+    src_sel = src_arr[ring].astype(np.float32)
+    out_sel = out_arr[ring].astype(np.float32)
     n_ch = src_sel.shape[1] if src_sel.ndim == 2 else 1
     scale = np.ones(n_ch, dtype=np.float32)
     if src_sel.ndim == 2:
         for c in range(n_ch):
-            src_med = float(np.median(src_sel[:, c]))
             out_med = float(np.median(out_sel[:, c]))
             if out_med > 1e-6:
-                scale[c] = float(np.clip(src_med / out_med, 0.75, 1.35))
+                scale[c] = float(np.clip(float(np.median(src_sel[:, c])) / out_med, 0.85, 1.18))
     else:
-        src_med = float(np.median(src_sel))
         out_med = float(np.median(out_sel))
         if out_med > 1e-6:
-            scale[0] = float(np.clip(src_med / out_med, 0.75, 1.35))
+            scale[0] = float(np.clip(float(np.median(src_sel)) / out_med, 0.85, 1.18))
+    matched = out_arr.astype(np.float32) * scale
+    if out_arr.dtype == np.uint8:
+        return np.clip(np.rint(matched), 0.0, 255.0).astype(np.uint8)
+    return np.maximum(matched, 0.0).astype(np.float32)
 
-    scaled = patch_img.astype(np.float32) * scale
-    # Clip corretto per tipo: uint8 [0,255]; float32 LDR [0,1]; float32 HDR non limitato in alto
-    if patch_img.dtype != np.float32:
-        return np.clip(scaled, 0.0, 255.0).astype(patch_img.dtype)
-    if ctx is not None and getattr(ctx, 'is_hdr', False):
-        return np.clip(scaled, 0.0, None).astype(np.float32)
-    return np.clip(scaled, 0.0, 1.0).astype(np.float32)
+

@@ -18,6 +18,10 @@
 _TREE_DESC = "BaseUpscaler, AdaptiveUpscaler: upscale adattivo 2x/4x a tile + Lanczos esatto al target."
 
 
+import os
+import sys
+import time
+
 import numpy as np
 from PIL import Image
 
@@ -65,19 +69,22 @@ class BaseUpscaler:
                 tile_out = self.run(tile_in).astype(np.float64)
 
                 th, tw = tile_out.shape[:2]
+                # Rampe che partono da ~0 (1/(n+1)) e non da 0.5: due tile sovrapposti
+                # sommano esattamente a 1.0 in ogni riga di giunzione senza discontinuita
+                # tra la zona non sovrapposta (peso 1.0) e il primo pixel di blending.
                 w_map = np.ones((th, tw), dtype=np.float64)
                 if ty > 0 and ov_y > 0:
                     n = min(ov_y, th)
-                    w_map[:n, :] *= np.linspace(0.5, 1.0, n, dtype=np.float64)[:, None]
+                    w_map[:n, :] *= (np.arange(1, n + 1, dtype=np.float64) / float(n + 1))[:, None]
                 if t_y1 < h and ov_y > 0:
                     n = min(ov_y, th)
-                    w_map[-n:, :] *= np.linspace(1.0, 0.5, n, dtype=np.float64)[:, None]
+                    w_map[-n:, :] *= np.flip(np.arange(1, n + 1, dtype=np.float64) / float(n + 1))[:, None]
                 if tx > 0 and ov_x > 0:
                     n = min(ov_x, tw)
-                    w_map[:, :n] *= np.linspace(0.5, 1.0, n, dtype=np.float64)[None, :]
+                    w_map[:, :n] *= (np.arange(1, n + 1, dtype=np.float64) / float(n + 1))[None, :]
                 if t_x1 < w and ov_x > 0:
                     n = min(ov_x, tw)
-                    w_map[:, -n:] *= np.linspace(1.0, 0.5, n, dtype=np.float64)[None, :]
+                    w_map[:, -n:] *= np.flip(np.arange(1, n + 1, dtype=np.float64) / float(n + 1))[None, :]
 
                 # Posizionamento del tile alle coordinate di output scalate (con clamping ai limiti)
                 y0 = min(int(round(ty * factor_h)), max(0, out_h - th))
@@ -96,12 +103,17 @@ class AdaptiveUpscaler:
         self.upscaler_2x = upscaler_2x
         self.upscaler_4x = upscaler_4x
 
-    def resize_to_target(self, img_u8, target_wh):
+    def resize_to_target(self, img_u8, target_wh, reporter=None):
         """Porta l'immagine alla dimensione target con upscale adattivo (nessuno / 2x / 4x) + Lanczos.
+
+        La scelta dell'upscaler ha fallback incrociato (4x senza 2x e viceversa) cosi un
+        modello singolo non viene mai saltato in silenzio: ogni decisione viene loggata
+        su stderr e pubblicata sul reporter (se presente).
 
         Args:
             img_u8 (np.ndarray): immagine uint8 HxWxC.
             target_wh (tuple): dimensione target (width, height).
+            reporter (ProgressReporter | None): riceve stage/label del upscale e i timings.
 
         Returns:
             np.ndarray: immagine uint8 esattamente a target_wh.
@@ -110,10 +122,38 @@ class AdaptiveUpscaler:
         cur_h, cur_w = img_u8.shape[:2]
         ratio = max(tgt_w / cur_w, tgt_h / cur_h)
 
-        if ratio > 2.2 and self.upscaler_4x is not None:
-            img_u8 = self.upscaler_4x.run_tiled(img_u8)
-        elif ratio > 1.25 and self.upscaler_2x is not None:
-            img_u8 = self.upscaler_2x.run_tiled(img_u8)
+        if ratio > 2.2:
+            chosen = self.upscaler_4x or self.upscaler_2x
+        elif ratio > 1.25:
+            chosen = self.upscaler_2x or self.upscaler_4x
+        else:
+            chosen = None
+
+        if chosen is not None:
+            if reporter is not None:
+                reporter.update(
+                    phase='finishing', stage='upscale',
+                    label=f'Upscaling {chosen.scale}x ({cur_w}x{cur_h} → {tgt_w}x{tgt_h})...')
+            t0 = time.monotonic()
+            img_u8 = chosen.run_tiled(img_u8)
+            elapsed = time.monotonic() - t0
+            if reporter is not None:
+                reporter.record_timing(f'upscale_{chosen.scale}x', elapsed)
+            print(
+                f"[AdaptiveUpscaler] ONNX {chosen.scale}x: {cur_w}x{cur_h} → "
+                f"{img_u8.shape[1]}x{img_u8.shape[0]} in {elapsed:.2f}s "
+                f"(modello={os.path.basename(chosen.model_path)})",
+                file=sys.stderr, flush=True)
+        elif (cur_w, cur_h) != (tgt_w, tgt_h):
+            if reporter is not None:
+                reporter.update(
+                    phase='finishing', stage='upscale',
+                    label=f'Lanczos resize ({cur_w}x{cur_h} → {tgt_w}x{tgt_h})...')
+            print(
+                f"[AdaptiveUpscaler] Lanczos (ratio={ratio:.2f}): upscaler_2x="
+                f"{'presente' if self.upscaler_2x is not None else 'assente'}, "
+                f"upscaler_4x={'presente' if self.upscaler_4x is not None else 'assente'}",
+                file=sys.stderr, flush=True)
 
         # Lanczos esatto alla dimensione target (chiude anche il caso senza upscaler AI)
         if (img_u8.shape[1], img_u8.shape[0]) != (tgt_w, tgt_h):
