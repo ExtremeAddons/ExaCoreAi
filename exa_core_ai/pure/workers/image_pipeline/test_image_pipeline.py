@@ -579,6 +579,116 @@ def test_worker_finish_step_cropped_shm_and_uv_bounds():
     print("[OK] Worker finish_step(return_cropped=True): patch_shm + uv_bounds")
 
 
+def test_exr_codec_full_rgb_and_rgba():
+    """ExrCodec: roundtrip in RAM di RGB con picco HDR e RGBA con alpha sfumato + NaN/Inf sanitizzati."""
+    from image_pipeline.exr_codec import ExrCodec
+
+    # RGB float32 con picco HDR (25.0) ben oltre il range LDR.
+    rgb = np.random.default_rng(11).random((64, 128, 3), dtype=np.float32)
+    rgb[10:20, 30:40, :] = 25.0
+    got = ExrCodec.decode_bytes(ExrCodec.encode_bytes(rgb, compression='ZIP', half_float=True))
+    assert got.shape == (64, 128, 3), f"shape RGB inattesa {got.shape}"
+    np.testing.assert_allclose(got[0:10, 0:30], rgb[0:10, 0:30], rtol=2e-2)
+    assert abs(float(got[15, 35, 0]) - 25.0) < 0.5, "picco HDR 25.0 perso nel roundtrip"
+
+    # RGBA float32 con alpha sfumato e valori NaN/Inf che devono essere sanitizzati.
+    rgba = np.random.default_rng(12).random((64, 128, 4), dtype=np.float32)
+    rgba[..., 3] = np.linspace(0.0, 1.0, 64, dtype=np.float32)[:, None].repeat(128, axis=1)
+    rgba[5, 5, :] = (np.nan, np.inf, -np.inf, np.nan)
+    got_rgba = ExrCodec.decode_bytes(ExrCodec.encode_bytes(rgba, compression='ZIP', half_float=True))
+    assert got_rgba.shape == (64, 128, 4), f"shape RGBA inattesa {got_rgba.shape}"
+    assert np.isfinite(got_rgba).all(), "valori non finiti dopo il roundtrip"
+    assert abs(float(got_rgba[5, 5, 1]) - 65504.0) < 2.0, "Inf positivo non saturato a 65504 (half16)"
+    assert float(got_rgba[5, 5, 0]) == 0.0 and float(got_rgba[5, 5, 2]) == 0.0
+    np.testing.assert_allclose(got_rgba[30:60, :, 3], rgba[30:60, :, 3], rtol=2e-2)
+    print("[OK] ExrCodec: roundtrip RGB HDR + RGBA alpha/NaN/Inf")
+
+
+def test_exr_codec_placed_patch_wrap_x():
+    """ExrCodec.encode_placed_patch_bytes: patch a cavallo del bordo X, top-down senza flip, resto zero."""
+    from image_pipeline.exr_codec import ExrCodec
+
+    full_h, full_w = 64, 128
+    y0, y1 = 10, 30
+    x0, x1 = 30, 110          # pw = 80
+    shift_x = full_w // 2     # 64 -> dst_x0 = 94 > 128 - 80: wrap orizzontale
+    placement = {'crop_coords': (x0, y0, x1, y1), 'shift_x': shift_x,
+                 'full_shape': (full_h, full_w)}
+
+    patch = np.random.default_rng(13).random((y1 - y0, x1 - x0, 4), dtype=np.float32)
+    exr_bytes = ExrCodec.encode_placed_patch_bytes(patch, placement, compression='ZIP', half_float=True)
+    canvas = ExrCodec.decode_bytes(exr_bytes)
+    assert canvas.shape == (full_h, full_w, 4), f"tela inattesa {canvas.shape}"
+
+    # Orientamento top-down: la patch inizia alla riga y0 (in alto), nessuna inversione verticale.
+    assert np.all(canvas[y0 - 1] == 0.0), "riga sopra la patch non e' zero: possibile flip verticale"
+    assert np.all(canvas[y1] == 0.0), "riga sotto la patch non e' zero"
+    assert not np.all(canvas[y0, 94:128] == 0.0), "primo lato del wrap mancante"
+
+    # Posizionamento esatto ai due lati del bordo orizzontale.
+    dst_x0 = (x0 - shift_x) % full_w
+    pw = x1 - x0
+    first = full_w - dst_x0
+    np.testing.assert_allclose(canvas[y0:y1, dst_x0:full_w], patch[:, :first], rtol=2e-2)
+    np.testing.assert_allclose(canvas[y0:y1, 0:pw - first], patch[:, first:], rtol=2e-2)
+
+    # Il resto della tela e' zero.
+    mask = np.zeros((full_h, full_w), dtype=bool)
+    mask[y0:y1, dst_x0:full_w] = True
+    mask[y0:y1, 0:pw - first] = True
+    assert np.all(canvas[~mask] == 0.0), "pixel fuori dalla patch non sono zero"
+    print("[OK] ExrCodec: placed patch wrap X + orientamento top-down")
+
+
+def test_worker_finish_step_float32_returns_exr_shm():
+    """finish_step(return_cropped=True) su float32 HDR: exr_shm non nullo, patch_shm None,
+    uv_bounds valido e i byte SHM decodificano un EXR della dimensione della tela piena."""
+    import multiprocessing.shared_memory as shm_mod
+    from pipeline_worker import ImagePipelineWorker, _normalized_uv_bounds
+    from shm_utils import read_shm_array
+    from image_pipeline.exr_codec import ExrCodec
+
+    engine = StubEngine(size=(1024, 1024))
+    h, w = 2048, 4096
+    img = np.random.default_rng(14).random((h, w, 3), dtype=np.float32) * 12.0  # HDR: picchi > 1.0
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[1000:1200, 2000:2200] = 255
+
+    class WorkerStub(ImagePipelineWorker):
+        def __init__(self):
+            self.model_path = 'stub'
+            self.engine = engine
+            from image_pipeline.upscaler import AdaptiveUpscaler
+            from progress_reporter import ProgressReporter
+            self.orchestrator = ImageAIOrchestrator(engine, AdaptiveUpscaler())
+            self._job_state = None
+            self.reporter = ProgressReporter()
+
+    worker = WorkerStub()
+    worker.prepare_step(img.tobytes(), mask.tobytes(), image_dtype='float32', shape=(h, w, 3))
+    worker.infer_step(prompt='p')
+    result = worker.finish_step(return_cropped=True)
+    assert worker._job_state is None, "finish_step deve pulire lo stato del job"
+    assert result['patch_shm'] is None, "float32 deve usare il percorso exr_shm, non patch_shm"
+    assert result['exr_shm'] is not None, "exr_shm mancante per float32"
+    assert result['dtype'] == 'float32'
+
+    placement = result['placement']
+    full_h, full_w = int(placement['full_shape'][0]), int(placement['full_shape'][1])
+    assert tuple(result['shape']) == (full_h, full_w, 4)
+    assert tuple(result['uv_bounds']) == _normalized_uv_bounds(placement)
+
+    raw_u8 = read_shm_array(result['exr_shm'])
+    decoded = ExrCodec.decode_bytes(raw_u8.tobytes())
+    assert decoded.shape == (full_h, full_w, 4), f"EXR decodificato con shape {decoded.shape}"
+    assert np.isfinite(decoded).all(), "valori non finiti nell'EXR decodificato"
+    assert decoded.max() > 1.0, "valore HDR perso nella codifica EXR"
+
+    # Cleanup lato creatore (in produzione: Blender SharedMemoryTransfer.read_and_release)
+    shm_mod.SharedMemory(name=result['exr_shm']['name']).unlink()
+    print("[OK] Worker finish_step(float32): exr_shm + EXR tela piena valido")
+
+
 def test_lama_dynamic_resize_no_tiling():
     """Modello dinamico (model_height=None): pre_elaborazione limita il lato lungo a
     max_dynamic_side (512) in multipli di 8 e infer restituisce la dimensione originale
@@ -1191,6 +1301,9 @@ def main():
         test_worker_three_steps_matches_run,
         test_shm_utils_roundtrip_and_creator_unlink,
         test_worker_finish_step_cropped_shm_and_uv_bounds,
+        test_exr_codec_full_rgb_and_rgba,
+        test_exr_codec_placed_patch_wrap_x,
+        test_worker_finish_step_float32_returns_exr_shm,
         test_lama_dynamic_resize_no_tiling,
         test_lama_can_handle_zip_extracted_folder,
         test_cropper_rectangular_wide_mask,

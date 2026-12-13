@@ -22,6 +22,7 @@ import json
 import os
 import time
 import numpy as np
+from image_pipeline.exr_codec import ExrCodec
 from image_pipeline.orchestrator import ImageAIOrchestrator
 from image_pipeline.upscaler import AdaptiveUpscaler
 from progress_reporter import ProgressReporter
@@ -260,13 +261,22 @@ class ImagePipelineWorker:
         if return_cropped:
             patch_rgba, placement = result
             if patch_rgba is None:
-                return {'patch_shm': None,
+                return {'patch_shm': None, 'exr_shm': None,
                         'dtype': "float32" if src_dtype == np.float32 else "uint8",
                         'shape': (0, 0, 4), 'placement': None, 'uv_bounds': None}
-            shm_info = write_shm_array(patch_rgba)
-            patch_dtype_str = "float32" if patch_rgba.dtype == np.float32 else "uint8"
             uv_bounds = _normalized_uv_bounds(placement)
-            return {'patch_shm': shm_info, 'dtype': patch_dtype_str,
+            patch_dtype_str = "float32" if patch_rgba.dtype == np.float32 else "uint8"
+            if patch_dtype_str == "float32":
+                exr_bytes = ExrCodec.encode_placed_patch_bytes(patch_rgba, placement, compression='ZIP', half_float=True)
+                exr_shm = write_shm_array(np.frombuffer(exr_bytes, dtype=np.uint8))
+                del exr_bytes, patch_rgba
+                gc.collect()
+                return {'patch_shm': None, 'exr_shm': exr_shm,
+                        'dtype': 'float32',
+                        'shape': (int(placement['full_shape'][0]), int(placement['full_shape'][1]), 4),
+                        'placement': placement, 'uv_bounds': uv_bounds}
+            shm_info = write_shm_array(patch_rgba)
+            return {'patch_shm': shm_info, 'exr_shm': None, 'dtype': patch_dtype_str,
                     'shape': tuple(patch_rgba.shape), 'placement': placement,
                     'uv_bounds': uv_bounds}
 

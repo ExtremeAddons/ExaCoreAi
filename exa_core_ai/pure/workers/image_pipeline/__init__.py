@@ -23,4 +23,5 @@ from .tone_mapper import ToneMapper
 from .cropper import RegionCropper
 from .upscaler import BaseUpscaler, AdaptiveUpscaler
 from .base_engine import BaseAIEngine
+from .exr_codec import ExrCodec
 from .orchestrator import ImageAIOrchestrator
