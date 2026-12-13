@@ -178,18 +178,22 @@ class OsorSdxlEngine(BaseAIEngine):
         aligned = int(round(clamped / 64.0)) * 64
         return max(min_v, min(max_v, aligned))
 
-    def resolve_infer_size(self, crop_wh) -> tuple[int, int]:
+    def resolve_infer_size(self, crop_wh, engine_options=None) -> tuple[int, int]:
+        """Risoluzione rettangolare dinamica; engine_options override min/max side (locali, mai mutati sull'istanza)."""
+        opts = dict(engine_options or {})
+        min_side = max(512, int(opts.get('min_side', self._min_side)))
+        max_side = max(min_side, int(opts.get('max_side', self._max_side)))
         cw = max(1, int(crop_wh[0]))
         ch = max(1, int(crop_wh[1]))
         aspect = max(0.5, min(2.0, float(cw) / float(ch)))
         if aspect >= 1.0:
-            raw_h = float(self._min_side)
-            raw_w = min(float(self._max_side), raw_h * aspect)
+            raw_h = float(min_side)
+            raw_w = min(float(max_side), raw_h * aspect)
         else:
-            raw_w = float(self._min_side)
-            raw_h = min(float(self._max_side), raw_w / aspect)
-        tw = self._align_64(raw_w, self._min_side, self._max_side)
-        th = self._align_64(raw_h, self._min_side, self._max_side)
+            raw_w = float(min_side)
+            raw_h = min(float(max_side), raw_w / aspect)
+        tw = self._align_64(raw_w, min_side, max_side)
+        th = self._align_64(raw_h, min_side, max_side)
         return (tw, th)
 
     @staticmethod
@@ -209,15 +213,46 @@ class OsorSdxlEngine(BaseAIEngine):
         self.last_pred_alpha = None
         reporter = kwargs.get('reporter')
 
+        # Parametri manuali (override provvisorio): risolti in variabili LOCALI,
+        # nessun attributo di istanza viene mutato.
+        opts = dict(kwargs.get('engine_options') or {})
+        min_side = max(512, int(opts.get('min_side', self._min_side)))
+        max_side = max(min_side, int(opts.get('max_side', self._max_side)))
+        passes = max(1, int(opts.get('passes', self._passes)))
+        timestep_val = int(opts.get('timestep', self._timestep_val))
+        seed_opt = opts.get('seed')
+        if seed_opt is None:
+            seed_opt = self.config.get('seed')
+        mask_cond_mode = str(opts.get('mask_cond_mode', 'ORIGINAL')).upper()
+        alpha_mode = str(opts.get('alpha_mode', 'MAX_ALPHA_MASK')).upper()
+        mask_resize = str(opts.get('mask_resize', 'BILINEAR_05')).upper()
+        sqrt_alpha_prod, sqrt_one_minus_alpha_prod = _ddpm_noise_ratios(timestep_val)
+
         # Risoluzione rettangolare dinamica dalle dimensioni effettive del crop
         if image_u8 is not None:
             in_h, in_w = int(image_u8.shape[0]), int(image_u8.shape[1])
-            w = self._align_64(in_w, self._min_side, self._max_side)
-            h = self._align_64(in_h, self._min_side, self._max_side)
+            w = self._align_64(in_w, min_side, max_side)
+            h = self._align_64(in_h, min_side, max_side)
             if (in_w, in_h) != (w, h):
                 img = np.array(Image.fromarray(image_u8).resize((w, h), Image.LANCZOS)).astype(np.float32) / 255.0
             else:
                 img = image_u8.astype(np.float32) / 255.0
+
+            # Condizionamento della regione mascherata (prima di normalizzazione e VAE encoder)
+            if mask_u8 is not None and mask_cond_mode in ('MEAN_BORDER', 'GRAY_FILL'):
+                mask_px = np.array(Image.fromarray(mask_u8).resize((w, h), Image.NEAREST))
+                masked = mask_px > 127
+                if bool(masked.any()):
+                    img = img.copy()
+                    if mask_cond_mode == 'MEAN_BORDER':
+                        unmasked = ~masked
+                        if bool(unmasked.any()):
+                            fill = np.mean(img[unmasked], axis=0)
+                        else:
+                            fill = np.full(img.shape[-1], 0.5, dtype=np.float32)
+                        img[masked] = fill
+                    else:  # GRAY_FILL: neutro 0.5 in [0..1] (= 128 uint8 = 0.0 in [-1..1])
+                        img[masked] = 0.5
             img_norm = (img - 0.5) * 2.0
             img_nchw = np.transpose(img_norm, (2, 0, 1))[None]
         else:
@@ -242,17 +277,27 @@ class OsorSdxlEngine(BaseAIEngine):
         # Il fattore di scala SDXL è già integrato nell'encoder (vae_scale=1.0).
 
         if mask_u8 is not None:
-            mask_lat_u8 = np.array(
-                Image.fromarray(mask_u8).resize((w // 8, h // 8), Image.BILINEAR)
-            ).astype(np.float32) / 255.0
-            mask_lat = (mask_lat_u8 > 0.5).astype(np.float32)[None, None]
+            if mask_resize == 'CONSERVATIVE':
+                # BOX > 0.0: nessuna erosione del bordo (massima copertura)
+                mask_lat_u8 = np.array(
+                    Image.fromarray(mask_u8).resize((w // 8, h // 8), Image.BOX)
+                ).astype(np.float32) / 255.0
+                mask_lat = (mask_lat_u8 > 0.0).astype(np.float32)[None, None]
+            else:
+                mask_lat_u8 = np.array(
+                    Image.fromarray(mask_u8).resize((w // 8, h // 8), Image.BILINEAR)
+                ).astype(np.float32) / 255.0
+                mask_lat = (mask_lat_u8 > 0.5).astype(np.float32)[None, None]
         else:
             mask_lat = np.zeros((1, 1, h // 8, w // 8), dtype=np.float32)
 
         # OSOR multi-pass: a ogni passaggio l'UNet riceve il latente NOISY
         # z = add_noise(z_cur, noise, t=model_t); il terzo canale è z_cur (pulito).
-        seed = self.config.get('seed')
-        rng = np.random.default_rng(int(seed)) if isinstance(seed, int) else None
+        if isinstance(seed_opt, int) and seed_opt > 0:
+            rng = np.random.default_rng(seed_opt)
+        else:
+            cfg_seed = self.config.get('seed')
+            rng = np.random.default_rng(int(cfg_seed)) if isinstance(cfg_seed, int) else None
 
         z_orig = z_lq
         z_cur = z_lq
@@ -282,7 +327,7 @@ class OsorSdxlEngine(BaseAIEngine):
         # Input fissi per tutti i passaggi; l'input sample viene ricalcolato a ogni pass.
         unet_inputs = {
             in_timestep: _cast_to_ort_input(
-                np.array([self._timestep_val], dtype=np.int64),
+                np.array([timestep_val], dtype=np.int64),
                 unet_inputs_by_name[in_timestep],
             ),
         }
@@ -313,15 +358,18 @@ class OsorSdxlEngine(BaseAIEngine):
         # Multi-pass: a ogni iterazione si re-noisa il latente corrente e si rinfra la
         # predizione verso z_orig; l'alpha totale è il massimo cumulativo dei blend.
         _t0 = time.monotonic()
-        for pass_idx in range(self._passes):
+        for pass_idx in range(passes):
             if reporter is not None:
-                pass_label = f'Running UNet SDXL ({w}x{h}) pass {pass_idx + 1}/{self._passes}...'
+                pass_label = f'Running UNet SDXL ({w}x{h}) pass {pass_idx + 1}/{passes}...'
                 reporter.update(phase='inference', stage='unet_run', label=pass_label, step=4, total_steps=7)
             if rng is not None:
                 noise = rng.standard_normal(z_cur.shape).astype(np.float32)
             else:
                 noise = np.random.randn(*z_cur.shape).astype(np.float32)
-            z = self._sqrt_alpha_prod * z_cur + self._sqrt_one_minus_alpha_prod * noise
+            z = sqrt_alpha_prod * z_cur + sqrt_one_minus_alpha_prod * noise
+            if mask_cond_mode == 'NOISE_Z':
+                # Dentro la maschera il latente è puro rumore (nessun condizionamento immagine)
+                z = np.where(mask_lat > 0.5, noise, z)
             sample_in = np.concatenate([z, mask_lat, z_cur], axis=1)
             unet_inputs[in_sample] = _cast_to_ort_input(sample_in, unet_inputs_by_name[in_sample])
 
@@ -329,13 +377,20 @@ class OsorSdxlEngine(BaseAIEngine):
             eps = unet_out[:, :4, :, :]
 
             # Denoise one-step: pred_original_sample = (z - sqrt(1-alpha_prod) * eps) / sqrt(alpha_prod).
-            z0_pred = (z - self._sqrt_one_minus_alpha_prod * eps) / self._sqrt_alpha_prod
+            z0_pred = (z - sqrt_one_minus_alpha_prod * eps) / sqrt_alpha_prod
             if unet_out.shape[1] >= 5:
                 has_alpha_ch = True
                 alpha_logits = np.clip(unet_out[:, 4:5, :, :], -30.0, 30.0)
                 alpha_lat = 1.0 / (1.0 + np.exp(-alpha_logits))
-                alpha_blend = np.maximum(alpha_lat, mask_lat)
-                z_cur = alpha_blend * z0_pred + (1.0 - alpha_blend) * z_orig
+                if alpha_mode == 'RAW_Z0':
+                    z_cur = z0_pred
+                elif alpha_mode == 'HARD_MASK':
+                    z_cur = mask_lat * z0_pred + (1.0 - mask_lat) * z_orig
+                elif alpha_mode == 'ALPHA_ONLY':
+                    z_cur = alpha_lat * z0_pred + (1.0 - alpha_lat) * z_orig
+                else:  # MAX_ALPHA_MASK (default OSOR)
+                    alpha_blend = np.maximum(alpha_lat, mask_lat)
+                    z_cur = alpha_blend * z0_pred + (1.0 - alpha_blend) * z_orig
                 alpha_total = np.maximum(alpha_total, alpha_lat)
             else:
                 z_cur = z0_pred
@@ -345,19 +400,27 @@ class OsorSdxlEngine(BaseAIEngine):
         del unet_sess
         gc.collect()
 
+        # Log unico dei parametri effettivamente usati in questa inference (diagnostica)
+        inside = mask_lat[0, 0] > 0.5
+        alpha_stats = ''
+        if has_alpha_ch:
+            a_all = alpha_total[0, 0]
+            if bool(inside.any()):
+                a_in = a_all[inside]
+                a_out = a_all[~inside]
+                alpha_stats = (f" alpha_in(min={a_in.min():.3f} mean={a_in.mean():.3f} max={a_in.max():.3f}) "
+                               f"alpha_out(mean={float(a_out.mean()):.3f})")
+        seed_desc = 'random' if rng is None else str(seed_opt)
+        print(
+            f"[OSOR] {w}x{h} t={timestep_val} passes={passes} seed={seed_desc} "
+            f"mask_cond={mask_cond_mode} alpha={alpha_mode} mask_resize={mask_resize} "
+            f"z_lq.std={float(z_lq.std()):.4f}{alpha_stats}",
+            file=sys.stderr,
+        )
+
         z_out = z_cur
         if has_alpha_ch:
             self.last_pred_alpha = alpha_total[0, 0].astype(np.float32)
-
-            # Diagnostica compatta per la taratura futura del timestep via model_manifest.json
-            inside = mask_lat > 0.5
-            if bool(inside.any()):
-                a = alpha_total[0, 0][inside[0, 0]]
-                print(
-                    f"[OSOR] {w}x{h} t={self._timestep_val} passes={self._passes} "
-                    f"alpha(min={a.min():.3f} mean={a.mean():.3f} max={a.max():.3f})",
-                    file=sys.stderr,
-                )
 
         # Stadio 3/3: VAE decoder (sessione aperta solo per questo stadio)
         if reporter is not None:

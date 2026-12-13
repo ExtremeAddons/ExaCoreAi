@@ -56,6 +56,19 @@ def _resolve_progress_paths():
             os.path.join(logs_dir, 'bridge_stderr.log'))
 
 
+def _safe_free_instance(instance_id):
+    """Free a worker instance in the daemon from a background thread (never the main thread).
+
+    bridge.free_instance triggers the daemon gc that destroys the ONNX session
+    (unloading the model, freeing GB of VRAM): a slow operation that must not
+    block Blender's main thread (freeze UI / native crash).
+    """
+    try:
+        bridge.free_instance(instance_id)
+    except Exception:
+        pass
+
+
 def _read_manifest_label(model_path, fallback):
     """Legge il campo 'label' dal model_manifest.json del modello (o <nome>.json per file singoli)."""
     manifest_path = os.path.join(model_path, 'model_manifest.json') if os.path.isdir(model_path) else '{}.json'.format(os.path.splitext(model_path)[0])
@@ -82,15 +95,21 @@ class InpaintClient:
         self._log_path = ''
 
     def release(self):
-        """Libera l'istanza worker in cache (cambio modello o chiusura)."""
-        if self._cached_instance_id is not None and self._daemon_alive:
-            try:
-                bridge.free_instance(self._cached_instance_id)
-            except Exception:
-                pass
-            self._cached_instance_id = None
-            self._cached_model_path = None
-            self._daemon_alive = False
+        """Libera l'istanza worker in cache (cambio modello o chiusura).
+
+        La cache è azzerata SUBITO (atomicità): un nuovo job non può riusare l'istanza
+        in fase di liberazione. Il free reale è deferito a un thread in background perché
+        `bridge.free_instance` fa eseguire al daemon il gc che distrugge la sessione ONNX
+        (unload del modello, free di GB di VRAM): un'operazione lenta che NON deve bloccare
+        il main thread di Blender (freeze UI / crash nativo).
+        """
+        instance_id = self._cached_instance_id
+        alive = self._daemon_alive
+        self._cached_instance_id = None
+        self._cached_model_path = None
+        self._daemon_alive = False
+        if instance_id is not None and alive:
+            _CHAIN_EXECUTOR.submit(_safe_free_instance, instance_id)
 
     def list_models(self):
         """Ritorna i modelli di inpainting installati ([] se la config non c'è).
@@ -149,7 +168,8 @@ class InpaintClient:
 
     def inpaint(self, model_name, image_bytes, mask_bytes, shape,
                 dtype="uint8", wrap_x=False, prompt="", feather_px=16,
-                target_size=None, model_path=None, release_after: bool = True):
+                target_size=None, model_path=None, release_after: bool = True,
+                engine_options=None):
         """Esegue la pipeline sul worker in cache (istanza riusata finché il modello non cambia).
 
         Args:
@@ -164,20 +184,18 @@ class InpaintClient:
         if model_path is None:
             model_path = LocalConfigReader().get_asset(model_name)
         instance_id = self._get_or_create_worker(model_path)
+        kwargs = {
+            'image_dtype': dtype,
+            'shape': shape,
+            'prompt': prompt,
+            'target_size': target_size,
+            'wrap_x': wrap_x,
+            'feather_px': feather_px,
+        }
+        if engine_options is not None:
+            kwargs['engine_options'] = engine_options
         try:
-            return bridge.call_method(
-                instance_id,
-                'run',
-                args=(image_bytes, mask_bytes),
-                kwargs={
-                    'image_dtype': dtype,
-                    'shape': shape,
-                    'prompt': prompt,
-                    'target_size': target_size,
-                    'wrap_x': wrap_x,
-                    'feather_px': feather_px,
-                },
-            )
+            return bridge.call_method(instance_id, 'run', args=(image_bytes, mask_bytes), kwargs=kwargs)
         except Exception:
             # Errore di inference: l'istanza è potenzialmente corrotta, si libera al prossimo tentativo
             self.release()
@@ -197,11 +215,17 @@ class InpaintClient:
         return self._cached_instance_id
 
     def inpaint_prepare(self, model_name, image_bytes, mask_bytes, shape,
-                        dtype='uint8', wrap_x=False, feather_px=0, model_path=None):
+                        dtype='uint8', wrap_x=False, feather_px=0, model_path=None,
+                        engine_options=None, image_shm=None, mask_shm=None,
+                        image_path=None, mask_path=None):
         """Fase 1 (preprocess) in background. Restituisce un Future.
 
         feather_px: raggio esterno della sfumatura inoltrato a prepare_step
         (pad minimo del crop + dilatazione della maschera di inference).
+
+        image_shm/mask_shm (dict {name, shape, dtype}) e image_path/mask_path sono
+        trasporti IPC opzionali inoltrati a prepare_step in alternativa a
+        image_bytes/mask_bytes (retrocompatibili).
 
         Se l'istanza worker non è già calda, l'instantiation (caricamento modello)
         resta asincrona e la catena si risolve con il risultato di prepare_step.
@@ -209,6 +233,16 @@ class InpaintClient:
         if model_path is None:
             model_path = LocalConfigReader().get_asset(model_name)
         kwargs = {'image_dtype': dtype, 'shape': shape, 'wrap_x': wrap_x, 'feather_px': feather_px}
+        if engine_options is not None:
+            kwargs['engine_options'] = engine_options
+        if image_shm is not None:
+            kwargs['image_shm'] = image_shm
+        if mask_shm is not None:
+            kwargs['mask_shm'] = mask_shm
+        if image_path is not None:
+            kwargs['image_path'] = image_path
+        if mask_path is not None:
+            kwargs['mask_path'] = mask_path
 
         progress_path, log_path = _resolve_progress_paths()
         self._progress_path = progress_path
@@ -266,21 +300,25 @@ class InpaintClient:
         self._pending_future = _chained(instantiate_fut, _on_instantiated)
         return self._pending_future
 
-    def inpaint_infer(self, prompt=''):
+    def inpaint_infer(self, prompt='', engine_options=None):
         """Fase 2 (inference GPU) in background. Restituisce un Future."""
         instance_id = self._require_instance()
-        return bridge.call_method(instance_id, 'infer_step', kwargs={'prompt': prompt}, sync=False)
+        kwargs = {'prompt': prompt}
+        if engine_options is not None:
+            kwargs['engine_options'] = engine_options
+        return bridge.call_method(instance_id, 'infer_step', kwargs=kwargs, sync=False)
 
-    def inpaint_finish(self, feather_px=16, target_size=None, return_cropped=False):
+    def inpaint_finish(self, feather_px=16, target_size=None, return_cropped=False, engine_options=None):
         """Fase 3 (postprocess) in background.
 
         Restituisce un Future che si risolve con (result_bytes, result_dtype_str, result_shape);
         con return_cropped=True la tupla include il placement (4-tupla).
         """
         instance_id = self._require_instance()
-        return bridge.call_method(instance_id, 'finish_step',
-                                  kwargs={'target_size': target_size, 'feather_px': feather_px,
-                                          'return_cropped': return_cropped}, sync=False)
+        kwargs = {'target_size': target_size, 'feather_px': feather_px, 'return_cropped': return_cropped}
+        if engine_options is not None:
+            kwargs['engine_options'] = engine_options
+        return bridge.call_method(instance_id, 'finish_step', kwargs=kwargs, sync=False)
 
     def get_progress(self):
         """Legge e restituisce il dict dello stato live del job dal progress_file (None se assente/invalido)."""

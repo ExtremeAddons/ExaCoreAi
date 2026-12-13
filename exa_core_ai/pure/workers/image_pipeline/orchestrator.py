@@ -35,7 +35,8 @@ class ImageAIOrchestrator:
         self.engine = engine
         self.upscaler = upscaler if upscaler is not None else AdaptiveUpscaler()
 
-    def run(self, image_arr=None, mask_arr=None, prompt="", target_size=None, wrap_x=False, feather_px=16, **kwargs):
+    def run(self, image_arr=None, mask_arr=None, prompt="", target_size=None, wrap_x=False, feather_px=16,
+            engine_options=None, **kwargs):
         """Punto d'ingresso unico della pipeline.
 
         Args:
@@ -52,7 +53,8 @@ class ImageAIOrchestrator:
         """
         if image_arr is None or mask_arr is None:
             return self._run_full_generation(image_arr, prompt, target_size, **kwargs)
-        return self._run_local_inpainting(image_arr, mask_arr, prompt, target_size, wrap_x, feather_px, **kwargs)
+        return self._run_local_inpainting(image_arr, mask_arr, prompt, target_size, wrap_x, feather_px,
+                                          engine_options=engine_options, **kwargs)
 
     # ------------------------------------------------------------------
     # Flusso A — Generazione intera (senza maschera)
@@ -83,12 +85,15 @@ class ImageAIOrchestrator:
     # Lo stato intermedio vive nel dict `state` (sull'istanza worker tra le chiamate);
     # le 3 fasi sono chiamabili una alla volta (client async) o in sequenza via run().
     # ------------------------------------------------------------------
-    def _run_local_inpainting(self, image_arr, mask_arr, prompt, target_size, wrap_x, feather_px, **kwargs):
-        state = self.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px)
-        self.infer_local_inpainting(state, prompt=prompt, **kwargs)
-        return self.finish_local_inpainting(state, target_size=target_size, feather_px=feather_px)
+    def _run_local_inpainting(self, image_arr, mask_arr, prompt, target_size, wrap_x, feather_px,
+                              engine_options=None, **kwargs):
+        state = self.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px,
+                                              engine_options=engine_options)
+        self.infer_local_inpainting(state, prompt=prompt, engine_options=engine_options, **kwargs)
+        return self.finish_local_inpainting(state, target_size=target_size, feather_px=feather_px,
+                                            engine_options=engine_options)
 
-    def prepare_local_inpainting(self, image_arr, mask_arr, wrap_x=False, feather_px=16):
+    def prepare_local_inpainting(self, image_arr, mask_arr, wrap_x=False, feather_px=16, engine_options=None):
         """Fase 1: crop & stitch setup, tone mapping forward, downscale alla native del modello.
 
         Args:
@@ -98,6 +103,7 @@ class ImageAIOrchestrator:
         Returns:
             dict: stato del job (ctx, in_img, in_mask, crop_mask, infer_crop_mask, work_img, empty, src_dtype).
         """
+        opts = dict(engine_options or {})
         ctx = PipelineContext()
         ctx.original_shape = image_arr.shape
 
@@ -111,11 +117,14 @@ class ImageAIOrchestrator:
             'out_u8': None,
             'empty': False,
             'src_dtype': image_arr.dtype,
+            'engine_options': opts,
         }
 
         # Margine minimo assoluto: la sfumatura esterna non deve mai uscire dal crop
         extra_pad = max(int(feather_px or 0), 16)
         allow_rectangular = bool(getattr(self.engine, 'supports_rectangular', False))
+        if opts.get('square_crop'):
+            allow_rectangular = False
         crop_img, crop_mask, work_img = RegionCropper().extract(
             image_arr, mask_arr, ctx, wrap_x=wrap_x, extra_pad=extra_pad, allow_rectangular=allow_rectangular)
         state['crop_mask'] = crop_mask
@@ -130,7 +139,12 @@ class ImageAIOrchestrator:
         dilate_for_feather = bool(getattr(self.engine, 'dilate_mask_for_feather', True))
         if dilate_for_feather:
             dilate_px = max(6, min(int(feather_px or 0), 24))
-            state['infer_crop_mask'] = _dilate_mask_u8(crop_mask, dilate_px)
+        else:
+            dilate_px = 0
+        # Override manuale della dilatazione (funziona anche su engine con dilate_mask_for_feather=False)
+        extra_dilate = int(opts.get('dilate_px') or 0)
+        if max(dilate_px, extra_dilate) > 0:
+            state['infer_crop_mask'] = _dilate_mask_u8(crop_mask, max(dilate_px, extra_dilate))
         else:
             state['infer_crop_mask'] = (np.asarray(crop_mask) > 127).astype(np.uint8) * 255
 
@@ -144,7 +158,12 @@ class ImageAIOrchestrator:
         # (Lanczos img / Nearest mask); i motori a crop rettangolare la risolvono dinamicamente.
         resolve_fn = getattr(self.engine, 'resolve_infer_size', None)
         if callable(resolve_fn):
-            target_wh = resolve_fn((in_img.shape[1], in_img.shape[0]))
+            crop_wh = (in_img.shape[1], in_img.shape[0])
+            try:
+                target_wh = resolve_fn(crop_wh, engine_options=opts)
+            except TypeError:
+                # Engine che non accetta il kwarg engine_options: fallback sicuro
+                target_wh = resolve_fn(crop_wh)
         else:
             target_wh = self.engine.native_size
         if target_wh and (in_img.shape[1], in_img.shape[0]) != (int(target_wh[0]), int(target_wh[1])):
@@ -156,14 +175,17 @@ class ImageAIOrchestrator:
         state['in_mask'] = in_mask
         return state
 
-    def infer_local_inpainting(self, state, prompt='', **kwargs):
+    def infer_local_inpainting(self, state, prompt='', engine_options=None, **kwargs):
         """Fase 2: inference GPU (il passo lungo). Salva out_u8 in `state` e la ritorna."""
         if state.get('empty'):
             return state
-        state['out_u8'] = self.engine.infer(image_u8=state['in_img'], mask_u8=state['in_mask'], prompt=prompt, **kwargs)
+        opts = {**state.get('engine_options', {}), **(engine_options or {})}
+        state['out_u8'] = self.engine.infer(image_u8=state['in_img'], mask_u8=state['in_mask'], prompt=prompt,
+                                           engine_options=opts, **kwargs)
         return state
 
-    def finish_local_inpainting(self, state, target_size=None, feather_px=16, reporter=None, return_cropped=False):
+    def finish_local_inpainting(self, state, target_size=None, feather_px=16, reporter=None, return_cropped=False,
+                                engine_options=None):
         """Fase 3: upscale adattivo, inverse tone map, allineamento esposizione e stitch.
 
         Args:
@@ -185,6 +207,7 @@ class ImageAIOrchestrator:
             h, w = ctx.original_shape[:2]
             return np.zeros((h, w, 4), dtype=np.float32 if state['src_dtype'] == np.float32 else np.uint8)
 
+        opts = {**state.get('engine_options', {}), **(engine_options or {})}
         out_u8 = state['out_u8']
         work_img = state['work_img']
         crop_mask = state['crop_mask']
@@ -194,7 +217,12 @@ class ImageAIOrchestrator:
             target = (ctx.crop_size[0], ctx.crop_size[1])
         else:
             target = (int(target_size[0]), int(target_size[1]))
-        out_u8 = self.upscaler.resize_to_target(out_u8, target, reporter=reporter)
+        if opts.get('skip_upscaler'):
+            # Fast test: salto la super-risoluzione ONNX e uso un semplice Lanczos
+            if (out_u8.shape[1], out_u8.shape[0]) != (target[0], target[1]):
+                out_u8 = np.array(Image.fromarray(out_u8).resize((target[0], target[1]), Image.LANCZOS))
+        else:
+            out_u8 = self.upscaler.resize_to_target(out_u8, target, reporter=reporter)
         restored = ToneMapper().inverse(out_u8, ctx)
         x0, y0, x1, y1 = ctx.crop_coords
         src_crop = work_img[y0:y1, x0:x1]
@@ -202,12 +230,13 @@ class ImageAIOrchestrator:
         if base_mask is None:
             base_mask = crop_mask
         if target_size is None:
-            restored = _match_exposure(src_crop, restored, base_mask)
+            if opts.get('match_exposure', True):
+                restored = _match_exposure(src_crop, restored, base_mask)
             if ctx.is_hdr:
                 hdr_cap = min(ctx.hdr_max, 100.0) if ctx.hdr_max > 0.0 else 100.0
                 restored = np.clip(restored, 0.0, hdr_cap).astype(np.float32)
         extra_alpha = None
-        pred_alpha = getattr(self.engine, 'last_pred_alpha', None)
+        pred_alpha = getattr(self.engine, 'last_pred_alpha', None) if opts.get('use_extra_alpha', True) else None
         if pred_alpha is not None and crop_mask is not None:
             try:
                 pa = np.asarray(pred_alpha, dtype=np.float32)

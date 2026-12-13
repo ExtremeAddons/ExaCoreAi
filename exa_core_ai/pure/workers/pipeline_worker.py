@@ -18,6 +18,7 @@
 
 _TREE_DESC = "ImagePipelineWorker: entry-point bridge per l'orchestratore (registry engine + manifest + run/3-step su buffer byte)."
 import json
+import multiprocessing.shared_memory as _shm
 import os
 import time
 import numpy as np
@@ -75,6 +76,32 @@ def select_engine(model_path: str):
     raise ValueError(f'Nessun engine AI compatibile trovato per il modello: {model_path}')
 
 
+def _open_shared_array(shm_info, fallback_dtype):
+    """Apre un blocco SharedMemory (create=False) e restituisce una copia NumPy indipendente.
+
+    Solo il processo Blender creatore deve chiamare shm.unlink(): qui si fa solo close()
+    e si evita che il resource_tracker di Python (che per default registra e unlink i
+    blocchi aperti) lo elimini indebitamente su Linux/macOS.
+    """
+    name = shm_info['name']
+    shape = tuple(shm_info['shape'])
+    dtype = np.dtype(shm_info.get('dtype') or fallback_dtype)
+    try:
+        shm = _shm.SharedMemory(name=name, create=False, track=False)
+    except TypeError:
+        shm = _shm.SharedMemory(name=name, create=False)
+        try:
+            from multiprocessing import resource_tracker
+            resource_tracker.unregister(shm._name, 'shared_memory')
+        except Exception:
+            pass
+    try:
+        arr = np.ndarray(shape, dtype=dtype, buffer=shm.buf)
+        return np.array(arr, copy=True)
+    finally:
+        shm.close()
+
+
 class ImagePipelineWorker:
     """Entry-point istanziabile via bridge.instantiate: esegue la pipeline completa su buffer byte.
 
@@ -113,32 +140,48 @@ class ImagePipelineWorker:
             return 7
         return 3
 
-    def _rebuild_arrays(self, image_bytes, mask_bytes, image_dtype, shape):
-        """Ricostruisce gli array NumPy dai byte grezzi (shape obbligatoria)."""
+    def _rebuild_arrays(self, image_bytes, mask_bytes, image_dtype, shape,
+                        image_shm=None, mask_shm=None, image_path=None, mask_path=None):
+        """Ricostruisce gli array NumPy: SharedMemory (RAM) > file .npy > byte grezzi."""
         if shape is None or len(shape) < 2:
             raise ValueError("shape (h, w[, c]) obbligatoria per ricostruire gli array.")
         h, w = int(shape[0]), int(shape[1])
 
-        if image_bytes:
-            dtype = np.float32 if str(image_dtype).lower() == "float32" else np.uint8
-            channels = int(shape[2]) if len(shape) > 2 and shape[2] else 3
-            image_arr = np.frombuffer(image_bytes, dtype=dtype).reshape((h, w, channels))
-        else:
-            image_arr = None
+        img_dtype = np.float32 if str(image_dtype).lower() == "float32" else np.uint8
+        channels = int(shape[2]) if len(shape) > 2 and shape[2] else 3
 
-        if mask_bytes:
+        image_arr = None
+        if image_shm is not None:
+            image_arr = _open_shared_array(image_shm, img_dtype)
+        elif image_path is not None:
+            image_arr = np.load(image_path, allow_pickle=False)
+        elif image_bytes:
+            image_arr = np.frombuffer(image_bytes, dtype=img_dtype).reshape((h, w, channels))
+        if image_arr is not None and image_arr.ndim == 2:
+            image_arr = image_arr[..., None]
+
+        mask_arr = None
+        if mask_shm is not None:
+            mask_arr = _open_shared_array(mask_shm, np.uint8)
+        elif mask_path is not None:
+            mask_arr = np.load(mask_path, allow_pickle=False)
+        elif mask_bytes:
             mask_arr = np.frombuffer(mask_bytes, dtype=np.uint8).reshape((h, w))
-        else:
-            mask_arr = None
+        if mask_arr is not None and mask_arr.ndim == 3:
+            mask_arr = mask_arr[..., 0]
+
         return image_arr, mask_arr
 
     def prepare_step(self, image_bytes, mask_bytes, image_dtype="uint8", shape=None, wrap_x=False,
-                     feather_px=16, input_info='', progress_file=None, log_path=''):
+                     feather_px=16, input_info='', progress_file=None, log_path='', engine_options=None,
+                     image_shm=None, mask_shm=None, image_path=None, mask_path=None):
         """Fase 1 (preprocess): crop/tone map/downscale. Salva lo stato del job sull'istanza.
 
         feather_px: raggio esterno della sfumatura (pad minimo del crop + dilatazione
         della maschera di inference). progress_file/log_path: per istanze worker riusate
         (già costruite), aggiorna i path del ProgressReporter prima di pubblicare lo stato live.
+        image_shm/mask_shm (dict {name, shape, dtype}) e image_path/mask_path sono trasporti
+        IPC opzionali in alternativa a image_bytes/mask_bytes (retrocompatibili con run()/test).
         """
         if progress_file or log_path:
             if progress_file:
@@ -146,7 +189,9 @@ class ImagePipelineWorker:
             self.reporter.log_path = str(log_path or '')
             self.reporter.state['log_path'] = self.reporter.log_path
 
-        image_arr, mask_arr = self._rebuild_arrays(image_bytes, mask_bytes, image_dtype, shape)
+        image_arr, mask_arr = self._rebuild_arrays(image_bytes, mask_bytes, image_dtype, shape,
+                                                    image_shm=image_shm, mask_shm=mask_shm,
+                                                    image_path=image_path, mask_path=mask_path)
         if image_arr is None:
             raise ValueError("prepare_step richiede un'immagine sorgente (inpainting locale).")
 
@@ -157,7 +202,14 @@ class ImagePipelineWorker:
                              step=1, total_steps=self._total_steps(), input_info=info)
 
         t0 = time.monotonic()
-        state = self.orchestrator.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px)
+        state = self.orchestrator.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px,
+                                                           engine_options=engine_options)
+        # crop_mask può essere una vista su mask_arr (RegionCropper.extract): si rende
+        # indipendente prima di chiudere qualsiasi SharedMemory (evita BufferError).
+        if state.get('crop_mask') is not None:
+            state['crop_mask'] = np.array(state['crop_mask'], copy=True)
+        if state.get('infer_crop_mask') is not None:
+            state['infer_crop_mask'] = np.array(state['infer_crop_mask'], copy=True)
         self._job_state = state
 
         ctx = state.get('ctx')
@@ -180,14 +232,15 @@ class ImagePipelineWorker:
         self.reporter.record_timing('prep', time.monotonic() - t0)
         return True
 
-    def infer_step(self, prompt="", **kwargs):
+    def infer_step(self, prompt="", engine_options=None, **kwargs):
         """Fase 2 (inference GPU): esegue il passo lungo usando lo stato di prepare_step."""
         if self._job_state is None:
             raise ValueError("infer_step senza prepare_step: nessun job in corso.")
-        self.orchestrator.infer_local_inpainting(self._job_state, prompt=prompt, reporter=self.reporter, **kwargs)
+        self.orchestrator.infer_local_inpainting(self._job_state, prompt=prompt, reporter=self.reporter,
+                                                 engine_options=engine_options, **kwargs)
         return True
 
-    def finish_step(self, target_size=None, feather_px=16, return_cropped=False):
+    def finish_step(self, target_size=None, feather_px=16, return_cropped=False, engine_options=None):
         """Fase 3 (postprocess): upscale/inverse tone map/stitch. Pulisce lo stato del job.
 
         Args:
@@ -207,7 +260,7 @@ class ImagePipelineWorker:
         try:
             result = self.orchestrator.finish_local_inpainting(
                 self._job_state, target_size=target_size, feather_px=feather_px,
-                reporter=self.reporter, return_cropped=return_cropped)
+                reporter=self.reporter, return_cropped=return_cropped, engine_options=engine_options)
         finally:
             self._job_state = None
 
@@ -225,7 +278,7 @@ class ImagePipelineWorker:
         return result.tobytes(), result_dtype_str, tuple(result.shape)
 
     def run(self, image_bytes, mask_bytes, image_dtype="uint8", shape=None,
-            prompt="", target_size=None, wrap_x=False, feather_px=16, **kwargs):
+            prompt="", target_size=None, wrap_x=False, feather_px=16, engine_options=None, **kwargs):
         """Esegue la pipeline e restituisce i byte del risultato con dtype e shape.
 
         Args:
@@ -251,6 +304,7 @@ class ImagePipelineWorker:
             target_size=target_size,
             wrap_x=wrap_x,
             feather_px=feather_px,
+            engine_options=engine_options,
             **kwargs
         )
 

@@ -813,6 +813,214 @@ def test_osor_resolve_infer_size_default_2to1():
     print("[OK] OSOR resolve_infer_size: crop 2:1 (2027x1014) -> 768x512")
 
 
+def _make_osor_stub_engine():
+    """Engine OSOR finto (stesso pattern di test_osor_double_pass_reuses_unet_session) con stub UNet che cattura il timestep."""
+    import osor_sdxl_handler as _osor_mod
+
+    class StubInput:
+        def __init__(self, name, type='tensor(float)'):
+            self.name = name
+            self.type = type
+
+    class VaeStub:
+        def __init__(self, kind):
+            self.kind = kind
+
+        def get_inputs(self):
+            return [StubInput('latent')]
+
+        def run(self, output_names, inputs):
+            x = inputs['latent']
+            if self.kind == 'enc':
+                h, w = x.shape[2], x.shape[3]
+                return [np.zeros((1, 4, h // 8, w // 8), dtype=np.float32)]
+            # Il VAE decoder porta i latenti a 8x (risoluzione immagine)
+            return [np.full((1, 3, x.shape[2] * 8, x.shape[3] * 8), 0.0, dtype=np.float32)]
+
+    class UnetStub:
+        def __init__(self):
+            self.runs = 0
+            self.last_timestep = None
+
+        def get_inputs(self):
+            return [StubInput('sample'), StubInput('timestep', type='tensor(int64)')]
+
+        def run(self, output_names, inputs):
+            self.runs += 1
+            self.last_timestep = int(inputs['timestep'].reshape(-1)[0])
+            sample = inputs['sample']
+            h, w = sample.shape[2], sample.shape[3]
+            out = np.zeros((1, 5, h, w), dtype=np.float32)
+            out[:, 4:5] = 0.0  # logit -> sigmoid 0.5
+            return [out]
+
+    unet_stub = UnetStub()
+
+    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
+        base = os.path.basename(str(model_path)).lower()
+        if 'unet' in base:
+            return unet_stub
+        if 'encoder' in base:
+            return VaeStub('enc')
+        return VaeStub('dec')
+
+    original = _osor_mod.create_ort_session
+    engine = _osor_mod.OsorSdxlEngine.__new__(_osor_mod.OsorSdxlEngine)
+    engine.config = {'seed': 7, 'passes': 2}
+    engine._timestep_val = 400
+    engine._sqrt_alpha_prod, engine._sqrt_one_minus_alpha_prod = _osor_mod._ddpm_noise_ratios(400)
+    engine._provider = None
+    engine._cache_dir = None
+    engine._encoder_path = '/tmp/vae_encoder.onnx'
+    engine._unet_path = '/tmp/unet.onnx'
+    engine._decoder_path = '/tmp/vae_decoder.onnx'
+    engine._prompt_tensors = {}
+    engine._native_size = (512, 512)
+    engine._passes = 2
+    engine._min_side = 512
+    engine._max_side = 1024
+    engine.last_pred_alpha = None
+    return _osor_mod, engine, unet_stub, original, fake_create
+
+
+def test_osor_engine_options_default_unchanged():
+    """engine_options assente o {} -> comportamento identico al default."""
+    _osor_mod, engine, unet_stub, original, fake_create = _make_osor_stub_engine()
+    _osor_mod.create_ort_session = fake_create
+    try:
+        img = np.full((512, 512, 3), 128, dtype=np.uint8)
+        mask = np.zeros((512, 512), dtype=np.uint8)
+        mask[200:320, 200:320] = 255
+
+        out_default = engine.infer(image_u8=img, mask_u8=mask, prompt='p')
+        alpha_default = None if engine.last_pred_alpha is None else engine.last_pred_alpha.copy()
+
+        unet_stub.runs = 0
+        out_empty_opts = engine.infer(image_u8=img, mask_u8=mask, prompt='p', engine_options={})
+        alpha_empty = None if engine.last_pred_alpha is None else engine.last_pred_alpha.copy()
+    finally:
+        _osor_mod.create_ort_session = original
+
+    assert unet_stub.last_timestep == 400, f"timestep atteso 400 (default), ottenuto {unet_stub.last_timestep}"
+    assert np.array_equal(out_default, out_empty_opts), "engine_options={} deve dare output identico al default"
+    if alpha_default is not None:
+        assert alpha_empty is not None and np.array_equal(alpha_default, alpha_empty), \
+            "engine_options={} deve dare last_pred_alpha identica al default"
+    print("[OK] OSOR engine_options vuoto/assente: output identico al default")
+
+
+def test_osor_engine_options_applied_no_mutation():
+    """engine_options applicato (timestep/passes/min-max/modes) senza mutare gli attributi self._*."""
+    _osor_mod, engine, unet_stub, original, fake_create = _make_osor_stub_engine()
+    _osor_mod.create_ort_session = fake_create
+    opts = {
+        'timestep': 700,
+        'passes': 1,
+        'min_side': 512,
+        'max_side': 512,
+        'seed': 42,
+        'alpha_mode': 'RAW_Z0',
+        'mask_cond_mode': 'MEAN_BORDER',
+        'mask_resize': 'CONSERVATIVE',
+    }
+    try:
+        img = np.full((512, 512, 3), 128, dtype=np.uint8)
+        mask = np.zeros((512, 512), dtype=np.uint8)
+        mask[200:320, 200:320] = 255
+
+        out = engine.infer(image_u8=img, mask_u8=mask, prompt='p', engine_options=opts)
+    finally:
+        _osor_mod.create_ort_session = original
+
+    assert unet_stub.last_timestep == 700, f"timestep atteso 700 (override), ottenuto {unet_stub.last_timestep}"
+    assert unet_stub.runs == 1, f"unet.run atteso 1 volta (passes=1), ottenute {unet_stub.runs}"
+    assert out.shape == (512, 512, 3), f"shape atteso (512,512,3) con max_side=512, ottenuto {out.shape}"
+    # Nessun attributo di istanza mutato dall'override
+    assert engine._timestep_val == 400, f"_timestep_val mutato: {engine._timestep_val}"
+    assert engine._passes == 2, f"_passes mutato: {engine._passes}"
+    assert engine._min_side == 512 and engine._max_side == 1024, (
+        f"min/max side mutati: {engine._min_side}/{engine._max_side}")
+    print("[OK] OSOR engine_options applicato senza mutare i campi self._* dell'engine")
+
+
+def test_finish_respects_engine_options():
+    """finish_local_inpainting rispetta skip_upscaler, match_exposure e use_extra_alpha."""
+    import image_pipeline.orchestrator as _orch_mod
+
+    class MarkerUpscaler(_orch_mod.AdaptiveUpscaler):
+        def resize_to_target(self, img_u8, target_wh, reporter=None):
+            h, w = int(target_wh[1]), int(target_wh[0])
+            ch = img_u8.shape[-1] if img_u8.ndim == 3 else 3
+            return np.full((h, w, ch), 255, dtype=np.uint8)
+
+    class AlphaEngine(StubEngine):
+        def __init__(self):
+            super().__init__(size=(1024, 1024))
+            self.last_pred_alpha = None
+
+        def infer(self, image_u8=None, mask_u8=None, prompt="", **kwargs):
+            out = super().infer(image_u8=image_u8, mask_u8=mask_u8, prompt=prompt, **kwargs)
+            if mask_u8 is not None:
+                self.last_pred_alpha = np.ones((mask_u8.shape[0], mask_u8.shape[1]), dtype=np.float32)
+            return out
+
+    def make_state(upscaler):
+        orch = ImageAIOrchestrator(AlphaEngine(), upscaler)
+        rng = np.random.default_rng(3)
+        img = rng.integers(0, 256, (512, 512, 3), dtype=np.uint8)
+        mask = np.zeros((512, 512), dtype=np.uint8)
+        mask[200:320, 200:320] = 255
+        state = orch.prepare_local_inpainting(img, mask)
+        orch.infer_local_inpainting(state)
+        return orch, state
+
+    # --- skip_upscaler: l'upscaler marker NON deve essere chiamato (match_exposure disattivato per isolare) ---
+    orch, state = make_state(MarkerUpscaler())
+    rgb_default = orch.finish_local_inpainting(state, feather_px=0, engine_options={'match_exposure': False})[:, :, :3]
+    assert bool(np.all(rgb_default == 255)), "upscaler marker atteso attivo nel default (tutto 255)"
+
+    orch, state = make_state(MarkerUpscaler())
+    rgb_skip = orch.finish_local_inpainting(state, feather_px=0, engine_options={'skip_upscaler': True, 'match_exposure': False})[:, :, :3]
+    assert int(np.mean(rgb_skip)) < 255, "skip_upscaler=True deve bypassare l'upscaler marker"
+
+    # --- match_exposure: funzione marcatrice applicata solo se abilitata (upscaler normale, no saturazione) ---
+    original_me = _orch_mod._match_exposure
+
+    def marker_me(src_arr, out_arr, base_mask):
+        return np.clip(out_arr.astype(np.int32) + 10, 0, 255).astype(out_arr.dtype)
+
+    _orch_mod._match_exposure = marker_me
+    try:
+        orch, state = make_state(_orch_mod.AdaptiveUpscaler())
+        rgb_no_match = orch.finish_local_inpainting(state, feather_px=0, engine_options={'match_exposure': False})[:, :, :3]
+        orch, state = make_state(_orch_mod.AdaptiveUpscaler())
+        rgb_match = orch.finish_local_inpainting(state, feather_px=0)[:, :, :3]
+    finally:
+        _orch_mod._match_exposure = original_me
+    delta = np.abs(rgb_match.astype(np.int32) - rgb_no_match.astype(np.int32))
+    assert int(delta.max()) >= 1, "match_exposure=True deve applicare _match_exposure (marcatrice +10)"
+
+    # --- use_extra_alpha: alone alpha predetto assente solo se disabilitato ---
+    def _alpha_outside_mask(orch, state, engine_options=None):
+        patch_rgba, placement = orch.finish_local_inpainting(state, feather_px=0, return_cropped=True,
+                                                             engine_options=engine_options)
+        crop_mask = state['crop_mask']
+        if crop_mask.ndim == 3:
+            crop_mask = crop_mask[..., 0]
+        alpha = patch_rgba[:, :, -1]
+        return float(alpha[crop_mask <= 127].max())
+
+    orch, state = make_state(_orch_mod.AdaptiveUpscaler())
+    outside_max_default = _alpha_outside_mask(orch, state)
+    orch, state = make_state(_orch_mod.AdaptiveUpscaler())
+    outside_max_off = _alpha_outside_mask(orch, state, engine_options={'use_extra_alpha': False})
+
+    assert outside_max_default > 0.0, "default: l'alone alpha predetto deve alzare l'alpha fuori maschera"
+    assert outside_max_off == 0.0, (
+        f"use_extra_alpha=False deve azzerare l'alone esterno, ottenuto max {outside_max_off}")
+    print("[OK] finish_local_inpainting: skip_upscaler / match_exposure / use_extra_alpha rispettati")
+
+
 def test_resize_to_target_4x_without_2x():
     """ratio 1.98 con upscaler_2x=None: usa upscaler_4x (niente fallback silenzioso a Lanczos)."""
     from image_pipeline.upscaler import BaseUpscaler, AdaptiveUpscaler
@@ -914,6 +1122,9 @@ def main():
         test_discover_upscalers,
         test_discover_upscalers_subfolders,
         test_osor_resolve_infer_size_default_2to1,
+        test_osor_engine_options_default_unchanged,
+        test_osor_engine_options_applied_no_mutation,
+        test_finish_respects_engine_options,
         test_resize_to_target_4x_without_2x,
         test_run_tiled_seamless_ramp,
     ]
