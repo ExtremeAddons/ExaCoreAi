@@ -1,0 +1,95 @@
+#   #
+#    This program is free software; you can redistribute it and/or
+#    modify it under the terms of the GNU General Public License
+#    as published by the Free Software Foundation; either version
+#    of the License, or (at your option) any later version.
+#   #
+#    This program is distributed in the hope that it will be useful,
+#    but WITHOUT ANY WARRANTY; without even the implied warranty of
+#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#    GNU General Public License for more details.
+#   #
+#    You should have received a copy of the GNU General Public License
+#    along with this program; if not, write to the Free Software Foundation,
+#    Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+#   #
+#   Copyright 2019-2026(C) Andrea Donati
+
+_TREE_DESC = 'shm_utils: apertura/scrittura array NumPy su SharedMemory per i worker isolati (zero bpy, zero file su disco).'
+
+import multiprocessing.shared_memory as _shm
+import numpy as np
+
+try:
+    from multiprocessing import resource_tracker
+except ImportError:  # pragma: no cover
+    resource_tracker = None
+
+
+def _untrack(name):
+    """Rimuove il blocco dal resource_tracker: sara' Blender (creatore lato client) a unlinkarlo."""
+    if resource_tracker is None:
+        return
+    try:
+        resource_tracker.unregister(name, 'shared_memory')
+    except Exception:
+        pass
+
+
+def read_shm_array(shm_info, copy=True):
+    """Apre un segmento SharedMemory esistente (create=False) e restituisce un array NumPy.
+
+    Non esegue unlink: la rimozione del segmento resta di competenza del processo
+    Blender creatore (SharedMemoryTransfer.read_and_release).
+    """
+    name = shm_info['name']
+    shape = tuple(shm_info['shape'])
+    dtype = np.dtype(shm_info.get('dtype') or np.uint8)
+    try:
+        shm = _shm.SharedMemory(name=name, create=False, track=False)
+    except TypeError:
+        # track= esiste solo da Python 3.13: su versioni precedenti si deregistra a mano.
+        shm = _shm.SharedMemory(name=name, create=False)
+        _untrack(getattr(shm, '_name', name))
+    arr = None
+    out = None
+    try:
+        arr = np.ndarray(shape, dtype=dtype, buffer=shm.buf)
+        out = np.array(arr, copy=True) if copy else arr
+    finally:
+        del arr
+        shm.close()
+    return out
+
+
+def write_shm_array(arr):
+    """Copia l'array in un nuovo segmento SharedMemory e ne ritorna il descrittore.
+
+    Returns:
+        dict: {'name': shm.name, 'shape': tuple, 'dtype': str} serializzabile via bridge.
+    """
+    arr = np.ascontiguousarray(arr)
+    try:
+        shm = _shm.SharedMemory(create=True, size=arr.nbytes, track=False)
+    except TypeError:
+        # track= esiste solo da Python 3.13: su versioni precedenti si deregistra a mano.
+        shm = _shm.SharedMemory(create=True, size=arr.nbytes)
+        _untrack(getattr(shm, '_name', ''))
+    view = None
+    try:
+        view = np.ndarray(arr.shape, dtype=arr.dtype, buffer=shm.buf)
+        np.copyto(view, arr)
+    except Exception:
+        try:
+            shm.close()
+        except Exception:
+            pass
+        try:
+            shm.unlink()
+        except Exception:
+            pass
+        raise
+    finally:
+        del view
+        shm.close()
+    return {'name': shm.name, 'shape': tuple(arr.shape), 'dtype': arr.dtype.str}

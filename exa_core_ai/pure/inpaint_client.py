@@ -108,8 +108,12 @@ class InpaintClient:
         self._cached_instance_id = None
         self._cached_model_path = None
         self._daemon_alive = False
+        self._pending_future = None
         if instance_id is not None and alive:
             _CHAIN_EXECUTOR.submit(_safe_free_instance, instance_id)
+        # Chiude i bridge subprocess del daemon: restituisce subito al sistema operativo
+        # la VRAM del contesto CUDA/cuDNN di ONNX Runtime e la RAM dell'heap glibc.
+        _CHAIN_EXECUTOR.submit(close_all_bridges)
 
     def list_models(self):
         """Ritorna i modelli di inpainting installati ([] se la config non c'è).
@@ -216,16 +220,14 @@ class InpaintClient:
 
     def inpaint_prepare(self, model_name, image_bytes, mask_bytes, shape,
                         dtype='uint8', wrap_x=False, feather_px=0, model_path=None,
-                        engine_options=None, image_shm=None, mask_shm=None,
-                        image_path=None, mask_path=None):
+                        engine_options=None, image_shm=None, mask_shm=None):
         """Fase 1 (preprocess) in background. Restituisce un Future.
 
         feather_px: raggio esterno della sfumatura inoltrato a prepare_step
         (pad minimo del crop + dilatazione della maschera di inference).
 
-        image_shm/mask_shm (dict {name, shape, dtype}) e image_path/mask_path sono
-        trasporti IPC opzionali inoltrati a prepare_step in alternativa a
-        image_bytes/mask_bytes (retrocompatibili).
+        image_shm/mask_shm (dict {name, shape, dtype}) sono il trasporto primario in RAM;
+        image_bytes/mask_bytes restano il trasporto di fallback (byte grezzi).
 
         Se l'istanza worker non è già calda, l'instantiation (caricamento modello)
         resta asincrona e la catena si risolve con il risultato di prepare_step.
@@ -239,10 +241,6 @@ class InpaintClient:
             kwargs['image_shm'] = image_shm
         if mask_shm is not None:
             kwargs['mask_shm'] = mask_shm
-        if image_path is not None:
-            kwargs['image_path'] = image_path
-        if mask_path is not None:
-            kwargs['mask_path'] = mask_path
 
         progress_path, log_path = _resolve_progress_paths()
         self._progress_path = progress_path
@@ -274,8 +272,13 @@ class InpaintClient:
             self._pending_future = _prepare(self._cached_instance_id)
             return self._pending_future
 
-        # Nuova istanza worker: instantiation + prepare in catena (mai il main thread)
-        self.release()
+        # Nuova istanza worker: instantiation + prepare in catena (mai il main thread).
+        # Libera l'eventuale istanza precedente SOLO se esiste: un release() a vuoto
+        # deferisce close_all_bridges in background che, correndo dopo l'instantiate,
+        # spegnerebbe il daemon appena creato e farebbe perdere l'istanza nel worker
+        # (KeyError su active_instances).
+        if self._cached_instance_id is not None:
+            self.release()
         self._pending_future = None
         try:
             os.makedirs(os.path.dirname(progress_path), exist_ok=True)
@@ -312,7 +315,9 @@ class InpaintClient:
         """Fase 3 (postprocess) in background.
 
         Restituisce un Future che si risolve con (result_bytes, result_dtype_str, result_shape);
-        con return_cropped=True la tupla include il placement (4-tupla).
+        con return_cropped=True si risolve con il dict del worker:
+        {'patch_shm': {name, shape, dtype} | None, 'dtype': str, 'shape': tuple,
+         'placement': dict | None, 'uv_bounds': (u0, v0, u_span, v_span) | None}.
         """
         instance_id = self._require_instance()
         kwargs = {'target_size': target_size, 'feather_px': feather_px, 'return_cropped': return_cropped}

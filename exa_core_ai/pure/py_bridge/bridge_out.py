@@ -75,6 +75,7 @@ class Bridge:
         self._core = CoreProcess(python_executable, bridge_in_path)
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1)
+        self._executor_shutdown = False
 
     def _send_request(self, request_data):
         """Serialize and send a request to the worker, then read the response.
@@ -123,6 +124,19 @@ class Bridge:
 
             return response.get("result")
 
+    def _ensure_executor(self):
+        """Restituisce un ThreadPoolExecutor vivo.
+
+        close() spegne l'executor; se un nuovo job riusa il bridge (es. riconsegnato da
+        get_bridge prima che close_all_bridges lo tolga dai registri), lo ricrea invece di
+        chiamare submit() su un executor già spento
+        (RuntimeError: cannot schedule new futures after shutdown).
+        """
+        if self._executor_shutdown:
+            self._executor = ThreadPoolExecutor(max_workers=1)
+            self._executor_shutdown = False
+        return self._executor
+
     def execute(self, request_data, sync=True):
         """Execute a request against the worker process.
 
@@ -137,7 +151,7 @@ class Bridge:
         if sync:
             return self._send_request(request_data)
         else:
-            return self._executor.submit(self._send_request, request_data)
+            return self._ensure_executor().submit(self._send_request, request_data)
 
     def run(self, module, function, args=None, kwargs=None, sync=True):
         """Invoke a standalone function inside the isolated worker.
@@ -227,5 +241,6 @@ class Bridge:
 
     def close(self):
         """Shut down the thread pool and terminate the worker process."""
+        self._executor_shutdown = True
         self._executor.shutdown(wait=False)
         self._core.close()

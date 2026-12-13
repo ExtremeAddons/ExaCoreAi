@@ -503,6 +503,82 @@ def test_worker_three_steps_matches_run():
     print("[OK] Worker 3-step (prepare/infer/finish_step) == run() byte-a-byte")
 
 
+def test_shm_utils_roundtrip_and_creator_unlink():
+    """shm_utils: write_shm_array -> read_shm_array byte-a-byte; dopo l'unlink lato creatore il segmento non esiste più."""
+    import multiprocessing.shared_memory as shm_mod
+    import multiprocessing.resource_tracker as rt
+    from shm_utils import write_shm_array, read_shm_array
+
+    arr = np.random.default_rng(1).integers(0, 255, (64, 96, 4), dtype=np.uint8)
+    info = write_shm_array(arr)
+    got = read_shm_array(info)
+    assert got.dtype == arr.dtype and got.shape == arr.shape
+    assert np.array_equal(got, arr)
+
+    # Cleanup lato creatore (in produzione: Blender SharedMemoryTransfer.read_and_release)
+    try:
+        rt.unregister(info['name'], 'shared_memory')
+    except Exception:
+        pass
+    shm_mod.SharedMemory(name=info['name']).unlink()
+
+    try:
+        read_shm_array(info)
+        raise AssertionError("Segmento ancora presente dopo l'unlink")
+    except FileNotFoundError:
+        pass
+    print("[OK] shm_utils: roundtrip SHM + unlink dal processo creatore")
+
+
+def test_worker_finish_step_cropped_shm_and_uv_bounds():
+    """finish_step(return_cropped=True): dict con patch_shm (SHM->NumPy) e uv_bounds coerenti col placement."""
+    import multiprocessing.shared_memory as shm_mod
+    from pipeline_worker import ImagePipelineWorker, _normalized_uv_bounds
+    from shm_utils import read_shm_array
+
+    engine = StubEngine(size=(1024, 1024))
+    h, w = 2048, 4096
+    img = np.random.default_rng(3).integers(0, 255, (h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[1000:1200, 2000:2200] = 255
+
+    class WorkerStub(ImagePipelineWorker):
+        def __init__(self):
+            self.model_path = 'stub'
+            self.engine = engine
+            from image_pipeline.upscaler import AdaptiveUpscaler
+            from progress_reporter import ProgressReporter
+            self.orchestrator = ImageAIOrchestrator(engine, AdaptiveUpscaler())
+            self._job_state = None
+            self.reporter = ProgressReporter()
+
+    worker = WorkerStub()
+    worker.prepare_step(img.tobytes(), mask.tobytes(), shape=(h, w, 3))
+    worker.infer_step(prompt='p')
+    result = worker.finish_step(return_cropped=True)
+    assert worker._job_state is None, "finish_step deve pulire lo stato del job"
+    assert isinstance(result, dict) and result['patch_shm'] is not None
+    assert set(result) >= {'patch_shm', 'dtype', 'shape', 'placement', 'uv_bounds'}
+
+    patch = read_shm_array(result['patch_shm'])
+    assert tuple(patch.shape) == tuple(result['shape'])
+    assert patch.shape[2] == 4
+
+    placement = result['placement']
+    x0, y0, x1, y1 = placement['crop_coords']
+    assert patch.shape[1] == x1 - x0 and patch.shape[0] == y1 - y0
+    assert tuple(result['uv_bounds']) == _normalized_uv_bounds(placement)
+
+    # Cleanup lato creatore (in produzione: Blender SharedMemoryTransfer.read_and_release)
+    shm_mod.SharedMemory(name=result['patch_shm']['name']).unlink()
+    try:
+        read_shm_array(result['patch_shm'])
+        raise AssertionError("Segmento ancora presente dopo l'unlink")
+    except FileNotFoundError:
+        pass
+    print("[OK] Worker finish_step(return_cropped=True): patch_shm + uv_bounds")
+
+
 def test_lama_dynamic_resize_no_tiling():
     """Modello dinamico (model_height=None): pre_elaborazione limita il lato lungo a
     max_dynamic_side (512) in multipli di 8 e infer restituisce la dimensione originale
@@ -1113,6 +1189,8 @@ def main():
         test_outward_feather_preserves_opaque_interior,
         test_match_exposure_ignores_masked_object,
         test_worker_three_steps_matches_run,
+        test_shm_utils_roundtrip_and_creator_unlink,
+        test_worker_finish_step_cropped_shm_and_uv_bounds,
         test_lama_dynamic_resize_no_tiling,
         test_lama_can_handle_zip_extracted_folder,
         test_cropper_rectangular_wide_mask,

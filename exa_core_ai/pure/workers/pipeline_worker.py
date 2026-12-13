@@ -16,15 +16,16 @@
 #   Copyright 2019-2026(C) Andrea Donati
 
 
-_TREE_DESC = "ImagePipelineWorker: entry-point bridge per l'orchestratore (registry engine + manifest + run/3-step su buffer byte)."
+_TREE_DESC = "ImagePipelineWorker: entry-point bridge per l'orchestratore (registry engine + manifest + run/3-step su buffer byte/SharedMemory)."
+import gc
 import json
-import multiprocessing.shared_memory as _shm
 import os
 import time
 import numpy as np
 from image_pipeline.orchestrator import ImageAIOrchestrator
 from image_pipeline.upscaler import AdaptiveUpscaler
 from progress_reporter import ProgressReporter
+from shm_utils import read_shm_array, write_shm_array
 from upscaler_handler import discover_upscalers
 
 
@@ -76,30 +77,21 @@ def select_engine(model_path: str):
     raise ValueError(f'Nessun engine AI compatibile trovato per il modello: {model_path}')
 
 
-def _open_shared_array(shm_info, fallback_dtype):
-    """Apre un blocco SharedMemory (create=False) e restituisce una copia NumPy indipendente.
+def _normalized_uv_bounds(placement):
+    """Bounds normalizzati (u0, v0, u_span, v_span) della pezza croppata sul frame full.
 
-    Solo il processo Blender creatore deve chiamare shm.unlink(): qui si fa solo close()
-    e si evita che il resource_tracker di Python (che per default registra e unlink i
-    blocchi aperti) lo elimini indebitamente su Linux/macOS.
+    placement viene dall'orchestratore: {'crop_coords': (x0, y0, x1, y1) top-down,
+    'shift_x': int, 'full_shape': (full_h, full_w)}. Il wrap orizzontale del bordo 360
+    è già assorbito dal modulo su u0.
     """
-    name = shm_info['name']
-    shape = tuple(shm_info['shape'])
-    dtype = np.dtype(shm_info.get('dtype') or fallback_dtype)
-    try:
-        shm = _shm.SharedMemory(name=name, create=False, track=False)
-    except TypeError:
-        shm = _shm.SharedMemory(name=name, create=False)
-        try:
-            from multiprocessing import resource_tracker
-            resource_tracker.unregister(shm._name, 'shared_memory')
-        except Exception:
-            pass
-    try:
-        arr = np.ndarray(shape, dtype=dtype, buffer=shm.buf)
-        return np.array(arr, copy=True)
-    finally:
-        shm.close()
+    x0, y0, x1, y1 = placement['crop_coords']
+    shift_x = int(placement.get('shift_x', 0))
+    full_h, full_w = int(placement['full_shape'][0]), int(placement['full_shape'][1])
+    u0 = ((int(x0) - shift_x) % full_w) / float(full_w)
+    u_span = (int(x1) - int(x0)) / float(full_w)
+    v0 = (full_h - int(y1)) / float(full_h)
+    v_span = (int(y1) - int(y0)) / float(full_h)
+    return (u0, v0, u_span, v_span)
 
 
 class ImagePipelineWorker:
@@ -141,8 +133,8 @@ class ImagePipelineWorker:
         return 3
 
     def _rebuild_arrays(self, image_bytes, mask_bytes, image_dtype, shape,
-                        image_shm=None, mask_shm=None, image_path=None, mask_path=None):
-        """Ricostruisce gli array NumPy: SharedMemory (RAM) > file .npy > byte grezzi."""
+                        image_shm=None, mask_shm=None):
+        """Ricostruisce gli array NumPy: SharedMemory (primario) > byte grezzi (unit test/immagini piccole)."""
         if shape is None or len(shape) < 2:
             raise ValueError("shape (h, w[, c]) obbligatoria per ricostruire gli array.")
         h, w = int(shape[0]), int(shape[1])
@@ -152,9 +144,7 @@ class ImagePipelineWorker:
 
         image_arr = None
         if image_shm is not None:
-            image_arr = _open_shared_array(image_shm, img_dtype)
-        elif image_path is not None:
-            image_arr = np.load(image_path, allow_pickle=False)
+            image_arr = read_shm_array(image_shm)
         elif image_bytes:
             image_arr = np.frombuffer(image_bytes, dtype=img_dtype).reshape((h, w, channels))
         if image_arr is not None and image_arr.ndim == 2:
@@ -162,9 +152,7 @@ class ImagePipelineWorker:
 
         mask_arr = None
         if mask_shm is not None:
-            mask_arr = _open_shared_array(mask_shm, np.uint8)
-        elif mask_path is not None:
-            mask_arr = np.load(mask_path, allow_pickle=False)
+            mask_arr = read_shm_array(mask_shm)
         elif mask_bytes:
             mask_arr = np.frombuffer(mask_bytes, dtype=np.uint8).reshape((h, w))
         if mask_arr is not None and mask_arr.ndim == 3:
@@ -174,14 +162,14 @@ class ImagePipelineWorker:
 
     def prepare_step(self, image_bytes, mask_bytes, image_dtype="uint8", shape=None, wrap_x=False,
                      feather_px=16, input_info='', progress_file=None, log_path='', engine_options=None,
-                     image_shm=None, mask_shm=None, image_path=None, mask_path=None):
+                     image_shm=None, mask_shm=None):
         """Fase 1 (preprocess): crop/tone map/downscale. Salva lo stato del job sull'istanza.
 
         feather_px: raggio esterno della sfumatura (pad minimo del crop + dilatazione
         della maschera di inference). progress_file/log_path: per istanze worker riusate
         (già costruite), aggiorna i path del ProgressReporter prima di pubblicare lo stato live.
-        image_shm/mask_shm (dict {name, shape, dtype}) e image_path/mask_path sono trasporti
-        IPC opzionali in alternativa a image_bytes/mask_bytes (retrocompatibili con run()/test).
+        image_shm/mask_shm (dict {name, shape, dtype}: trasferimento primario in RAM) oppure
+        image_bytes/mask_bytes (byte grezzi, solo per unit test / immagini piccole).
         """
         if progress_file or log_path:
             if progress_file:
@@ -190,8 +178,7 @@ class ImagePipelineWorker:
             self.reporter.state['log_path'] = self.reporter.log_path
 
         image_arr, mask_arr = self._rebuild_arrays(image_bytes, mask_bytes, image_dtype, shape,
-                                                    image_shm=image_shm, mask_shm=mask_shm,
-                                                    image_path=image_path, mask_path=mask_path)
+                                                    image_shm=image_shm, mask_shm=mask_shm)
         if image_arr is None:
             raise ValueError("prepare_step richiede un'immagine sorgente (inpainting locale).")
 
@@ -245,11 +232,13 @@ class ImagePipelineWorker:
 
         Args:
             return_cropped (bool): se True restituisce la sola pezza RGBA croppata
-                con i metadati di posizionamento (4-tupla) invece della tela piena.
+                (trasferita in RAM via SharedMemory) con i metadati di posizionamento.
 
         Returns:
             tuple: (result_bytes, result_dtype_str, result_shape);
-                con return_cropped=True (result_bytes, result_dtype_str, result_shape, placement).
+                con return_cropped=True un dict:
+                {'patch_shm': {name, shape, dtype} | None, 'dtype': str, 'shape': tuple,
+                 'placement': dict | None, 'uv_bounds': (u0, v0, u_span, v_span) | None}.
         """
         if self._job_state is None:
             raise ValueError("finish_step senza prepare_step: nessun job in corso.")
@@ -263,6 +252,7 @@ class ImagePipelineWorker:
                 reporter=self.reporter, return_cropped=return_cropped, engine_options=engine_options)
         finally:
             self._job_state = None
+            gc.collect()
 
         self.reporter.record_timing('post', time.monotonic() - t0)
         self.reporter.update(stage='transfer', label='Transferring result to Blender...', percent=100, detail='done')
@@ -270,9 +260,15 @@ class ImagePipelineWorker:
         if return_cropped:
             patch_rgba, placement = result
             if patch_rgba is None:
-                return (b'', "float32" if src_dtype == np.float32 else "uint8", (0, 0, 4), None)
+                return {'patch_shm': None,
+                        'dtype': "float32" if src_dtype == np.float32 else "uint8",
+                        'shape': (0, 0, 4), 'placement': None, 'uv_bounds': None}
+            shm_info = write_shm_array(patch_rgba)
             patch_dtype_str = "float32" if patch_rgba.dtype == np.float32 else "uint8"
-            return patch_rgba.tobytes(), patch_dtype_str, tuple(patch_rgba.shape), placement
+            uv_bounds = _normalized_uv_bounds(placement)
+            return {'patch_shm': shm_info, 'dtype': patch_dtype_str,
+                    'shape': tuple(patch_rgba.shape), 'placement': placement,
+                    'uv_bounds': uv_bounds}
 
         result_dtype_str = "float32" if result.dtype == np.float32 else "uint8"
         return result.tobytes(), result_dtype_str, tuple(result.shape)

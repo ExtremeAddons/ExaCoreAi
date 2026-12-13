@@ -39,7 +39,8 @@ class RegionCropper:
             min_side (int): lato minimo della finestra di lavoro.
             pad_ratio (float): margine relativo (frazione della bbox) aggiunto su ogni lato;
                 sulle maschere grandi (> 512px) il pad decresce gradualmente fino a min(pad_ratio, 0.22).
-            wrap_x (bool): se la maschera tocca il bordo 0/larghezza-1, centra la giunzione 360.
+            wrap_x (bool): se la maschera tocca il bordo 0/larghezza-1 o è entro il margine
+                min(larghezza//4, extra_pad + 16) px, centra la giunzione 360.
             extra_pad (int): margine minimo assoluto (px) aggiunto al pad proporzionale,
                 così la sfumatura esterna non viene mai tagliata dal bordo del crop.
             allow_rectangular (bool): se True la finestra segue l'aspetto reale della maschera
@@ -58,12 +59,15 @@ class RegionCropper:
         work_mask = np.ascontiguousarray(mask_arr)
         h, w = work_img.shape[:2]
 
-        # Wrap-around 360: maschera a cavallo della giunzione -> ruota l'asse X al centro
-        if wrap_x and (np.any(work_mask[:, 0] > 0) or np.any(work_mask[:, w - 1] > 0)):
-            shift = w // 2
-            work_img = np.ascontiguousarray(np.roll(work_img, shift, axis=1))
-            work_mask = np.ascontiguousarray(np.roll(work_mask, shift, axis=1))
-            ctx.shift_x = shift
+        # Wrap-around 360: maschera a cavallo della giunzione o entro il margine dal bordo
+        # -> ruota l'asse X al centro (contesto continuo su entrambi i lati della cucitura).
+        if wrap_x:
+            border_margin = max(1, min(w // 4, int(extra_pad or 0) + 16))
+            if np.any(work_mask[:, :border_margin] > 0) or np.any(work_mask[:, w - border_margin:] > 0):
+                shift = w // 2
+                work_img = np.ascontiguousarray(np.roll(work_img, shift, axis=1))
+                work_mask = np.ascontiguousarray(np.roll(work_mask, shift, axis=1))
+                ctx.shift_x = shift
 
         ys, xs = np.where(work_mask > 0)
         y_min, y_max = int(ys.min()), int(ys.max())
