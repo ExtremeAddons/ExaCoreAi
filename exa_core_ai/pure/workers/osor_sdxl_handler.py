@@ -383,7 +383,10 @@ class OsorSdxlEngine(BaseAIEngine):
         for pass_idx in range(passes):
             if reporter is not None:
                 pass_label = f'Running UNet SDXL ({w}x{h}) pass {pass_idx + 1}/{passes}...'
-                reporter.update(phase='inference', stage='unet_run', label=pass_label, step=4, total_steps=7)
+                # Percent esplicita: avanza fluidamente tra il confine step 4/7 e 5/7.
+                pass_percent = round(100.0 * (4 + (pass_idx + 1) / max(1, passes)) / 7)
+                reporter.update(phase='inference', stage='unet_run', label=pass_label,
+                                step=4, total_steps=7, percent=min(99, pass_percent))
             if rng is not None:
                 noise = rng.standard_normal(z_cur.shape).astype(np.float32)
             else:

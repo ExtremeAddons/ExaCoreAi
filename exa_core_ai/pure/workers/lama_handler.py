@@ -396,10 +396,12 @@ class LamaInpainter(BaseAIEngine):
                     active_count += 1
                     if reporter is not None:
                         try:
+                            # Percent esplicita: avanza fluidamente tra il confine step 2/3 e 3/3.
+                            tile_percent = round(100.0 * (2 + active_count / max(1, active_total)) / 3)
                             reporter.update(
                                 phase='inference', stage='lama_run',
                                 label=f'Running LaMa tile {active_count}/{active_total}...',
-                                step=2, total_steps=3)
+                                step=2, total_steps=3, percent=min(99, tile_percent))
                         except Exception:
                             pass
 

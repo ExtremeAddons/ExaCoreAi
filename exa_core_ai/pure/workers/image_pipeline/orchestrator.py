@@ -245,7 +245,7 @@ class ImageAIOrchestrator:
                 reporter.update(phase='inference', stage='infer',
                                label=f'Inpainting region {i + 1}/{n}...', detail=f'regione {i + 1} di {n}')
             out = self.engine.infer(image_u8=region['in_img'], mask_u8=region['in_mask'], prompt=prompt,
-                                     engine_options=opts, **kwargs)
+                                     engine_options=opts, reporter=reporter, **kwargs)
             region['out_u8'] = out
             # Alpha predetto per-regione (OSOR Phase II): catturato dopo OGNI inference,
             # perché l'engine lo sovrascrive a ogni chiamata (last_pred_alpha).
