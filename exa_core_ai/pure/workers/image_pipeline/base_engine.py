@@ -52,3 +52,13 @@ class BaseAIEngine(ABC):
             np.ndarray: immagine uint8 HxWxC.
         """
         raise NotImplementedError
+
+    def release_models(self):
+        """Rilascia i modelli/pesi in memoria (picco VRAM/RAM) al confine infer->finish.
+
+        Default: no-op (motori senza sessione persistente fra le inference). L'orchestratore
+        lo invoca dopo l'ultima inference del job, così il picco del modello di inpainting
+        non si somma mai a quello dell'upscaler. I modelli che vogliono essere ricaricati
+        alla domanda sovrascrivono questo metodo e renderizzano la sessione in lazy.
+        """
+        return None

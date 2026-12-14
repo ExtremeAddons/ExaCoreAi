@@ -89,6 +89,10 @@ def _ddpm_noise_ratios(timestep, num_train_timesteps=1000, beta_start=0.00085, b
 
 class OsorSdxlEngine(BaseAIEngine):
     REQUIRED_FILES = ('vae_encoder.onnx', 'unet.onnx', 'vae_decoder.onnx', 'osor-prompt.safetensors')
+
+    # Sessione UNet shared tra le inference di uno stesso job (default di classe: funziona
+    # anche su istanze costruite via __new__, es. unit test); azzerata da release_models().
+    _unet_session_cache = None
     # Risoluzione reale di addestramento/inferenza di OSOR SDXL Inpainting Phase II;
     # sovrascrivibile via 'native_size' in model_manifest.json
     DEFAULT_NATIVE_SIZE = (512, 512)
@@ -142,6 +146,9 @@ class OsorSdxlEngine(BaseAIEngine):
 
         # Mappa alpha predetta dall'ultima inferenza (OSOR Phase II), None se assente
         self.last_pred_alpha = None
+        # Sessione UNet tenuta in vita tra le inference di uno stesso job multi-regione
+        # (così il modello grande è caricato 1 volta sola); azzerata da release_models().
+        self._unet_session_cache = None
 
     @staticmethod
     def _pick_input(names, keywords, required=True):
@@ -171,6 +178,16 @@ class OsorSdxlEngine(BaseAIEngine):
     @property
     def native_size(self):
         return self._native_size
+
+    def release_models(self):
+        """Rilascia la sessione UNet tenuta in cache tra le inference del job multi-regione.
+
+        I VAE encoder/decoder sono già per-stadio (aperti e chiusi dentro ogni infer):
+        qui si libera l'unico peso tenuto resident fra una regione e l'altra.
+        """
+        if self._unet_session_cache is not None:
+            self._unet_session_cache = None
+            gc.collect()
 
     @staticmethod
     def _align_64(val: float, min_v: int, max_v: int) -> int:
@@ -304,12 +321,17 @@ class OsorSdxlEngine(BaseAIEngine):
         alpha_total = np.zeros_like(mask_lat, dtype=np.float32)
         has_alpha_ch = False
 
-        # Stadio 2/3: UNet (sessione aperta solo per questo stadio, per tutti i passaggi)
+        # Stadio 2/3: UNet (caricato 1 volta sola per job: la sessione è cacheata e
+        # riusata tra le inference delle varie regioni; i VAE restano per-stadio)
         if reporter is not None:
             reporter.update(phase='inference', stage='unet_load', label='Loading UNet SDXL...', step=3, total_steps=7)
-        unet_info = {}
-        unet_sess = create_ort_session(self._unet_path, provider=self._provider, cache_dir=self._cache_dir, info_out=unet_info)
-        self._publish_ort_info(reporter, unet_info, 'unet_load')
+        if self._unet_session_cache is not None:
+            unet_sess = self._unet_session_cache
+        else:
+            unet_info = {}
+            unet_sess = create_ort_session(self._unet_path, provider=self._provider, cache_dir=self._cache_dir, info_out=unet_info)
+            self._publish_ort_info(reporter, unet_info, 'unet_load')
+            self._unet_session_cache = unet_sess
         unet_inputs_by_name = {inp.name: inp for inp in unet_sess.get_inputs()}
         unet_names = list(unet_inputs_by_name.keys())
         in_sample = self._pick_input(unet_names, ('sample', 'latent', 'hidden', 'x'))
@@ -397,8 +419,9 @@ class OsorSdxlEngine(BaseAIEngine):
 
         if reporter is not None:
             reporter.record_timing('unet_run', time.monotonic() - _t0)
-        del unet_sess
-        gc.collect()
+        # La sessione UNet NON viene chiusa qui: resta in cache (_unet_session_cache) per
+        # essere riusata dalle inference delle altre regioni dello stesso job; la libera
+        # release_models(), invocato dall'orchestratore al confine infer->finish.
 
         # Log unico dei parametri effettivamente usati in questa inference (diagnostica)
         inside = mask_lat[0, 0] > 0.5

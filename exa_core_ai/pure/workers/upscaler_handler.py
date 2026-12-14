@@ -91,9 +91,18 @@ class OnnxUpscaler(BaseUpscaler):
             gc.collect()
 
     def run_tiled(self, img_u8, tile_size=None, overlap=None):
-        """Tiling VRAM-safe: una sola sessione ONNX per tutta l'immagine, distrutta in finally."""
+        """Tiling VRAM-safe: una sola sessione ONNX per tutta l'immagine.
+
+        Se una sessione è già attiva (open_session() o un run_tiled precedente nello stesso
+        scope) viene riusata senza create/free: nel loop multi-regione il modello Real-ESRGAN
+        è caricato 1 volta sola per job. Altrimenti la sessione è temporanea (distrutta in
+        finally, comportamento storico).
+        """
         ts = int(tile_size or self.default_tile_size)
         ov = int(overlap or self.default_overlap)
+
+        if self._active_session is not None:
+            return super().run_tiled(img_u8, tile_size=ts, overlap=ov)
 
         sess = create_ort_session(self.model_path, provider=self.provider, cache_dir=self._cache_dir())
         self._active_session = sess
@@ -102,6 +111,19 @@ class OnnxUpscaler(BaseUpscaler):
         finally:
             self._active_session = None
             del sess
+            gc.collect()
+
+    def open_session(self):
+        """Apre e trattiene la sessione ONNX (es. per tutto il loop upscale di un job)."""
+        if self._active_session is None:
+            self._active_session = create_ort_session(self.model_path, provider=self.provider,
+                                                     cache_dir=self._cache_dir())
+        return self._active_session
+
+    def close_session(self):
+        """Rilascia la sessione attiva (se presente) e la VRAM ad essa associata."""
+        if self._active_session is not None:
+            self._active_session = None
             gc.collect()
 
 

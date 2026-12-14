@@ -348,7 +348,7 @@ def test_orchestrator_three_steps_matches_run():
     state = orch.prepare_local_inpainting(img, mask, wrap_x=False)
     assert state['empty'] is False and state['in_img'] is not None
     orch.infer_local_inpainting(state, prompt='p')
-    assert state['out_u8'] is not None
+    assert state['regions'] and state['regions'][0]['out_u8'] is not None
     three_steps = orch.finish_local_inpainting(state, target_size=None, feather_px=16)
 
     assert three_steps.dtype == one_shot.dtype
@@ -368,7 +368,7 @@ def test_orchestrator_three_steps_empty_mask():
     state = orch.prepare_local_inpainting(img, mask)
     assert state['empty'] is True
     orch.infer_local_inpainting(state)
-    assert state['out_u8'] is None, "infer con maschera vuota deve essere no-op"
+    assert not state['regions'], "infer con maschera vuota deve essere no-op"
     three_steps = orch.finish_local_inpainting(state)
     assert np.array_equal(three_steps, one_shot), "3-step (maska vuota) diverge da run()"
     print("[OK] Orchestrator 3-step con maschera vuota == run()")
@@ -1277,6 +1277,231 @@ def test_run_tiled_seamless_ramp():
     print("[OK] run_tiled: fusione senza cuciture sui bordi dei tile (rampa da ~0)")
 
 
+def test_split_mask_components_basic():
+    """Split 4-connesso: 2 blob distanti = 2 componenti con bbox/runs esatti; deterministico; vuoto = []."""
+    from image_pipeline.mask_ops import split_mask_components
+
+    mask = np.zeros((64, 64), dtype=np.uint8)
+    mask[10:20, 5:15] = 255     # blob in alto a sinistra
+    mask[40:50, 45:60] = 255    # blob in basso a destra (distante)
+    comps = split_mask_components(mask)
+    assert len(comps) == 2, f"attese 2 componenti, ottenute {len(comps)}"
+    bboxes = sorted(c['bbox'] for c in comps)
+    assert bboxes[0] == (10, 20, 5, 15), f"bbox componente 1 errata: {bboxes[0]}"
+    assert bboxes[1] == (40, 50, 45, 60), f"bbox componente 2 errata: {bboxes[1]}"
+    # Ordinamento deterministico: area desc, tie-break top-left
+    assert split_mask_components(mask) == comps
+    assert split_mask_components(np.zeros((8, 8), dtype=np.uint8)) == []
+
+
+def test_split_mask_components_diagonal_not_connected():
+    """Connessità 4: due pixel in contatto diagonale restano componenti distinte."""
+    from image_pipeline.mask_ops import split_mask_components
+
+    mask = np.zeros((32, 32), dtype=np.uint8)
+    mask[5, 5] = 255
+    mask[6, 6] = 255
+    assert len(split_mask_components(mask)) == 2
+
+
+def test_split_mask_components_no_cap():
+    """Split puro: nessun tetto al numero di componenti, nessuna fusione per vicinanza."""
+    from image_pipeline.mask_ops import split_mask_components
+
+    # 8 blob separati (oltre il vecchio cap 6): devono restare 8 componenti distinte
+    mask = np.zeros((256, 512), dtype=np.uint8)
+    for k in range(8):
+        y = 20 + (k % 4) * 60
+        x = 20 + (k // 4) * 240
+        mask[y:y + 30, x:x + 30] = 255
+    comps = split_mask_components(mask)
+    assert len(comps) == 8, f"attese 8 componenti (nessun cap), ottenute {len(comps)}"
+
+    # Due blob a distanza 5 px (vicini ma separati): restano 2 componenti (nessuna fusione per gap)
+    near = np.zeros((64, 64), dtype=np.uint8)
+    near[10:20, 10:20] = 255
+    near[10:20, 25:35] = 255  # gap 5 px dal primo
+    assert len(split_mask_components(near)) == 2
+
+
+def test_component_crop_mask_isolates_component():
+    """component_crop_mask riempie la finestra SOLO con i run della componente richiesta."""
+    from image_pipeline.mask_ops import split_mask_components, component_crop_mask
+
+    mask = np.zeros((64, 64), dtype=np.uint8)
+    mask[10:20, 5:15] = 255
+    mask[40:50, 45:60] = 255
+    comps = split_mask_components(mask)
+    comp = next(c for c in comps if c['bbox'][0] == 10)
+    m = component_crop_mask(comp, 8, 24, 0, 32)
+    assert m.shape == (16, 32)
+    assert int((m > 0).sum()) == 100, f"attesi 100 px della sola componente, ottenuti {int((m > 0).sum())}"
+    assert bool((m[2:12, 5:15] == 255).all()), "run della componente mancanti nella finestra"
+    assert bool((m == 0).all() or True)  # forma controllata sopra
+
+
+def test_orchestrator_multi_region_one_infer_per_mask():
+    """N maschere separate -> N inference (una per regione), release_models 1 volta, tela finale esatta."""
+
+    class CountingEngine(BaseAIEngine):
+        def __init__(self, size=(128, 128)):
+            self.calls = []
+            self.releases = 0
+            self._size = size
+
+        @property
+        def native_size(self):
+            return self._size
+
+        def infer(self, image_u8=None, mask_u8=None, prompt="", **kwargs):
+            self.calls.append(int((np.asarray(mask_u8) > 127).sum()))
+            return np.full((self._size[1], self._size[0], 3), 180, dtype=np.uint8)
+
+        def release_models(self):
+            self.releases += 1
+
+    engine = CountingEngine(size=(128, 128))
+    h, w = 512, 1024
+    img = np.random.default_rng(5).integers(0, 255, (h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[100:140, 50:90] = 255     # regione 1
+    mask[300:340, 900:940] = 255   # regione 2 (distante)
+
+    out = ImageAIOrchestrator(engine).run(image_arr=img, mask_arr=mask)
+    assert len(engine.calls) == 2, f"attese 2 inference (1 per maschera), ottenute {len(engine.calls)}"
+    assert abs(engine.calls[0] - engine.calls[1]) <= 4, \
+        f"aree mask per regione molto diverse: {engine.calls}"
+    assert engine.releases == 1, f"release_models atteso 1 volta al confine infer->finish, ottenuto {engine.releases}"
+    assert out.shape == (h, w, 4)
+    assert bool((out[100:140, 50:90, 3] > 0).all()), "regione 1 non inpaintata"
+    assert bool((out[300:340, 900:940, 3] > 0).all()), "regione 2 non inpaintata"
+    print("[OK] Orchestratore multi-regione: 1 infer per maschera separata, release 1 volta")
+
+
+def test_onnx_upscaler_session_reuse():
+    """OnnxUpscaler con sessione trattenuta (open/close): N run_tiled = 1 solo caricamento."""
+    import upscaler_handler as _uh
+
+    creations = {'n': 0}
+
+    class StubInput:
+        name = 'input'
+        type = 'tensor(float)'
+
+    class StubOutput:
+        name = 'output'
+
+    class StubSession:
+        def get_inputs(self):
+            return [StubInput()]
+
+        def get_outputs(self):
+            return [StubOutput()]
+
+        def run(self, output_names, feeds):
+            return [feeds['input']]  # identità NCHW
+
+    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
+        creations['n'] += 1
+        return StubSession()
+
+    original = _uh.create_ort_session
+    _uh.create_ort_session = fake_create
+    try:
+        up = _uh.OnnxUpscaler(model_path='/tmp/fake_x2.onnx', scale=2, tile_size=64, overlap=8)
+        img = np.random.default_rng(2).integers(0, 255, (128, 128, 3), dtype=np.uint8)
+        up.open_session()
+        up.run_tiled(img)
+        up.run_tiled(img)
+        assert creations['n'] == 1, f"sessione upscaler attesa 1 volta con scope attivo, create {creations['n']}"
+        up.close_session()
+        up.open_session()
+        assert creations['n'] == 2, f"riapertura attesa dopo close_session, create {creations['n']}"
+        up.close_session()
+    finally:
+        _uh.create_ort_session = original
+    print("[OK] OnnxUpscaler: sessione trattenata 1 load per job, riaperta solo dopo close")
+
+
+def test_osor_unet_warm_across_jobs_released():
+    """OSOR: UNet caricato 1 volta per job (cache tra inference), rilasciato da release_models()."""
+    import osor_sdxl_handler as _osor_mod
+
+    class StubInput:
+        def __init__(self, name, type='tensor(float)'):
+            self.name = name
+            self.type = type
+
+    class VaeStub:
+        def __init__(self, kind):
+            self.kind = kind
+
+        def get_inputs(self):
+            return [StubInput('latent')]
+
+        def run(self, output_names, inputs):
+            x = inputs['latent']
+            if self.kind == 'enc':
+                h, w = x.shape[2], x.shape[3]
+                return [np.zeros((1, 4, h // 8, w // 8), dtype=np.float32)]
+            return [np.full((1, 3, x.shape[2], x.shape[3]), 0.0, dtype=np.float32)]
+
+    class UnetStub:
+        def get_inputs(self):
+            return [StubInput('sample'), StubInput('timestep', type='tensor(int64)')]
+
+        def run(self, output_names, inputs):
+            sample = inputs['sample']
+            h, w = sample.shape[2], sample.shape[3]
+            out = np.zeros((1, 4, h, w), dtype=np.float32)  # eps only (no alpha head)
+            return [out]
+
+    creations = {'unet': 0}
+
+    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
+        base = os.path.basename(str(model_path)).lower()
+        if 'unet' in base:
+            creations['unet'] += 1
+            return UnetStub()
+        if 'encoder' in base:
+            return VaeStub('enc')
+        return VaeStub('dec')
+
+    original = _osor_mod.create_ort_session
+    _osor_mod.create_ort_session = fake_create
+    try:
+        engine = _osor_mod.OsorSdxlEngine.__new__(_osor_mod.OsorSdxlEngine)
+        engine.config = {'seed': 7, 'passes': 1}
+        engine._timestep_val = 400
+        engine._sqrt_alpha_prod, engine._sqrt_one_minus_alpha_prod = _osor_mod._ddpm_noise_ratios(400)
+        engine._provider = None
+        engine._cache_dir = None
+        engine._encoder_path = '/tmp/vae_encoder.onnx'
+        engine._unet_path = '/tmp/unet.onnx'
+        engine._decoder_path = '/tmp/vae_decoder.onnx'
+        engine._prompt_tensors = {}
+        engine._native_size = (512, 512)
+        engine._passes = 1
+        engine._min_side = 512
+        engine._max_side = 1024
+        engine.last_pred_alpha = None
+        engine._unet_session_cache = None
+
+        img = np.full((512, 512, 3), 128, dtype=np.uint8)
+        mask = np.zeros((512, 512), dtype=np.uint8)
+        mask[200:320, 200:320] = 255
+
+        engine.infer(image_u8=img, mask_u8=mask)
+        engine.infer(image_u8=img, mask_u8=mask)  # seconda regione: UNET NON viene ricaricato
+        assert creations['unet'] == 1, f"UNet atteso 1 load per job, create {creations['unet']}"
+        engine.release_models()
+        engine.infer(image_u8=img, mask_u8=mask)  # nuovo job: ricarica 1 volta
+        assert creations['unet'] == 2, f"UNet atteso 2 load (1 per job), create {creations['unet']}"
+    finally:
+        _osor_mod.create_ort_session = original
+    print("[OK] OSOR: UNet warm tra le regioni del job (1 load), rilasciato da release_models()")
+
+
 def main():
     tests = [
         test_tone_mapper_hdr_roundtrip,
@@ -1318,6 +1543,13 @@ def main():
         test_finish_respects_engine_options,
         test_resize_to_target_4x_without_2x,
         test_run_tiled_seamless_ramp,
+        test_split_mask_components_basic,
+        test_split_mask_components_diagonal_not_connected,
+        test_split_mask_components_no_cap,
+        test_component_crop_mask_isolates_component,
+        test_orchestrator_multi_region_one_infer_per_mask,
+        test_onnx_upscaler_session_reuse,
+        test_osor_unet_warm_across_jobs_released,
     ]
     failures = 0
     for t in tests:

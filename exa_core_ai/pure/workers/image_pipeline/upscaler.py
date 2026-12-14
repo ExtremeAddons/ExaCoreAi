@@ -103,6 +103,13 @@ class AdaptiveUpscaler:
         self.upscaler_2x = upscaler_2x
         self.upscaler_4x = upscaler_4x
 
+    def release_sessions(self):
+        """Rilascia le sessioni ONNX degli upscaler attivi (fine loop multi-regione)."""
+        for up in (self.upscaler_2x, self.upscaler_4x):
+            closer = getattr(up, 'close_session', None)
+            if callable(closer):
+                closer()
+
     def resize_to_target(self, img_u8, target_wh, reporter=None):
         """Porta l'immagine alla dimensione target con upscale adattivo (nessuno / 2x / 4x) + Lanczos.
 

@@ -17,6 +17,7 @@
 
 _TREE_DESC = "LamaInpainter (BaseAIEngine): wrapper ONNX Runtime del modello LaMa per l'inpainting delle zone mascherate."
 
+import gc
 import os
 import time
 
@@ -110,10 +111,22 @@ class LamaInpainter(BaseAIEngine):
         if onnx_path is None:
             raise ValueError(f"Modello LaMa non risolvibile in un unico file .onnx: {model_path}")
 
-        # Il caricamento del modello avviene qui e i pesi restano ancorati in memoria RAM o VRAM
-        cache_dir = os.path.join(os.path.dirname(onnx_path), '.ort_cache')
+        # Il caricamento del modello avviene qui e i pesi restano ancorati in memoria RAM o VRAM.
+        # La sessione è lazy-ricaricabile: release_models() la azzera (picco di memoria) e la
+        # successiva infer() la riapre da sola.
+        self._onnx_path = onnx_path
+        self._provider = provider
         self._ort_info = {}
-        self.session = create_ort_session(onnx_path, provider=provider, cache_dir=cache_dir, info_out=self._ort_info)
+        self.session = None
+        self._ensure_session()
+
+    def _ensure_session(self):
+        """Apre (o riapre dopo release_models) la sessione ONNX e cachea nomi e dimensioni."""
+        if self.session is not None:
+            return self.session
+        cache_dir = os.path.join(os.path.dirname(self._onnx_path), '.ort_cache')
+        self.session = create_ort_session(self._onnx_path, provider=self._provider,
+                                          cache_dir=cache_dir, info_out=self._ort_info)
 
         # Estrazione dinamica dei nomi di ingresso e uscita del modello
         self.input_name_image = self.session.get_inputs()[0].name
@@ -126,6 +139,13 @@ class LamaInpainter(BaseAIEngine):
         img_shape = self.session.get_inputs()[0].shape
         self.model_height = self._parse_dim(img_shape[-2])
         self.model_width = self._parse_dim(img_shape[-1])
+        return self.session
+
+    def release_models(self):
+        """Rilascia la sessione ONNX (pesi fuori da RAM/VRAM): la prossima infer() la riapre."""
+        if self.session is not None:
+            self.session = None
+            gc.collect()
 
     @staticmethod
     def _parse_dim(dim):
@@ -154,6 +174,7 @@ class LamaInpainter(BaseAIEngine):
         Returns:
             np.ndarray: immagine inpaintata uint8 HxWxC alla risoluzione in ingresso.
         """
+        self._ensure_session()  # riapre la sessione se release_models() l'ha rilasciata
         reporter = kwargs.get('reporter')
         if reporter is not None and self._ort_info:
             try:
