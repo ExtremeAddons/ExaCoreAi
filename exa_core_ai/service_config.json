@@ -43,6 +43,6 @@
       ]
     }
   ],
-  "manifest_url": "https://raw.githubusercontent.com/ExtremeAddons/ExaCoreAi/87853c8755f8b642344295eee834b6ac121c4c8f/exa_manifest.json",
+  "manifest_url": "https://raw.githubusercontent.com/ExtremeAddons/ExaCoreAi/main/exa_manifest.json",
   "target_folder_name": "ExaCoreAi"
 }
