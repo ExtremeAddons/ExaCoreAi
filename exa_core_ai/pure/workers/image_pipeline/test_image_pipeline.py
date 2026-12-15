@@ -23,7 +23,7 @@ import sys
 
 import numpy as np
 
-# workers/ deve essere importabile come package root (image_pipeline.*, lama_handler, ...)
+# workers/ deve essere importabile come package root (image_pipeline.*, osor_sdxl_handler, ...)
 _WORKERS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _WORKERS_DIR not in sys.path:
     sys.path.insert(0, _WORKERS_DIR)
@@ -687,99 +687,6 @@ def test_worker_finish_step_float32_returns_exr_shm():
     # Cleanup lato creatore (in produzione: Blender SharedMemoryTransfer.read_and_release)
     shm_mod.SharedMemory(name=result['exr_shm']['name']).unlink()
     print("[OK] Worker finish_step(float32): exr_shm + EXR tela piena valido")
-
-
-def test_lama_dynamic_resize_no_tiling():
-    """Modello dinamico (model_height=None): pre_elaborazione limita il lato lungo a
-    max_dynamic_side (512) in multipli di 8 e infer restituisce la dimensione originale
-    senza attivare il tiling."""
-    from lama_handler import LamaInpainter
-
-    class StubInput:
-        def __init__(self, name):
-            self.name = name
-
-        def __repr__(self):
-            return f"Stub({self.name})"
-
-    class StubSession:
-        def __init__(self):
-            self.runs = 0
-            self.last_hw = None
-
-        def get_inputs(self):
-            return [StubInput('image'), StubInput('mask')]
-
-        def get_outputs(self):
-            return [StubInput('output')]
-
-        def run(self, output_names, inputs):
-            self.runs += 1
-            h, w = inputs['image'].shape[2], inputs['image'].shape[3]
-            self.last_hw = (h, w)
-            return [np.full((1, 3, h, w), 0.5, dtype=np.float32)]
-
-    session = StubSession()
-    inpainter = LamaInpainter.__new__(LamaInpainter)
-    inpainter.config = {}
-    inpainter.max_dynamic_side = 512
-    inpainter.session = session
-    inpainter.input_name_image = 'image'
-    inpainter.input_name_mask = 'mask'
-    inpainter.output_name = 'output'
-    inpainter.model_height = None
-    inpainter.model_width = None
-
-    h, w = 1024, 1024
-    img = np.random.default_rng(5).integers(0, 256, (h, w, 3), dtype=np.uint8)
-    mask = np.zeros((h, w), dtype=np.uint8)
-    mask[462:562, 462:562] = 255
-
-    # pre_elaborazione: lato lungo limitato a 512 (multiplo di 8)
-    t_img, t_mask = inpainter.pre_elaborazione(img, mask)
-    assert t_img.shape == (1, 3, 512, 512), f"shape atteso (1,3,512,512), ottenuto {t_img.shape}"
-    assert t_mask.shape == (1, 1, 512, 512)
-
-    # infer: una sola chiamata di sessione (nessun tiling), output alla dimensione originale
-    out = inpainter.infer(image_u8=img, mask_u8=mask)
-    assert session.runs == 1, f"attesa 1 chiamata (no tiling), ottenute {session.runs}"
-    assert session.last_hw == (512, 512), f"input modello atteso 512x512, ottenuto {session.last_hw}"
-    assert out.shape == (h, w, 3) and out.dtype == np.uint8, f"out atteso ({h},{w},3) uint8, ottenuto {out.shape} {out.dtype}"
-
-    # max_dynamic_side <= 0 disabilita il limite: pre_elaborazione usa la dimensione in ingresso
-    inpainter.max_dynamic_side = 0
-    t_img2, _ = inpainter.pre_elaborazione(img, mask)
-    assert t_img2.shape == (1, 3, h, w), f"limite disabilitato: atteso (1,3,{h},{w}), ottenuto {t_img2.shape}"
-    print("[OK] LamaInpainter dinamico: 1024x1024 -> modello 512x512 (multipli di 8), no tiling, out 1024x1024")
-
-
-def test_lama_can_handle_zip_extracted_folder():
-    """LamaInpainter.can_handle: cartella estratta da .zip (lama.onnx + LICENSE + manifest) accettata,
-    file .onnx sciolto accettato, cartella OSOR (unet/vae) rifiutata."""
-    import tempfile
-    from lama_handler import LamaInpainter
-
-    with tempfile.TemporaryDirectory() as tmp:
-        onnx_path = os.path.join(tmp, 'lama.onnx')
-        with open(onnx_path, 'wb') as f:
-            f.write(b'')
-        with open(os.path.join(tmp, 'LICENSE'), 'w') as f:
-            f.write('MIT License')
-        with open(os.path.join(tmp, 'model_manifest.json'), 'w') as f:
-            f.write('{"name": "lama"}')
-
-        assert LamaInpainter.can_handle(tmp) is True, "cartella con unico .onnx + LICENSE deve essere accettata"
-        assert LamaInpainter.can_handle(onnx_path) is True, "file .onnx sciolto deve essere accettato"
-
-        # Cartella OSOR: pesi SDXL esclusi -> nessun .onnx unico -> rifiutata
-        osor_dir = os.path.join(tmp, 'osor')
-        os.makedirs(osor_dir)
-        for n in ('unet.onnx', 'vae_encoder.onnx'):
-            with open(os.path.join(osor_dir, n), 'wb') as f:
-                f.write(b'')
-        assert LamaInpainter.can_handle(osor_dir) is False, "cartella OSOR deve essere rifiutata"
-
-    print("[OK] LamaInpainter.can_handle: cartella .zip (lama.onnx + LICENSE) accettata, OSOR rifiutata")
 
 
 def test_cropper_rectangular_wide_mask():
@@ -1529,8 +1436,6 @@ def main():
         test_exr_codec_full_rgb_and_rgba,
         test_exr_codec_placed_patch_wrap_x,
         test_worker_finish_step_float32_returns_exr_shm,
-        test_lama_dynamic_resize_no_tiling,
-        test_lama_can_handle_zip_extracted_folder,
         test_cropper_rectangular_wide_mask,
         test_cropper_adaptive_padding,
         test_match_exposure_fast_gradient_2048,

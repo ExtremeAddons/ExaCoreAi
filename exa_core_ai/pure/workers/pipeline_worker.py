@@ -32,10 +32,8 @@ from upscaler_handler import discover_upscalers
 
 def _get_engine_registry() -> dict:
     from osor_sdxl_handler import OsorSdxlEngine
-    from lama_handler import LamaInpainter
     return {
         'osor_sdxl': OsorSdxlEngine,
-        'lama': LamaInpainter,
     }
 
 

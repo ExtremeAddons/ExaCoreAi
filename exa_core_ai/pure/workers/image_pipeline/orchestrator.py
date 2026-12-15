@@ -173,7 +173,7 @@ class ImageAIOrchestrator:
             # Maschera della sola componente (esclude eventuali pixel estranei nel pad)
             crop_mask = component_crop_mask(comp, y0, y1, x0, x1)
 
-            # Maschera di inference: dilatazione verso l'esterno, così il modello (LaMa/OSOR)
+            # Maschera di inference: dilatazione verso l'esterno, così il modello (OSOR)
             # genera sfondo coerente anche sul bordo di contatto e sulla fascia di sfumatura.
             dilate_for_feather = bool(getattr(self.engine, 'dilate_mask_for_feather', True))
             if dilate_for_feather:

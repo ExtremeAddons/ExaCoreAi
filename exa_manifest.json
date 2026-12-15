@@ -46,19 +46,19 @@
     }
   },
   "assets": {
-    "lama_fp32.onnx": {
+    "RealESRGAN_x2plus.tar": {
       "Universal": {
         "Universal": {
-          "url": "https://github.com/ExtremeAddons/ExaCoreAi/releases/download/v1.0.0/lama_fp32.onnx",
-          "sha256": "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6"
+          "url": "https://github.com/ExtremeAddons/ExaCoreAi/releases/download/v1.0.0/RealESRGAN_x2plus.tar",
+          "sha256": "e86a21371e0f856863716aaf35ef4bbdb2b3f6b55ce1e18f44d2eb6b223f48fb"
         }
       }
     },
-    "big-lama-dynamic-fp32.onnx": {
+    "RealESRGAN_x4plus.tar": {
       "Universal": {
         "Universal": {
-          "url": "https://github.com/ExtremeAddons/ExaCoreAi/releases/download/v1.0.0/big-lama-dynamic-fp32.onnx",
-          "sha256": "5f39f5e80b91596fd50f3227858c97912dabc0ffbd4796f21ca688529abb8771"
+          "url": "https://github.com/ExtremeAddons/ExaCoreAi/releases/download/v1.0.0/RealESRGAN_x4plus.tar",
+          "sha256": "4914fd64c2eabd00ac0c67b919cd4b42ca963b7b245aa0155d6303bb6a649cf9"
         }
       }
     },

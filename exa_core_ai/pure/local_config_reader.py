@@ -151,7 +151,7 @@ class LocalConfigReader:
 
         Returns:
             A list of dictionaries, each containing:
-                - "name" (str): the model name as registered in config (e.g. "lama_fp32.onnx").
+                - "name" (str): the model name as registered in config (e.g. "model.onnx").
                 - "path" (str): the absolute path to the model file on disk.
 
         Raises:
@@ -185,7 +185,7 @@ class LocalConfigReader:
                 rel = norm_path[len(models_root):]
                 segments = rel.split("/")
                 if len(segments) > 1:
-                    # e.g. "inpainting/lama_fp32.onnx" -> type = "inpainting"
+                    # e.g. "inpainting/model.onnx" -> type = "inpainting"
                     current_type = segments[0].lower()
 
             # Apply type filter

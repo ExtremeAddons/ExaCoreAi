@@ -118,7 +118,7 @@ class InpaintClient:
     def list_models(self):
         """Ritorna i modelli di inpainting installati ([] se la config non c'è).
 
-        Supporta modelli ONNX a file singolo (LaMa) e modelli a cartella
+        Supporta modelli ONNX a file singolo e modelli a cartella
         (es. OSOR SDXL: cartella con unet.onnx, oppure asset `unet.onnx`);
         il nome in UI viene dal 'label' del manifest quando presente.
         """
