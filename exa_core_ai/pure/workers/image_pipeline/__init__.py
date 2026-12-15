@@ -25,3 +25,4 @@ from .upscaler import BaseUpscaler, AdaptiveUpscaler
 from .base_engine import BaseAIEngine
 from .exr_codec import ExrCodec
 from .orchestrator import ImageAIOrchestrator
+from .spherical_projection import TangentFrame, EquirectangularProjection, SphericalImageNormalizer

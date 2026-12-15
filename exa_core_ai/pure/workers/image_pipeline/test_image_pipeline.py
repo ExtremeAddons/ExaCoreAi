@@ -385,11 +385,14 @@ def test_orchestrator_cropped_patch_matches_full_with_wrap_x():
     mask[400:700, 4016:4096] = 255
 
     orch = ImageAIOrchestrator(engine)
-    state_ref = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=16)
+    # spherical_normalize=False: copre il ramo classico del wrap 360 (il ramo sferico ha i suoi test dedicati).
+    state_ref = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=16,
+                                              engine_options={'spherical_normalize': False})
     orch.infer_local_inpainting(state_ref)
     full_ref = orch.finish_local_inpainting(state_ref, feather_px=16, return_cropped=False)
 
-    state_crop = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=16)
+    state_crop = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=16,
+                                               engine_options={'spherical_normalize': False})
     orch.infer_local_inpainting(state_crop)
     patch_rgba, placement = orch.finish_local_inpainting(state_crop, feather_px=16, return_cropped=True)
 
@@ -1409,6 +1412,195 @@ def test_osor_unet_warm_across_jobs_released():
     print("[OK] OSOR: UNet warm tra le regioni del job (1 load), rilasciato da release_models()")
 
 
+def test_spherical_projection_roundtrip_uv_and_px():
+    """uv -> rays -> uv e px -> rays -> px con errore < 1e-6 su equatore, bordi 0/360 e poli."""
+    from image_pipeline.spherical_projection import EquirectangularProjection
+
+    rng = np.random.default_rng(7)
+    for u in (0.0, 0.25, 0.5, 0.75, 0.999999):
+        for v in (0.0, 0.25, 0.5, 0.75, 1.0):
+            rays = EquirectangularProjection.uv_to_rays(u, v)
+            u2, v2 = EquirectangularProjection.rays_to_uv(rays)
+            assert abs(float(u2) - u) < 1e-6, f"u roundtrip ({u},{v}) -> {u2}"
+            assert abs(float(v2) - v) < 1e-6, f"v roundtrip ({u},{v}) -> {v2}"
+
+    for w, h in ((4096, 2048), (101, 53)):
+        # Campiona nel range biiettivo dei centri pixel [0, w-1] x [0, h-1].
+        xs = rng.uniform(0.0, float(w - 1), 400)
+        ys = rng.uniform(0.0, float(h - 1), 400)
+        rays = EquirectangularProjection.px_to_rays(xs, ys, w, h)
+        x2, y2 = EquirectangularProjection.rays_to_px(rays, w, h)
+        assert float(np.abs(x2 - xs).max()) < 1e-6
+        assert float(np.abs(y2 - ys).max()) < 1e-6
+        # Bordi 0/w e poli: i pixel estremi validi restano biiettivi.
+        for px_x, px_y in ((0.0, 0.0), (float(w - 1), 0.0),
+                           (0.0, float(h - 1)), (float(w - 1), float(h - 1))):
+            r = EquirectangularProjection.px_to_rays(px_x, px_y, w, h)
+            rx, ry = EquirectangularProjection.rays_to_px(r, w, h)
+            assert abs(float(rx) - px_x) < 1e-6
+            assert abs(float(ry) - px_y) < 1e-6
+
+    # Bordo 360: u=1.0 coincide con u=0.0 (wrap sul meridiano).
+    u2, _ = EquirectangularProjection.rays_to_uv(EquirectangularProjection.uv_to_rays(1.0, 0.5))
+    assert abs(float(u2) - 0.0) < 1e-6 or abs(float(u2) - 1.0) < 1e-6
+    print("[OK] Proiezione sferica: roundtrip uv/px esatto su equatore, bordi 0/360 e poli")
+
+
+def test_spherical_polygon_roundtrip():
+    """project_polygon_uv_to_tangent -> unproject_polygon_tangent_to_uv (scalabilità poligoni/mesh)."""
+    from image_pipeline.spherical_projection import EquirectangularProjection
+
+    xs = np.array([90.0, 91.0, 92.0])
+    ys = np.array([50.0, 50.0, 51.0])
+    frame = EquirectangularProjection.fit_tangent_frame(xs, ys, 200, 100, out_size=64)
+    # Vertici prossimi alla direzione media della maschera (dentro il frustum): il
+    # roundtrip gnomonico è esatto e le coordinate normalizzate restano in [-1, 1].
+    poly_uv = np.array([[0.45, 0.49], [0.46, 0.49], [0.455, 0.50]], dtype=np.float64)
+
+    tan = EquirectangularProjection.project_polygon_uv_to_tangent(poly_uv, frame)
+    assert tan.shape == (3, 2)
+    assert float(np.abs(tan).max()) <= 1.0 + 1e-9
+
+    uv2 = EquirectangularProjection.unproject_polygon_tangent_to_uv(tan, frame)
+    assert float(np.abs(uv2 - poly_uv).max()) < 1e-6
+
+    rays = EquirectangularProjection.unproject_polygon_tangent_to_rays(tan, frame)
+    assert rays.shape == (3, 3)
+    print("[OK] Poligono sferico: roundtrip tangente <-> UV esatto (pronto per mesh 3D)")
+
+
+def test_spherical_normalizer_south_pole():
+    """Maschera sul polo sud: forward senza NaN/Inf, inverse con x0=0, x1=w, shift_x=0, alpha opaca."""
+    from image_pipeline.spherical_projection import EquirectangularProjection, SphericalImageNormalizer
+
+    h, w = 512, 1024
+    img = np.zeros((h, w, 3), dtype=np.float32)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[h - 30:h - 2, 300:700] = 255
+
+    ys, xs = np.where(mask > 0)
+    frame = EquirectangularProjection.fit_tangent_frame(xs, ys, w, h, out_size=256)
+    normalizer = SphericalImageNormalizer()
+    flat_img, flat_mask = normalizer.forward(img, mask, frame)
+    assert flat_img.shape == (256, 256, 3)
+    assert flat_mask.shape == (256, 256)
+    assert np.isfinite(flat_img).all()
+
+    patch_rgba = np.zeros((256, 256, 4), dtype=np.float32)
+    patch_rgba[..., 3] = 1.0
+    eq_patch, placement = normalizer.inverse(patch_rgba, frame)
+
+    x0, y0, x1, y1 = placement['crop_coords']
+    assert placement['shift_x'] == 0, f"polo sud non deve shiftare: {placement['shift_x']}"
+    assert x0 == 0 and x1 == w, f"polo sud atteso full-width, got x0={x0} x1={x1}"
+    assert eq_patch.shape == (y1 - y0, x1 - x0, 4)
+    assert np.isfinite(eq_patch).all()
+    assert float(eq_patch[..., 3].max()) > 0.99, "alpha non opaca sul polo"
+    assert bool((eq_patch[-1, :, 3] > 0.99).all()), "fila del polo non interamente opaca"
+    print("[OK] Normalizzatore sferico polo sud: forward valido, inverse full-width opaco")
+
+
+def test_spherical_normalizer_wrap_border():
+    """Maschera a cavallo del bordo 0/w all'equatore: inverse con shift_x = w//2 e patch compatta."""
+    from image_pipeline.spherical_projection import EquirectangularProjection, SphericalImageNormalizer
+
+    h, w = 512, 1024
+    img = np.zeros((h, w, 3), dtype=np.float32)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[240:280, 0:40] = 255
+    mask[240:280, w - 40:w] = 255
+
+    ys, xs = np.where(mask > 0)
+    frame = EquirectangularProjection.fit_tangent_frame(xs, ys, w, h, out_size=256)
+    normalizer = SphericalImageNormalizer()
+    flat_img, flat_mask = normalizer.forward(img, mask, frame)
+    assert flat_img.shape == (256, 256, 3)
+    assert np.isfinite(flat_img).all()
+
+    patch_rgba = np.zeros((256, 256, 4), dtype=np.float32)
+    patch_rgba[..., 3] = 1.0
+    eq_patch, placement = normalizer.inverse(patch_rgba, frame)
+
+    x0, y0, x1, y1 = placement['crop_coords']
+    assert placement['shift_x'] == w // 2, f"wrap atteso w//2, got {placement['shift_x']}"
+    assert (x1 - x0) < w, "patch wrap deve essere compatta (non tutta la larghezza)"
+    assert eq_patch.shape == (y1 - y0, x1 - x0, 4)
+    assert np.isfinite(eq_patch).all()
+    print("[OK] Normalizzatore sferico wrap 0/360: shift_x=w//2, patch compatta")
+
+
+def test_orchestrator_spherical_hdr_roundtrip():
+    """ImageAIOrchestrator wrap_x=True su HDR float32: output float32, finito, alpha coerente."""
+    h, w = 512, 1024
+    rng = np.random.default_rng(13)
+    img = (rng.random((h, w, 3)).astype(np.float32)) * 2.0
+    img[0, 0, 0] = 50.0  # picco HDR
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[240:280, 0:30] = 255
+    mask[240:280, w - 30:w] = 255
+
+    out = ImageAIOrchestrator(StubEngine(size=(256, 256))).run(
+        image_arr=img, mask_arr=mask, wrap_x=True, feather_px=16)
+    assert out.dtype == np.float32
+    assert out.shape == (h, w, 4)
+    assert np.isfinite(out).all()
+    assert bool((out[240:280, 0:30, 3] > 0.5).all()), "regione sinistra non inpaintata"
+    assert bool((out[240:280, w - 30:w, 3] > 0.5).all()), "regione destra non inpaintata"
+    print("[OK] Orchestratore sferico HDR: float32, finito, alpha coerente sul bordo 0/360")
+
+
+def test_spherical_dynamic_tangent_size_on_8k():
+    """Su HDRI 8K con maschera ampia, tangent_size scala oltre 1024 (niente sfocatura bilineare)."""
+    h, w = 4096, 8192
+    # Maschera ~70 gradi all'equatore: su 8K sono ~1600px -> tangent_size deve superare 1024
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[1800:2300, 3200:4800] = 255
+
+    orch = ImageAIOrchestrator(StubEngine(size=(512, 512)))
+    state = orch.prepare_local_inpainting(img, mask, wrap_x=True)
+    r = state['regions'][0]
+    assert 'tangent_frame' in r, "maschera 70 gradi deve usare il ramo sferico"
+    t_size = r['tangent_frame'].out_size
+    assert t_size > 1024, f"tangent_size su 8K atteso > 1024, ottenuto {t_size}"
+    assert t_size % 64 == 0, f"tangent_size deve essere multiplo di 64, ottenuto {t_size}"
+    print(f"[OK] Risoluzione dinamica sferica 8K: tangent_size={t_size}")
+
+
+def test_spherical_wide_mask_fallback_no_clipping():
+    """Maschera larga >150 gradi all'equatore: fallback automatico al crop classico senza tagli."""
+    h, w = 512, 1024
+    img = np.full((h, w, 3), 100, dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    # 500px su 1024px = ~175 gradi -> supera max_half_fov (135 gradi)
+    mask[230:270, 260:760] = 255
+
+    orch = ImageAIOrchestrator(StubEngine(size=(256, 256)))
+    state = orch.prepare_local_inpainting(img, mask, wrap_x=True)
+    r = state['regions'][0]
+    assert 'tangent_frame' not in r, "maschera >150 gradi deve fare fallback al crop classico"
+    out = orch.run(image_arr=img, mask_arr=mask, wrap_x=True, feather_px=8)
+    assert bool((out[230:270, 260:760, 3] == 255).all()), "bordi della maschera larga tagliati"
+    print("[OK] Maschera larga >150 gradi: fallback classico automatico senza tagli")
+
+
+def test_blend_into_porter_duff_alpha():
+    """Porter-Duff straight alpha: pixel con alpha bassa non sovrappesano il colore."""
+    dst = np.zeros((4, 4, 4), dtype=np.float32)
+    dst[..., :3] = 0.0   # nero
+    dst[..., 3] = 0.1    # quasi trasparente
+    src = np.zeros((4, 4, 4), dtype=np.float32)
+    src[..., :3] = 1.0   # bianco
+    src[..., 3] = 0.5
+
+    ImageAIOrchestrator._blend_into(dst, src)
+    expected_a = 0.5 + 0.1 * (1.0 - 0.5)  # 0.55
+    expected_rgb = (1.0 * 0.5 + 0.0 * 0.05) / expected_a  # ~0.909
+    assert abs(float(dst[0, 0, 3]) - expected_a) < 1e-5, f"alpha attesa {expected_a}, ottenuta {dst[0, 0, 3]}"
+    assert abs(float(dst[0, 0, 0]) - expected_rgb) < 1e-4, f"rgb atteso {expected_rgb}, ottenuto {dst[0, 0, 0]}"
+    print("[OK] _blend_into: fusione Porter-Duff straight alpha esatta")
+
+
 def main():
     tests = [
         test_tone_mapper_hdr_roundtrip,
@@ -1455,6 +1647,14 @@ def main():
         test_orchestrator_multi_region_one_infer_per_mask,
         test_onnx_upscaler_session_reuse,
         test_osor_unet_warm_across_jobs_released,
+        test_spherical_projection_roundtrip_uv_and_px,
+        test_spherical_polygon_roundtrip,
+        test_spherical_normalizer_south_pole,
+        test_spherical_normalizer_wrap_border,
+        test_orchestrator_spherical_hdr_roundtrip,
+        test_spherical_dynamic_tangent_size_on_8k,
+        test_spherical_wide_mask_fallback_no_clipping,
+        test_blend_into_porter_duff_alpha,
     ]
     failures = 0
     for t in tests:

@@ -28,6 +28,7 @@ from .mask_ops import (build_outward_alpha as _build_outward_alpha,
                        dilate_mask_u8 as _dilate_mask_u8,
                        split_mask_components, component_crop_mask)
 from .upscaler import AdaptiveUpscaler
+from .spherical_projection import EquirectangularProjection, SphericalImageNormalizer
 
 
 class ImageAIOrchestrator:
@@ -157,21 +158,78 @@ class ImageAIOrchestrator:
             allow_rectangular = False
         resolve_fn = getattr(self.engine, 'resolve_infer_size', None)
         tone_mapper = ToneMapper()
+        use_spherical = bool(wrap_x) and bool(opts.get('spherical_normalize', True))
+        explicit_tangent_size = opts.get('tangent_size')
+        max_tangent_size = int(opts.get('max_tangent_size') or 4096)
+        min_tangent_size = min(1024, max(256, int(round(h / 64.0)) * 64))
+        normalizer = SphericalImageNormalizer()
+        comp_mask_orig = None
 
         for comp in components:
-            y0, y1, x0, x1 = cropper.component_window(comp, h, w, extra_pad=extra_pad,
-                                                       allow_rectangular=allow_rectangular)
-            rctx = PipelineContext()
-            rctx.original_shape = image_arr.shape
-            rctx.crop_coords = (x0, y0, x1, y1)
-            if allow_rectangular:
-                rctx.crop_size = (x1 - x0, y1 - y0)
-            else:
-                rctx.crop_size = (y1 - y0, y1 - y0)
+            tangent_frame = None
+            src_crop_extra = None
 
-            crop_img = work_img[y0:y1, x0:x1]
-            # Maschera della sola componente (esclude eventuali pixel estranei nel pad)
-            crop_mask = component_crop_mask(comp, y0, y1, x0, x1)
+            if use_spherical:
+                # Ricostruisci le coordinate della componente nello spazio equirettangolare
+                # originale (senza shift): ogni run (ry, rx0, rx1) è in spazio ruotato.
+                xs_parts = []
+                ys_parts = []
+                for ry, rx0, rx1 in comp['runs']:
+                    n = int(rx1 - rx0)
+                    xs_parts.append((np.arange(rx0, rx1) - shift) % w)
+                    ys_parts.append(np.full(n, ry, dtype=np.int64))
+                if xs_parts:
+                    xs_orig = np.concatenate(xs_parts)
+                    ys_orig = np.concatenate(ys_parts)
+                else:
+                    xs_orig = np.array([], dtype=np.int64)
+                    ys_orig = np.array([], dtype=np.int64)
+
+                probe_frame = EquirectangularProjection.fit_tangent_frame(
+                    xs_orig, ys_orig, w, h, out_size=min_tangent_size)
+
+                if not probe_frame.clipped:
+                    if explicit_tangent_size:
+                        t_size = int(round(int(explicit_tangent_size) / 64.0)) * 64
+                        t_size = max(64, t_size)
+                    else:
+                        raw_side = 2.0 * probe_frame.tan_half_fov * (float(w) / (2.0 * np.pi))
+                        t_size = int(round(raw_side / 64.0)) * 64
+                        t_size = int(np.clip(t_size, min_tangent_size, max_tangent_size))
+
+                    tangent_frame = EquirectangularProjection.fit_tangent_frame(
+                        xs_orig, ys_orig, w, h, out_size=t_size)
+
+                    if comp_mask_orig is None:
+                        comp_mask_orig = np.zeros((h, w), dtype=np.uint8)
+                    if xs_orig.size:
+                        comp_mask_orig[ys_orig, xs_orig] = 255
+                    flat_img, flat_mask = normalizer.forward(image_arr, comp_mask_orig, tangent_frame)
+                    if xs_orig.size:
+                        comp_mask_orig[ys_orig, xs_orig] = 0
+
+                    rctx = PipelineContext()
+                    rctx.original_shape = image_arr.shape
+                    rctx.crop_coords = (0, 0, t_size, t_size)
+                    rctx.crop_size = (t_size, t_size)
+                    crop_img = flat_img
+                    crop_mask = flat_mask
+                    src_crop_extra = flat_img
+
+            if tangent_frame is None:
+                y0, y1, x0, x1 = cropper.component_window(comp, h, w, extra_pad=extra_pad,
+                                                           allow_rectangular=allow_rectangular)
+                rctx = PipelineContext()
+                rctx.original_shape = image_arr.shape
+                rctx.crop_coords = (x0, y0, x1, y1)
+                if allow_rectangular:
+                    rctx.crop_size = (x1 - x0, y1 - y0)
+                else:
+                    rctx.crop_size = (y1 - y0, y1 - y0)
+
+                crop_img = work_img[y0:y1, x0:x1]
+                # Maschera della sola componente (esclude eventuali pixel estranei nel pad)
+                crop_mask = component_crop_mask(comp, y0, y1, x0, x1)
 
             # Maschera di inference: dilatazione verso l'esterno, così il modello (OSOR)
             # genera sfondo coerente anche sul bordo di contatto e sulla fascia di sfumatura.
@@ -210,7 +268,7 @@ class ImageAIOrchestrator:
                 in_img = np.array(Image.fromarray(in_img).resize((tw, th), Image.LANCZOS))
                 in_mask = np.array(Image.fromarray(in_mask).resize((tw, th), Image.NEAREST))
 
-            state['regions'].append({
+            region = {
                 'ctx': rctx,
                 'crop_mask': crop_mask,
                 'infer_crop_mask': infer_crop_mask,
@@ -218,7 +276,11 @@ class ImageAIOrchestrator:
                 'in_mask': in_mask,
                 'out_u8': None,
                 'pred_alpha': None,
-            })
+            }
+            if tangent_frame is not None:
+                region['tangent_frame'] = tangent_frame
+                region['src_crop'] = src_crop_extra
+            state['regions'].append(region)
 
         # Chiavi legacy di reporting (regione 0): il worker le legge per il label del progresso
         first = state['regions'][0]
@@ -314,7 +376,9 @@ class ImageAIOrchestrator:
                 restored = tone_mapper.inverse(out_u8, rctx)
 
                 x0, y0, x1, y1 = rctx.crop_coords
-                src_crop = work_img[y0:y1, x0:x1]
+                src_crop = region.get('src_crop')
+                if src_crop is None:
+                    src_crop = work_img[y0:y1, x0:x1]
                 base_mask = region.get('infer_crop_mask')
                 if base_mask is None:
                     base_mask = crop_mask
@@ -337,9 +401,18 @@ class ImageAIOrchestrator:
                     except Exception:
                         extra_alpha = None
 
-                patches.append(cropper.build_patch_rgba(
+                patch_rgba = cropper.build_patch_rgba(
                     restored, crop_mask, is_float=is_float_work,
-                    feather_px=feather_px, extra_alpha=extra_alpha))
+                    feather_px=feather_px, extra_alpha=extra_alpha)
+
+                frame = region.get('tangent_frame')
+                if frame is not None:
+                    eq_patch, eq_placement = SphericalImageNormalizer().inverse(patch_rgba, frame)
+                    rctx.crop_coords = tuple(int(v) for v in eq_placement['crop_coords'])
+                    region['eq_shift_x'] = int(eq_placement['shift_x'])
+                    patch_rgba = eq_patch
+
+                patches.append(patch_rgba)
         finally:
             # Schema memoria sequenziale: le sessioni ONNX degli upscaler muoiono qui,
             # non appena tutte le pezze sono processate (zero VRAM residua, come oggi).
@@ -352,7 +425,7 @@ class ImageAIOrchestrator:
                 rctx = regions[0]['ctx']
                 placement = {
                     'crop_coords': tuple(int(v) for v in rctx.crop_coords),
-                    'shift_x': shift_x,
+                    'shift_x': int(regions[0].get('eq_shift_x', shift_x)),
                     'full_shape': (int(ctx.original_shape[0]), int(ctx.original_shape[1])),
                 }
                 return (patches[0], placement)
@@ -366,18 +439,80 @@ class ImageAIOrchestrator:
         return self._compose_canvas(work_img, regions, patches, shift_x)
 
     def _compose_canvas(self, work_img, regions, patches, shift_x):
-        """Compone la tela RGBA finale: ogni pezza nella sua finestra (crop), poi unroll
-        del wrap-around 360 una sola volta. La pezza ha sempre la dimensione del crop:
-        con `target_size` assente la finestra e la pezza coincidono per costruzione."""
+        """Compone la tela RGBA finale nello spazio equirettangolare originale.
+
+        Ogni regione viene piazzata direttamente con il proprio shift orizzontale
+        (`eq_shift_x` per regioni sferiche, `shift_x` globale per regioni classiche),
+        garantendo coerenza anche in job misti (sferico + fallback classico).
+        """
         h, w = work_img.shape[:2]
         out_dtype = np.float32 if work_img.dtype == np.float32 else np.uint8
         result = np.zeros((h, w, 4), dtype=out_dtype)
         for region, patch in zip(regions, patches):
             x0, y0, x1, y1 = region['ctx'].crop_coords
-            result[y0:y1, x0:x1] = patch
-        if shift_x:
-            result[:] = np.roll(result, -shift_x, axis=1)
+            eq_shift = region.get('eq_shift_x')
+            if eq_shift is not None:
+                self._alpha_over_place(result, patch, y0, y1, x0, x1, int(eq_shift), w, wrap=True)
+            else:
+                self._alpha_over_place(result, patch, y0, y1, x0, x1, int(shift_x), w, wrap=bool(shift_x))
         return result
+
+    @staticmethod
+    def _alpha_over_place(result, patch, y0, y1, x0, x1, shift_x, width, wrap):
+        """Piazza una pezza RGBA nella tela con wrap orizzontale opzionale e fusione alpha-over."""
+        patch = np.asarray(patch)
+        pw = x1 - x0
+        dst_x0 = (x0 - shift_x) % width if wrap else x0
+        if dst_x0 + pw <= width:
+            ImageAIOrchestrator._blend_into(result[y0:y1, dst_x0:dst_x0 + pw], patch)
+        else:
+            first = width - dst_x0
+            ImageAIOrchestrator._blend_into(result[y0:y1, dst_x0:width], patch[:, :first])
+            ImageAIOrchestrator._blend_into(result[y0:y1, 0:pw - first], patch[:, first:])
+
+    @staticmethod
+    def _blend_into(dst, src):
+        """Fusione Porter-Duff source-over per straight alpha: preserva la copia esatta
+        su destinazione vuota e pesa correttamente le sfumature parzialmente trasparenti."""
+        src = np.asarray(src)
+        if src.shape != dst.shape:
+            return
+        is_float = dst.dtype == np.float32
+        if is_float:
+            a_src = src[..., 3].astype(np.float32)
+            a_dst = dst[..., 3].astype(np.float32)
+            rgb_src = src[..., :3].astype(np.float32)
+            rgb_dst = dst[..., :3].astype(np.float32)
+        else:
+            a_src = src[..., 3].astype(np.float32) / 255.0
+            a_dst = dst[..., 3].astype(np.float32) / 255.0
+            rgb_src = src[..., :3].astype(np.float32)
+            rgb_dst = dst[..., :3].astype(np.float32)
+
+        empty = a_dst <= 0.0
+        keep_dst = (~empty) & (a_src <= 0.0)
+        blend = (~empty) & (a_src > 0.0)
+
+        out_rgb = rgb_src.copy()
+        out_rgb[keep_dst] = rgb_dst[keep_dst]
+        out_a = a_dst.copy()
+        out_a[empty] = a_src[empty]
+
+        if np.any(blend):
+            a_s = a_src[blend]
+            a_d = a_dst[blend]
+            w_d = a_d * (1.0 - a_s)
+            a_o = a_s + w_d
+            safe_a = np.maximum(a_o, 1e-6)
+            out_rgb[blend] = (rgb_src[blend] * a_s[..., None] + rgb_dst[blend] * w_d[..., None]) / safe_a[..., None]
+            out_a[blend] = a_o
+
+        if is_float:
+            dst[..., :3] = out_rgb.astype(np.float32)
+            dst[..., 3] = out_a.astype(np.float32)
+        else:
+            dst[..., :3] = np.clip(np.rint(out_rgb), 0, 255).astype(np.uint8)
+            dst[..., 3] = np.clip(np.rint(out_a * 255.0), 0, 255).astype(np.uint8)
 
 
 def _match_exposure(src_arr, out_arr, base_mask):
