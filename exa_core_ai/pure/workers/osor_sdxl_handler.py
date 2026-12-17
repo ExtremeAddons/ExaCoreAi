@@ -214,8 +214,8 @@ class OsorSdxlEngine(BaseAIEngine):
         return (tw, th)
 
     def _mark_cpu_fallback(self, info, timing_key, reporter):
-        """Sticky CPU: al primo OOM a runtime di ORT, ogni stadio successivo del job
-        (encoder/UNet/decoder e, via self._provider, anche le sessioni future) usa la CPU."""
+        """Sticky CPU: on the first ORT runtime OOM every later stage of the job
+        (encoder/UNet/decoder and, via self._provider, any future session) uses the CPU."""
         self._provider = 'CPUExecutionProvider'
         if isinstance(info, dict):
             info['is_cpu_fallback'] = True
@@ -414,8 +414,8 @@ class OsorSdxlEngine(BaseAIEngine):
 
             unet_outs, unet_sess, fb = run_oom_safe(self._unet_path, unet_sess, unet_inputs)
             if fb:
-                # La sessione CPU ricreata sostituisce quella GPU sia in locale (pass successivi)
-                # sia nella cache di job (regioni successive).
+                # The recreated CPU session replaces the GPU one both locally (subsequent
+                # passes) and in the job cache (subsequent regions).
                 self._unet_session_cache = unet_sess
                 self._mark_cpu_fallback(unet_info, 'unet_run', reporter)
             unet_out = unet_outs[0].astype(np.float32)

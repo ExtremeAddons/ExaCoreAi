@@ -67,8 +67,8 @@ class OnnxUpscaler(BaseUpscaler):
         outs, sess_used, fell_back = run_oom_safe(
             self.model_path, session, {inp.name: np.ascontiguousarray(tensor)}, output_names=[out_name])
         if fell_back:
-            # Sticky per il job: i run successivi (altri tile/regioni) e le sessioni future
-            # del modello useranno la CPU senza ritentare la GPU.
+            # Sticky per job: later runs (other tiles/regions) and future sessions of the
+            # model will use the CPU without retrying the GPU.
             self.provider = 'CPUExecutionProvider'
             if session is self._active_session:
                 self._active_session = sess_used

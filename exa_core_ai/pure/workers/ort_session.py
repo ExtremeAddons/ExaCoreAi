@@ -189,23 +189,23 @@ _OOM_MARKERS = ('failed to allocate memory', 'allocation failed', 'bad allocatio
 
 
 def is_oom_error(err):
-    """True se l'eccezione ORT indica esaurimento memoria (tipico: VRAM piena a runtime).
+    """True if the ORT exception signals memory exhaustion (typical: full VRAM at runtime).
 
-    La creazione della sessione GPU puo riuscire anche con VRAM piena (pesoni mmappati,
-    arena iniziale piccola): l'OOM esplode solo al primo run che alloca i buffer intermedi
-    (es. bfc_arena per CUDA/DML). create_ort_session copre solo gli errori di creazione;
-    questo marker identifica gli OOM a runtime, da ritentare su CPU.
+    GPU session creation can succeed even with VRAM full (weights are mmapped and the
+    initial arena is small): the OOM only explodes on the first run that allocates the
+    intermediate buffers (e.g. bfc_arena for CUDA/DML). create_ort_session only covers
+    creation-time errors; this marker identifies runtime OOMs, to be retried on CPU.
     """
     msg = str(err).lower()
     return any(marker in msg for marker in _OOM_MARKERS)
 
 
 def run_oom_safe(model_path, session, feeds, output_names=None):
-    """Esegue session.run(output_names, feeds) con retry-una-tanta su CPU in caso di OOM.
+    """Run session.run(output_names, feeds) with a single CPU retry on OOM.
 
-    Restituisce (outputs, session_used, fell_back): se fell_back e True la vecchia
-    sessione GPU e stata rilasciata e il chiamante DEVE adottare session_used e
-    fissare il provider a 'CPUExecutionProvider' per tutto il job (sticky).
+    Returns (outputs, session_used, fell_back): when fell_back is True the old GPU
+    session has been released and the caller MUST adopt session_used and pin the
+    provider to 'CPUExecutionProvider' for the whole job (sticky).
     """
     try:
         return session.run(output_names, feeds), session, False
