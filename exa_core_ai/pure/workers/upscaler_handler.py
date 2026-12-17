@@ -25,7 +25,7 @@ import sys
 import numpy as np
 
 from image_pipeline.upscaler import BaseUpscaler
-from ort_session import create_ort_session
+from ort_session import create_ort_session, run_oom_safe
 
 
 class OnnxUpscaler(BaseUpscaler):
@@ -64,7 +64,15 @@ class OnnxUpscaler(BaseUpscaler):
         tensor = np.transpose(img_u8.astype(np.float32) / 255.0, (2, 0, 1))[None]
         if 'float16' in str(inp.type).lower():
             tensor = tensor.astype(np.float16)
-        out = session.run([out_name], {inp.name: np.ascontiguousarray(tensor)})[0]
+        outs, sess_used, fell_back = run_oom_safe(
+            self.model_path, session, {inp.name: np.ascontiguousarray(tensor)}, output_names=[out_name])
+        if fell_back:
+            # Sticky per il job: i run successivi (altri tile/regioni) e le sessioni future
+            # del modello useranno la CPU senza ritentare la GPU.
+            self.provider = 'CPUExecutionProvider'
+            if session is self._active_session:
+                self._active_session = sess_used
+        out = outs[0]
 
         out = out[0]  # C, H, W -> H, W, C
         out = np.transpose(out, (1, 2, 0))

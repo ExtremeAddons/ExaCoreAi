@@ -16,6 +16,7 @@
 #   Copyright 2019-2026(C) Andrea Donati
 
 _TREE_DESC = 'create_ort_session: factory unica ONNX Runtime con preload DLL CUDA/cuDNN, opzioni per backend e fallback CPU.'
+import gc
 import os
 import sys
 import time
@@ -182,3 +183,47 @@ def create_ort_session(model_path, provider=None, preferred=None, cache_dir=None
         flush=True,
     )
     return session
+
+
+_OOM_MARKERS = ('failed to allocate memory', 'allocation failed', 'bad allocation', 'bad_alloc', 'out of memory')
+
+
+def is_oom_error(err):
+    """True se l'eccezione ORT indica esaurimento memoria (tipico: VRAM piena a runtime).
+
+    La creazione della sessione GPU puo riuscire anche con VRAM piena (pesoni mmappati,
+    arena iniziale piccola): l'OOM esplode solo al primo run che alloca i buffer intermedi
+    (es. bfc_arena per CUDA/DML). create_ort_session copre solo gli errori di creazione;
+    questo marker identifica gli OOM a runtime, da ritentare su CPU.
+    """
+    msg = str(err).lower()
+    return any(marker in msg for marker in _OOM_MARKERS)
+
+
+def run_oom_safe(model_path, session, feeds, output_names=None):
+    """Esegue session.run(output_names, feeds) con retry-una-tanta su CPU in caso di OOM.
+
+    Restituisce (outputs, session_used, fell_back): se fell_back e True la vecchia
+    sessione GPU e stata rilasciata e il chiamante DEVE adottare session_used e
+    fissare il provider a 'CPUExecutionProvider' per tutto il job (sticky).
+    """
+    try:
+        return session.run(output_names, feeds), session, False
+    except Exception as err:
+        if not is_oom_error(err):
+            raise
+        oom_msg = str(err)
+    print(
+        f'[ExaCoreAi] OOM a runtime su {os.path.basename(model_path)} ({oom_msg}). Fallback CPU per il resto del job.',
+        file=sys.stderr,
+        flush=True,
+    )
+    del session
+    gc.collect()
+    cpu_opts = ort.SessionOptions()
+    cpu_opts.graph_optimization_level = (
+        ort.GraphOptimizationLevel.ORT_ENABLE_BASIC if _is_large_model(model_path)
+        else ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    )
+    cpu_sess = ort.InferenceSession(model_path, sess_options=cpu_opts, providers=['CPUExecutionProvider'])
+    return cpu_sess.run(None, feeds), cpu_sess, True

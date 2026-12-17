@@ -24,7 +24,7 @@ import sys
 import time
 import numpy as np
 from image_pipeline.base_engine import BaseAIEngine
-from ort_session import create_ort_session
+from ort_session import create_ort_session, run_oom_safe
 
 _SAFETENSORS_DTYPES = {
     'F16': np.float16,
@@ -213,6 +213,15 @@ class OsorSdxlEngine(BaseAIEngine):
         th = self._align_64(raw_h, min_side, max_side)
         return (tw, th)
 
+    def _mark_cpu_fallback(self, info, timing_key, reporter):
+        """Sticky CPU: al primo OOM a runtime di ORT, ogni stadio successivo del job
+        (encoder/UNet/decoder e, via self._provider, anche le sessioni future) usa la CPU."""
+        self._provider = 'CPUExecutionProvider'
+        if isinstance(info, dict):
+            info['is_cpu_fallback'] = True
+            info['fallback_reason'] = 'ORT runtime OOM -> CPU (sticky per job)'
+        self._publish_ort_info(reporter, info, timing_key)
+
     @staticmethod
     def _publish_ort_info(reporter, info, timing_key):
         """Pubblica device/provider/fallback del caricamento ORT nel reporter (se presente)."""
@@ -286,7 +295,11 @@ class OsorSdxlEngine(BaseAIEngine):
             reporter.update(phase='inference', stage='vae_enc_run', label='Encoding image (VAE)...')
         _t0 = time.monotonic()
         enc_in = enc_sess.get_inputs()[0]
-        z_lq = enc_sess.run(None, {enc_in.name: _cast_to_ort_input(img_nchw, enc_in)})[0].astype(np.float32)
+        enc_outs, enc_sess, fb = run_oom_safe(
+            self._encoder_path, enc_sess, {enc_in.name: _cast_to_ort_input(img_nchw, enc_in)})
+        if fb:
+            self._mark_cpu_fallback(enc_info, 'vae_enc_load', reporter)
+        z_lq = enc_outs[0].astype(np.float32)
         if reporter is not None:
             reporter.record_timing('vae_enc_run', time.monotonic() - _t0)
         del enc_sess
@@ -325,6 +338,7 @@ class OsorSdxlEngine(BaseAIEngine):
         # riusata tra le inference delle varie regioni; i VAE restano per-stadio)
         if reporter is not None:
             reporter.update(phase='inference', stage='unet_load', label='Loading UNet SDXL...', step=3, total_steps=7)
+        unet_info = None
         if self._unet_session_cache is not None:
             unet_sess = self._unet_session_cache
         else:
@@ -398,7 +412,13 @@ class OsorSdxlEngine(BaseAIEngine):
             sample_in = np.concatenate([z, mask_lat, z_cur], axis=1)
             unet_inputs[in_sample] = _cast_to_ort_input(sample_in, unet_inputs_by_name[in_sample])
 
-            unet_out = unet_sess.run(None, unet_inputs)[0].astype(np.float32)
+            unet_outs, unet_sess, fb = run_oom_safe(self._unet_path, unet_sess, unet_inputs)
+            if fb:
+                # La sessione CPU ricreata sostituisce quella GPU sia in locale (pass successivi)
+                # sia nella cache di job (regioni successive).
+                self._unet_session_cache = unet_sess
+                self._mark_cpu_fallback(unet_info, 'unet_run', reporter)
+            unet_out = unet_outs[0].astype(np.float32)
             eps = unet_out[:, :4, :, :]
 
             # Denoise one-step: pred_original_sample = (z - sqrt(1-alpha_prod) * eps) / sqrt(alpha_prod).
@@ -458,7 +478,11 @@ class OsorSdxlEngine(BaseAIEngine):
             reporter.update(phase='inference', stage='vae_dec_run', label='Decoding patch (VAE)...', step=6, total_steps=7)
         _t0 = time.monotonic()
         dec_in = dec_sess.get_inputs()[0]
-        img_out = dec_sess.run(None, {dec_in.name: _cast_to_ort_input(z_out, dec_in)})[0].astype(np.float32)
+        dec_outs, dec_sess, fb = run_oom_safe(
+            self._decoder_path, dec_sess, {dec_in.name: _cast_to_ort_input(z_out, dec_in)})
+        if fb:
+            self._mark_cpu_fallback(dec_info, 'vae_dec_load', reporter)
+        img_out = dec_outs[0].astype(np.float32)
         if reporter is not None:
             reporter.record_timing('vae_dec_run', time.monotonic() - _t0)
         del dec_sess
