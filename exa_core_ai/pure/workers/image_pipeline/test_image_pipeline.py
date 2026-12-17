@@ -645,7 +645,7 @@ def test_exr_codec_placed_patch_wrap_x():
 
 def test_worker_finish_step_float32_returns_exr_shm():
     """finish_step(return_cropped=True) su float32 HDR: exr_shm non nullo, patch_shm None,
-    uv_bounds valido e i byte SHM decodificano un EXR della dimensione della tela piena."""
+    uv_bounds valido e i byte SHM decodificano un EXR patch-only (dimensione = regione inpaintata)."""
     import multiprocessing.shared_memory as shm_mod
     from pipeline_worker import ImagePipelineWorker, _normalized_uv_bounds
     from shm_utils import read_shm_array
@@ -678,18 +678,20 @@ def test_worker_finish_step_float32_returns_exr_shm():
 
     placement = result['placement']
     full_h, full_w = int(placement['full_shape'][0]), int(placement['full_shape'][1])
-    assert tuple(result['shape']) == (full_h, full_w, 4)
+    x0, y0, x1, y1 = (int(v) for v in placement['crop_coords'])
+    assert tuple(result['shape']) == (y1 - y0, x1 - x0, 4), (
+        f"shape attesa = finestra crop, ricevuta {tuple(result['shape'])}")
     assert tuple(result['uv_bounds']) == _normalized_uv_bounds(placement)
 
     raw_u8 = read_shm_array(result['exr_shm'])
     decoded = ExrCodec.decode_bytes(raw_u8.tobytes())
-    assert decoded.shape == (full_h, full_w, 4), f"EXR decodificato con shape {decoded.shape}"
+    assert decoded.shape == (y1 - y0, x1 - x0, 4), f"EXR decodificato con shape {decoded.shape}"
     assert np.isfinite(decoded).all(), "valori non finiti nell'EXR decodificato"
     assert decoded.max() > 1.0, "valore HDR perso nella codifica EXR"
 
     # Cleanup lato creatore (in produzione: Blender SharedMemoryTransfer.read_and_release)
     shm_mod.SharedMemory(name=result['exr_shm']['name']).unlink()
-    print("[OK] Worker finish_step(float32): exr_shm + EXR tela piena valido")
+    print("[OK] Worker finish_step(float32): exr_shm + EXR patch-only valido")
 
 
 def test_cropper_rectangular_wide_mask():

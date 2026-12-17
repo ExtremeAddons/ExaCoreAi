@@ -264,14 +264,18 @@ class ImagePipelineWorker:
                         'shape': (0, 0, 4), 'placement': None, 'uv_bounds': None}
             uv_bounds = _normalized_uv_bounds(placement)
             patch_dtype_str = "float32" if patch_rgba.dtype == np.float32 else "uint8"
+            patch_h, patch_w = int(patch_rgba.shape[0]), int(patch_rgba.shape[1])
             if patch_dtype_str == "float32":
-                exr_bytes = ExrCodec.encode_placed_patch_bytes(patch_rgba, placement, compression='ZIP', half_float=True)
+                # EXR patch-only (dimensione = regione inpaintata): il datablock risultato
+                # e' la sola pezza; il posizionamento sulla sfera 360° è compito del
+                # remap UV nel layer (uv_bounds/placement restano nel payload).
+                exr_bytes = ExrCodec.encode_bytes(patch_rgba, compression='ZIP', half_float=True)
                 exr_shm = write_shm_array(np.frombuffer(exr_bytes, dtype=np.uint8))
                 del exr_bytes, patch_rgba
                 gc.collect()
                 return {'patch_shm': None, 'exr_shm': exr_shm,
                         'dtype': 'float32',
-                        'shape': (int(placement['full_shape'][0]), int(placement['full_shape'][1]), 4),
+                        'shape': (int(patch_h), int(patch_w), 4),
                         'placement': placement, 'uv_bounds': uv_bounds}
             shm_info = write_shm_array(patch_rgba)
             return {'patch_shm': shm_info, 'exr_shm': None, 'dtype': patch_dtype_str,
