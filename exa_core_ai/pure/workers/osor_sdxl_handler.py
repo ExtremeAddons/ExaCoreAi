@@ -146,6 +146,9 @@ class OsorSdxlEngine(BaseAIEngine):
 
         # Mappa alpha predetta dall'ultima inferenza (OSOR Phase II), None se assente
         self.last_pred_alpha = None
+        # Seed effettivamente usato dall'ultima inference (deterministico per il rebuild),
+        # None finché infer() non ha risolto/generato il seed del job corrente.
+        self.last_used_seed = None
         # Sessione UNet tenuta in vita tra le inference di uno stesso job multi-regione
         # (così il modello grande è caricato 1 volta sola); azzerata da release_models().
         self._unet_session_cache = None
@@ -237,6 +240,7 @@ class OsorSdxlEngine(BaseAIEngine):
         from PIL import Image
 
         self.last_pred_alpha = None
+        self.last_used_seed = None
         reporter = kwargs.get('reporter')
 
         # Parametri manuali (override provvisorio): risolti in variabili LOCALI,
@@ -324,10 +328,14 @@ class OsorSdxlEngine(BaseAIEngine):
         # OSOR multi-pass: a ogni passaggio l'UNet riceve il latente NOISY
         # z = add_noise(z_cur, noise, t=model_t); il terzo canale è z_cur (pulito).
         if isinstance(seed_opt, int) and seed_opt > 0:
-            rng = np.random.default_rng(seed_opt)
+            used_seed = seed_opt
         else:
-            cfg_seed = self.config.get('seed')
-            rng = np.random.default_rng(int(cfg_seed)) if isinstance(cfg_seed, int) else None
+            # Seed esplicito e riproducibile: generato qui e pubblicato su
+            # self.last_used_seed perché il chiamante lo registri nel job
+            # (riuso deterministico per il rebuild a risoluzione diversa).
+            used_seed = int(np.random.default_rng().integers(1, 2147483647))
+        self.last_used_seed = used_seed
+        rng = np.random.default_rng(used_seed)
 
         z_orig = z_lq
         z_cur = z_lq
@@ -456,7 +464,7 @@ class OsorSdxlEngine(BaseAIEngine):
                 a_out = a_all[~inside]
                 alpha_stats = (f" alpha_in(min={a_in.min():.3f} mean={a_in.mean():.3f} max={a_in.max():.3f}) "
                                f"alpha_out(mean={float(a_out.mean()):.3f})")
-        seed_desc = 'random' if rng is None else str(seed_opt)
+        seed_desc = str(used_seed)
         print(
             f"[OSOR] {w}x{h} t={timestep_val} passes={passes} seed={seed_desc} "
             f"mask_cond={mask_cond_mode} alpha={alpha_mode} mask_resize={mask_resize} "

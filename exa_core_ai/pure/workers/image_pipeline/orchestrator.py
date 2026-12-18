@@ -314,6 +314,11 @@ class ImageAIOrchestrator:
             pa = getattr(self.engine, 'last_pred_alpha', None)
             region['pred_alpha'] = np.array(pa, dtype=np.float32) if pa is not None else None
 
+        # Seed realmente usato dall'engine: viene propagato nel job state e dalla
+        # pipeline_worker nel risultato, così il chiamante può rigenerare lo stesso
+        # inpainting (es. rebuild a risoluzione diversa) con lo stesso seed.
+        state['used_seed'] = int(getattr(self.engine, 'last_used_seed', 0) or 0)
+
         self.engine.release_models()
         return state
 

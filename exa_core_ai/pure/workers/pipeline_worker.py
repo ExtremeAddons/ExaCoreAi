@@ -242,6 +242,9 @@ class ImagePipelineWorker:
         if self._job_state is None:
             raise ValueError("finish_step senza prepare_step: nessun job in corso.")
         src_dtype = self._job_state.get('src_dtype', np.uint8)
+        # Catturato prima del reset dello stato: il seed usato dall'engine viaggia
+        # nel risultato (ramo return_cropped) per il rebuild deterministico.
+        used_seed = int(self._job_state.get('used_seed', 0) or 0)
         self.reporter.update(phase='finishing', stage='post', label='Post processing & feather...',
                              step=self._total_steps(), total_steps=self._total_steps())
         t0 = time.monotonic()
@@ -261,7 +264,8 @@ class ImagePipelineWorker:
             if patch_rgba is None:
                 return {'patch_shm': None, 'exr_shm': None,
                         'dtype': "float32" if src_dtype == np.float32 else "uint8",
-                        'shape': (0, 0, 4), 'placement': None, 'uv_bounds': None}
+                        'shape': (0, 0, 4), 'placement': None, 'uv_bounds': None,
+                        'used_seed': used_seed}
             uv_bounds = _normalized_uv_bounds(placement)
             patch_dtype_str = "float32" if patch_rgba.dtype == np.float32 else "uint8"
             patch_h, patch_w = int(patch_rgba.shape[0]), int(patch_rgba.shape[1])
@@ -276,11 +280,12 @@ class ImagePipelineWorker:
                 return {'patch_shm': None, 'exr_shm': exr_shm,
                         'dtype': 'float32',
                         'shape': (int(patch_h), int(patch_w), 4),
-                        'placement': placement, 'uv_bounds': uv_bounds}
+                        'placement': placement, 'uv_bounds': uv_bounds,
+                        'used_seed': used_seed}
             shm_info = write_shm_array(patch_rgba)
             return {'patch_shm': shm_info, 'exr_shm': None, 'dtype': patch_dtype_str,
                     'shape': tuple(patch_rgba.shape), 'placement': placement,
-                    'uv_bounds': uv_bounds}
+                    'uv_bounds': uv_bounds, 'used_seed': used_seed}
 
         result_dtype_str = "float32" if result.dtype == np.float32 else "uint8"
         return result.tobytes(), result_dtype_str, tuple(result.shape)
