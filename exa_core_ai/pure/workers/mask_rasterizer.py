@@ -15,9 +15,25 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
-_TREE_DESC = "MaskRasterizer: rasterizza i poligoni del lazo in maschera grigia uint8 (PIL, wrap-around equirettangolare)."
+_TREE_DESC = "MaskRasterizer: rasterizza i poligoni del lazo in maschera grigia uint8 (PIL, wrap-around equirettangolare, fori sottrattivi)."
 
 from PIL import Image, ImageDraw, ImageFilter
+
+
+def _wrap_copies(polygon, width):
+    """Copie shiftate ±width di un poligono a cavallo del seam equirettangolare.
+
+    Restituisce la lista (vuota se il poligono non tocca i bordi verticali) delle
+    traslazioni da aggiungere al raster quando `wrap_around` è attivo.
+    """
+    xs = [x for x, y in polygon]
+    copies = []
+    margin = max(1, int(width * 0.05))
+    if min(xs) < margin:
+        copies.append([(x + width, y) for x, y in polygon])
+    if max(xs) > width - margin:
+        copies.append([(x - width, y) for x, y in polygon])
+    return copies
 
 
 class MaskRasterizer:
@@ -29,7 +45,7 @@ class MaskRasterizer:
     attraversa il seam equirettangolare (coordinate RAW, senza modulo).
     """
 
-    def rasterize(self, polygons, width, height, wrap_around=False, blur=0, expand=0):
+    def rasterize(self, polygons, width, height, wrap_around=False, blur=0, expand=0, holes=None):
         """Disegna i poligoni su una maschera nera e restituisce i byte grezzi.
 
         Args:
@@ -44,6 +60,13 @@ class MaskRasterizer:
                 0 = nessun blur.
             expand (int): dilatazione (>0) o erosione (<0) della maschera in
                 pixel; 0 = nessuna modifica.
+            holes (list | None): contratto IPC (pickled) — lista PIATTA di
+                poligoni-foro ``list[list[tuple[int, int]]] | None``, ognuno
+                con almeno 3 vertici in coordinate pixel (flip Y già fatto).
+                Ogni foro è disegnato con ``fill=0`` (sottrazione) sulla stessa
+                maschera, con la stessa logica di wrap-around dei poligoni
+                additivi; applicato PRIMA di ``expand``/``blur``.
+                None (default) = nessun foro (retrocompatibilità).
 
         Returns:
             bytes: maschera grigia uint8 (W x H), 255 = area da inpaintare.
@@ -62,15 +85,23 @@ class MaskRasterizer:
             # se il poligono tocca un bordo verticale, disegna anche la copia
             # shiftata sull'altro lato (PIL clippa automaticamente fuori dai bordi)
             if wrap_around:
-                xs = [x for x, y in polygon]
-                margin = max(1, int(width * 0.05))
-                if min(xs) < margin:
-                    all_polygons.append([(x + width, y) for x, y in polygon])
-                if max(xs) > width - margin:
-                    all_polygons.append([(x - width, y) for x, y in polygon])
+                all_polygons.extend(_wrap_copies(polygon, width))
 
         for polygon in all_polygons:
             draw.polygon(polygon, fill=255)
+
+        # Fori interni (sottrazione): stessa logica di wrap-around dei poligoni
+        # additivi, disegnati con fill=0 sulla stessa immagine.
+        if holes:
+            hole_fill = []
+            for hole in holes:
+                if not hole or len(hole) < 3:
+                    continue
+                hole_fill.append(hole)
+                if wrap_around:
+                    hole_fill.extend(_wrap_copies(hole, width))
+            for hole in hole_fill:
+                draw.polygon(hole, fill=0)
 
         # Dilatazione/erosione morfologica della maschera (MaxFilter = dilata,
         # MinFilter = erode). Kernel di lato 2*|expand|+1 ≈ spostamento di |expand| px.
