@@ -62,6 +62,14 @@
         }
       }
     },
+    "sam2.1-onnx": {
+      "Universal": {
+        "Universal": {
+          "url": "https://github.com/ExtremeAddons/ExaCoreAi/releases/download/v1.0.0/sam2.1-onnx.tar",
+          "sha256": "fdc02aaa4a3eb933424ce00f3b9faf3053ddaca162424f404c57d1428272b6cc"
+        }
+      }
+    },
     "osor_sdxl_inpaint_onnx": {
       "Universal": {
         "Universal": {
