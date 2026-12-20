@@ -262,10 +262,12 @@ class Sam2Worker:
         }
         # Annotazioni temporanee per _pick_default_index (rimosse prima del return finale).
         cand['area_frac'] = area / float(grid_w * grid_h)
-        cand['border_touches'] = int(
-            bool(comp[0, :].any()) + bool(comp[-1, :].any())
-            + bool(comp[:, 0].any()) + bool(comp[:, -1].any())
-        )
+        top_t = bool(comp[0, :].any())
+        bot_t = bool(comp[-1, :].any())
+        left_t = bool(comp[:, 0].any())
+        right_t = bool(comp[:, -1].any())
+        cand['border_touches'] = int(top_t + bot_t + left_t + right_t)
+        cand['_border_sides'] = (top_t, bot_t, left_t, right_t)
         return cand
 
     def _candidate_with_score(self, mask_bool, mask_logits, score, points_uv_local, labels, u_shift,
@@ -382,8 +384,8 @@ class Sam2Worker:
         else:
             pts_unwrapped = list(pts)
 
-        outcome = self._predict_points_view(
-            pts_unwrapped, labs, view_uv, h_src, w_src,
+        outcome = self._predict_points_tight_first(
+            pts_unwrapped, labs, h_src, w_src,
             dilate_px, min_verts, target_max_verts, hard_max_verts,
         )
         if outcome is None:
@@ -408,6 +410,7 @@ class Sam2Worker:
                 cand['polygon_uv'] = [(u + tile_shift, v) for u, v in cand['polygon_uv']]
             cand.pop('area_frac', None)
             cand.pop('border_touches', None)
+            cand.pop('_border_sides', None)
 
         return {
             'candidates': candidates,
@@ -419,16 +422,24 @@ class Sam2Worker:
     # ------------------------------------------------------------- ramo vista 1:1
 
     @staticmethod
-    def _points_fit_crop(pts_unwrapped, ox, oy, side, w_src, h_src, margin=0.02):
+    def _points_fit_crop(pts_unwrapped, ox, oy, side, w_src, h_src, margin=0.02, wrap_x=False):
         """True se tutti i punti cadono dentro il crop con almeno `margin` di margine relativo."""
-        lo = float(margin) * side
-        hi = (1.0 - float(margin)) * side
+        pad = float(margin) * side
+        top_pad = 0.0 if oy <= 0.0 else pad
+        bot_pad = 0.0 if (oy + side) >= h_src else pad
+        left_pad = pad if wrap_x else (0.0 if ox <= 0.0 else pad)
+        right_pad = pad if wrap_x else (0.0 if (ox + side) >= w_src else pad)
         for u, v in pts_unwrapped:
             px = float(u) * w_src
             py = (1.0 - float(v)) * h_src
-            if not ox + lo <= px <= ox + hi:
-                return False
-            if not oy + lo <= py <= oy + hi:
+            if wrap_x:
+                rel_x = (px - ox) % float(w_src)
+                if not (left_pad <= rel_x <= side - right_pad):
+                    return False
+            else:
+                if not (ox + left_pad <= px <= ox + side - right_pad):
+                    return False
+            if not (oy + top_pad <= py <= oy + side - bot_pad):
                 return False
         return True
 
@@ -466,65 +477,47 @@ class Sam2Worker:
             out.append((px / float(w_src), 1.0 - py / float(h_src)))
         return out
 
-    def _predict_points_view(self, pts_unwrapped, labs, view_uv, h_src, w_src,
+    @staticmethod
+    def _touches_internal_border(cand, ox, oy, side, w_src, h_src, wrap_x):
+        """True se la maschera tocca un bordo del crop che NON coincide col bordo fisico dell'immagine."""
+        top_t, bot_t, left_t, right_t = cand.get('_border_sides', (False, False, False, False))
+        if top_t and oy > 0.0:
+            return True
+        if bot_t and (oy + side) < h_src:
+            return True
+        if left_t and (wrap_x or ox > 0.0):
+            return True
+        if right_t and (wrap_x or (ox + side) < w_src):
+            return True
+        return False
+
+    def _predict_crop_square(self, pts_unwrapped, labs, side, h_src, w_src,
                              dilate_px, min_verts, target_max_verts, hard_max_verts):
-        """Ramo crop 1:1 guidato dall'inquadratura utente (view_uv); None se non attivo."""
-        if view_uv is None or self._is_cpu_fallback or h_src <= 0 or w_src <= 0:
-            return None
-        try:
-            u_min, v_min, u_max, v_max = (float(x) for x in view_uv)
-        except (TypeError, ValueError):
-            return None
-        if not (u_max > u_min and v_max > v_min):
-            return None
+        """Esegue encode+decode su un crop quadrato 1:1 di lato `side` centrato sui punti."""
+        pxs = [float(u) * w_src for (u, _) in pts_unwrapped]
+        pys = [(1.0 - float(v)) * h_src for (_, v) in pts_unwrapped]
+        cx = (min(pxs) + max(pxs)) * 0.5
+        cy = (min(pys) + max(pys)) * 0.5
 
-        vis_w_px = (u_max - u_min) * w_src
-        vis_h_px = (v_max - v_min) * h_src
-        short_side = min(h_src, w_src)
-        if short_side < 320 or max(vis_w_px, vis_h_px) * 1.15 > short_side:
-            return None
-
-        side = int(round(max(vis_w_px, vis_h_px) * 1.25))
-        side = max(min(side, short_side), min(320, h_src))
-
-        # Centro della vista in pixel sorgente (spazio srotolato rispetto al primo punto).
-        cx_view = ((u_min + u_max) * 0.5) * w_src
-        cy_view = (1.0 - (v_min + v_max) * 0.5) * h_src
-        cx0 = cx_view - side * 0.5
+        cx0 = cx - side * 0.5
         if not self._wrap_x:
             cx0 = min(max(cx0, 0.0), float(w_src - side))
-        cy0 = min(max(cy_view - side * 0.5, 0.0), float(h_src - side))
+        cy0 = min(max(cy - side * 0.5, 0.0), float(h_src - side))
 
-        # Click singolo: margine cache più largo per non tagliare oggetti nuovi vicini al bordo.
+        if not self._points_fit_crop(pts_unwrapped, cx0, cy0, side, w_src, h_src, wrap_x=self._wrap_x):
+            return None
+
         cache = self._view_cache
         cache_margin = 0.15 if len(pts_unwrapped) == 1 else 0.02
         if (cache is not None
-                and 0.75 * cache['side'] <= side <= 1.35 * cache['side']
+                and 0.85 * cache['side'] <= side <= 1.15 * cache['side']
                 and self._points_fit_crop(
-                    pts_unwrapped, cache['ox'], cache['oy'], cache['side'], w_src, h_src, margin=cache_margin
+                    pts_unwrapped, cache['ox'], cache['oy'], cache['side'],
+                    w_src, h_src, margin=cache_margin, wrap_x=self._wrap_x
                 )):
             embeddings = cache['embeddings']
             ox, oy, side = cache['ox'], cache['oy'], cache['side']
         else:
-            if not self._points_fit_crop(pts_unwrapped, cx0, cy0, side, w_src, h_src):
-                # Espande side per coprire punti + vista con almeno 2% di margine.
-                pxs = [float(u) * w_src for (u, v) in pts_unwrapped]
-                pys = [(1.0 - float(v)) * h_src for (u, v) in pts_unwrapped]
-                x_lo = min(min(pxs), u_min * w_src)
-                x_hi = max(max(pxs), u_max * w_src)
-                y_lo = min(min(pys), (1.0 - v_max) * h_src)
-                y_hi = max(max(pys), (1.0 - v_min) * h_src)
-                side2 = int(math.ceil(max(x_hi - x_lo, y_hi - y_lo) / 0.96))
-                if side2 > short_side:
-                    return None  # ricaduta sul ramo globale
-                side = max(side2, min(320, h_src))
-                cx0 = (x_lo + x_hi) * 0.5 - side * 0.5
-                if not self._wrap_x:
-                    cx0 = min(max(cx0, 0.0), float(w_src - side))
-                cy0 = min(max((y_lo + y_hi) * 0.5 - side * 0.5, 0.0), float(h_src - side))
-                if not self._points_fit_crop(pts_unwrapped, cx0, cy0, side, w_src, h_src):
-                    return None
-
             crop, ox, oy = self._extract_view_crop(cx0, cy0, side, w_src, h_src)
             from PIL import Image
             compact = np.asarray(
@@ -547,6 +540,7 @@ class Sam2Worker:
                 self._is_cpu_fallback = True
                 self._encoder_sess = None
                 del sess_used
+                return None
             else:
                 self._encoder_sess = sess_used
             embeddings = [np.ascontiguousarray(o.astype(np.float32)) for o in outs]
@@ -554,11 +548,13 @@ class Sam2Worker:
             gc.collect()
             self._view_cache = {'side': side, 'ox': ox, 'oy': oy, 'embeddings': embeddings}
 
-        # Punti locali nel crop (0..1) a partire dalle coordinate srotolate.
-        pts_local = [
-            ((float(u) * w_src - ox) / float(side), 1.0 - ((1.0 - float(v)) * h_src - oy) / float(side))
-            for (u, v) in pts_unwrapped
-        ]
+        pts_local = []
+        for (u, v) in pts_unwrapped:
+            px = float(u) * w_src
+            py = (1.0 - float(v)) * h_src
+            rel_x = ((px - ox) % float(w_src)) if self._wrap_x else (px - ox)
+            pts_local.append((rel_x / float(side), 1.0 - (py - oy) / float(side)))
+
         mask_bools, mask_logits, iou_scores, _obj = self._decode_with_embeddings(
             embeddings, pts_local, labs
         )
@@ -572,11 +568,62 @@ class Sam2Worker:
                 dilate_px, min_verts, target_max_verts, hard_max_verts,
             )
             if cand is not None:
-                # Rimappa il poligono locale (crop) in UV globali.
                 cand['polygon_uv'] = self._remap_crop_uv(cand['polygon_uv'], ox, oy, side, w_src, h_src)
                 candidates.append(cand)
 
-        return {'candidates': candidates, 'grid_w': grid_w, 'grid_h': grid_h}
+        if not candidates:
+            return None
+        return {
+            'candidates': candidates,
+            'grid_w': grid_w,
+            'grid_h': grid_h,
+            'ox': ox,
+            'oy': oy,
+            'side': side,
+        }
+
+    def _predict_points_tight_first(self, pts_unwrapped, labs, h_src, w_src,
+                                    dilate_px, min_verts, target_max_verts, hard_max_verts):
+        """Zoom massimo virtuale indipendente da view_uv: prova 320px -> 640px -> None (globale)."""
+        if self._is_cpu_fallback or h_src <= 0 or w_src <= 0:
+            return None
+        short_side = min(h_src, w_src)
+        long_side = max(h_src, w_src)
+        if short_side < 320:
+            return None
+
+        # Minimo lato per contenere tutti i punti se multipunto.
+        pxs = [float(u) * w_src for (u, _) in pts_unwrapped]
+        pys = [(1.0 - float(v)) * h_src for (_, v) in pts_unwrapped]
+        min_span = int(math.ceil(max(max(pxs) - min(pxs), max(pys) - min(pys)) / 0.85))
+
+        # Livelli progressivi 1:1: 320px (zoom massimo) -> 640px (oggetti grandi).
+        sides = []
+        for target in (320, 640):
+            s = min(max(target, min_span), short_side)
+            if s < int(0.85 * long_side) and s not in sides:
+                sides.append(s)
+
+        for side in sides:
+            res = self._predict_crop_square(
+                pts_unwrapped, labs, side, h_src, w_src,
+                dilate_px, min_verts, target_max_verts, hard_max_verts,
+            )
+            if res is None:
+                if self._is_cpu_fallback:
+                    return None
+                continue
+            cands = res['candidates']
+            scores = [c['score'] for c in cands]
+            best = cands[self._pick_default_index(cands, scores)]
+            # Se l'oggetto sta interamente nel crop senza essere tagliato dai bordi interni: perfetto!
+            if not self._touches_internal_border(
+                best, res['ox'], res['oy'], res['side'], w_src, h_src, self._wrap_x
+            ):
+                return {'candidates': cands, 'grid_w': res['grid_w'], 'grid_h': res['grid_h']}
+
+        # Oggetto più grande di 640px (es. cielo, terreno, edificio): ricade sul globale.
+        return None
 
     # -------------------------------------------------------------- ramo globale
 
