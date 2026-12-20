@@ -15,16 +15,16 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
-_TREE_DESC = 'mask_ops: distance transform, dilatazione e alpha feather esterna in puro NumPy (zero dipendenze cv2/scipy).'
+_TREE_DESC = 'mask_ops: distance transform (cv2), dilatazione e alpha feather esterna; componenti connesse in puro NumPy.'
+import cv2
 import numpy as np
 
 
 def distance_transform_outward(mask_bool: np.ndarray) -> np.ndarray:
-    """Calcola la distanza euclidea approssimata (Chamfer 1 / sqrt(2)) verso l'esterno della maschera.
+    """Calcola la distanza euclidea (L2, cv2) verso l'esterno della maschera.
 
     Restituisce un array float32 con 0.0 dentro mask_bool e distanza in pixel fuori.
-    Usa cv2 o scipy se disponibili, altrimenti fallback Chamfer vettorizzato in puro NumPy
-    (continuo e privo di scalini).
+    cv2 è una dipendenza dichiarata del runtime isolato ExaCoreAi (service_config.json).
     """
     mask_bool = np.asarray(mask_bool, dtype=bool)
     if mask_bool.ndim == 3:
@@ -34,59 +34,9 @@ def distance_transform_outward(mask_bool: np.ndarray) -> np.ndarray:
     if np.all(mask_bool):
         return np.zeros(mask_bool.shape, dtype=np.float32)
 
-    try:
-        import cv2
-        return cv2.distanceTransform((~mask_bool).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
-    except ImportError:
-        pass
-    try:
-        import scipy.ndimage as ndi
-        return ndi.distance_transform_edt(~mask_bool).astype(np.float32)
-    except ImportError:
-        pass
+    return cv2.distanceTransform((~mask_bool).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
 
-    h, w = mask_bool.shape
-    inf_val = float(h + w)
-    dist = np.where(mask_bool, 0.0, inf_val).astype(np.float32)
-    diag = np.float32(1.41421356)
-    one = np.float32(1.0)
 
-    # Passata 1: alto -> basso (verticale + diagonali)
-    for y in range(1, h):
-        prev = dist[y - 1]
-        cur = dist[y]
-        np.minimum(cur, prev + one, out=cur)
-        if w > 1:
-            np.minimum(cur[1:], prev[:-1] + diag, out=cur[1:])
-            np.minimum(cur[:-1], prev[1:] + diag, out=cur[:-1])
-
-    # Passata 2: basso -> alto (verticale + diagonali)
-    for y in range(h - 2, -1, -1):
-        nxt = dist[y + 1]
-        cur = dist[y]
-        np.minimum(cur, nxt + one, out=cur)
-        if w > 1:
-            np.minimum(cur[1:], nxt[:-1] + diag, out=cur[1:])
-            np.minimum(cur[:-1], nxt[1:] + diag, out=cur[:-1])
-
-    # Passata 3 & 4: sinistra -> destra e destra -> sinistra su vista trasposta contigua
-    dist_t = np.ascontiguousarray(dist.T)
-    for x in range(1, w):
-        prev = dist_t[x - 1]
-        cur = dist_t[x]
-        np.minimum(cur, prev + one, out=cur)
-        if h > 1:
-            np.minimum(cur[1:], prev[:-1] + diag, out=cur[1:])
-            np.minimum(cur[:-1], prev[1:] + diag, out=cur[:-1])
-    for x in range(w - 2, -1, -1):
-        nxt = dist_t[x + 1]
-        cur = dist_t[x]
-        np.minimum(cur, nxt + one, out=cur)
-        if h > 1:
-            np.minimum(cur[1:], nxt[:-1] + diag, out=cur[1:])
-            np.minimum(cur[:-1], nxt[1:] + diag, out=cur[:-1])
-
-    return np.ascontiguousarray(dist_t.T)
 
 
 def dilate_mask_u8(mask_u8: np.ndarray, radius_px: int) -> np.ndarray:

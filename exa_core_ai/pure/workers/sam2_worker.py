@@ -1,0 +1,647 @@
+#   #
+#    This program is free software; you can redistribute it and/or
+#    modify it under the terms of the GNU General Public License
+#    as published by the Free Software Foundation; either version
+#    of the License, or (at your option) any later version.
+#   #
+#    This program is distributed in the hope that it will be useful,
+#    but WITHOUT ANY WARRANTY; without even the implied warranty of
+#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#    GNU General Public License for more details.
+#   #
+#    You should have received a copy of the GNU General Public License
+#    along with this program; if not, write to the Free Software Foundation,
+#    Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+#   #
+#    Copyright 2019-2026(C) Andrea Donati
+
+_TREE_DESC = ('Sam2Worker: segmentazione interattiva SAM 2.1 ONNX nel runtime isolato (encoder FP16 '
+              'in cache GPU, decoder precaricato, fallback OOM CPU sticky, cucitura 360 gradi lazy, '
+              'crop di vista 1:1 guidato da view_uv, multipunto positivo/negativo). '
+              'Zero bpy: solo numpy + onnxruntime.')
+
+import gc
+import math
+import os
+import time
+
+import numpy as np
+
+from ort_session import create_ort_session, run_oom_safe
+from shm_utils import read_shm_array
+from sam2_geometry import (
+    LOGIT_THRESHOLD,
+    prepare_sam2_rgb_u8,
+    preprocess_encoder_input,
+    extract_clicked_components,
+    trace_outer_contour,
+    trace_subpixel_contour,
+    simplify_closed_polygon,
+    mask_px_to_uv_polygon,
+)
+
+_ORT_TYPE_TO_NP = {
+    'tensor(float16)': np.float16,
+    'tensor(float)': np.float32,
+    'tensor(double)': np.float64,
+    'tensor(int64)': np.int64,
+    'tensor(int32)': np.int32,
+}
+
+
+def _cast_to_ort_input(arr, ort_input):
+    """Adatta dtype e continuità dell'array al contratto ONNX dichiarato dall'input."""
+    target_dtype = _ORT_TYPE_TO_NP.get(ort_input.type, np.float32)
+    return np.ascontiguousarray(np.asarray(arr).astype(target_dtype))
+
+
+class Sam2Worker:
+    """Segmentazione interattiva SAM 2.1: encode immagine una volta, decode per click.
+
+    Contratto ONNX verificato (Step 1):
+      encoder  pixel_values [1,3,1024,1024] float -> image_embeddings.0/1/2
+      decoder  input_points [1,1,n,2] float, input_labels [1,1,n] int64,
+               input_boxes [1,0,4] float (vuoto per click singolo),
+               image_embeddings.0/1/2 -> iou_scores, pred_masks [1,1,3,H,W], object_score_logits
+    """
+
+    GRID = 256          # griglia di output del decoder
+    MIN_AREA_PX = 16    # maschera degenere sotto questa area
+    MAX_AREA_FRAC = 0.85  # maschera degenere sopra questa frazione della griglia (se esistono alternative)
+    DEDUP_IOU = 0.95    # scala quasi identiche da deduplicare
+
+    def __init__(self, model_dir, provider=None):
+        self.model_dir = model_dir if os.path.isdir(model_dir) else os.path.dirname(model_dir)
+        encoder_pref = os.path.join(self.model_dir, 'vision_encoder_fp16.onnx')
+        encoder_fallback = os.path.join(self.model_dir, 'vision_encoder.onnx')
+        self._encoder_path = encoder_pref if os.path.isfile(encoder_pref) else encoder_fallback
+        self._decoder_path = os.path.join(self.model_dir, 'prompt_encoder_mask_decoder.onnx')
+        if not os.path.isfile(self._encoder_path):
+            raise FileNotFoundError(f'Modello encoder SAM 2.1 assente: {self._encoder_path}')
+        if not os.path.isfile(self._decoder_path):
+            raise FileNotFoundError(f'Modello decoder SAM 2.1 assente: {self._decoder_path}')
+
+        self._provider = provider
+        self._cache_dir = os.path.join(self.model_dir, '.ort_cache')
+        # Nessuna sessione nel costruttore: caricamento dentro encode_image.
+        self._encoder_sess = None
+        self._is_cpu_fallback = False
+        self._view_cache = None
+        self._rgb_u8 = None
+        self._embeddings = None
+        self._embeddings_rolled = None
+        self._decoder_sess = None
+        self._wrap_x = False
+
+    # ------------------------------------------------------------------ encode
+
+    def encode_image(self, image_shm=None, image_bytes=b'', shape=None, image_dtype='uint8', wrap_x=False):
+        """Carica l'immagine (SHM o byte), la prepara per l'encoder e salva gli embedding.
+
+        La sessione encoder resta in cache su GPU (riusata dai crop di vista e dalla
+        cucitura 360 gradi) ed è rilasciata subito solo in fallback CPU; il decoder
+        viene precaricato così il primo click è istantaneo.
+        """
+        t0 = time.monotonic()
+        if image_shm:
+            image_arr = read_shm_array(image_shm)
+        else:
+            buf = np.frombuffer(bytes(image_bytes), dtype=np.dtype(image_dtype))
+            image_arr = buf.reshape(tuple(shape)) if shape else buf
+
+        self._rgb_u8 = prepare_sam2_rgb_u8(image_arr)
+        # Copia compatta 1024x1024 (~3 MB) per l'eventuale cucitura 360 gradi.
+        from PIL import Image
+        compact = np.asarray(
+            Image.fromarray(self._rgb_u8, 'RGB').resize((1024, 1024), Image.BILINEAR),
+            dtype=np.uint8,
+        )
+        del image_arr
+        gc.collect()
+
+        enc_info = {}
+        enc_sess = create_ort_session(
+            self._encoder_path, provider=self._provider, cache_dir=self._cache_dir, info_out=enc_info
+        )
+        feeds = {'pixel_values': preprocess_encoder_input(compact)}
+        del compact
+        outs, sess_used, fell_back = run_oom_safe(self._encoder_path, enc_sess, feeds)
+        self._is_cpu_fallback = bool(enc_info.get('is_cpu_fallback')) or bool(fell_back)
+        if fell_back:
+            self._provider = 'CPUExecutionProvider'  # sticky per tutta la sessione
+            del sess_used  # rilasciato subito in fallback CPU
+        else:
+            self._encoder_sess = sess_used  # resta in cache (GPU) per i crop di vista
+
+        # Il decoder è FP32 mentre l'encoder è FP16: conversione esplicita.
+        self._embeddings = [np.ascontiguousarray(o.astype(np.float32)) for o in outs]
+        del outs
+        gc.collect()
+
+        dec_info = {}
+        self._decoder_sess = create_ort_session(
+            self._decoder_path, provider=self._provider, cache_dir=self._cache_dir, info_out=dec_info
+        )
+
+        self._wrap_x = bool(wrap_x)
+        self._embeddings_rolled = None
+        self._view_cache = None
+        return {
+            'ready': True,
+            'provider': enc_info.get('active_provider', ''),
+            'encode_ms': round((time.monotonic() - t0) * 1000.0, 1),
+            'is_cpu_fallback': self._is_cpu_fallback,
+        }
+
+    # ------------------------------------------------------------- cucitura 360
+
+    def _ensure_rolled_embeddings(self):
+        """Cucitura 360 gradi lazy: rolla l'immagine di mezza larghezza e la ri-encoda.
+
+        Invocata solo se wrap_x è attivo e una maschera tocca il bordo sinistro o destro.
+        Riutilizza la sessione encoder in cache (GPU) se disponibile.
+        """
+        if self._embeddings_rolled is not None or not self._wrap_x:
+            return
+        half_w = self._rgb_u8.shape[1] // 2
+        rolled = np.ascontiguousarray(np.roll(self._rgb_u8, half_w, axis=1))
+        enc_info = {}
+        if self._encoder_sess is None:
+            enc_sess = create_ort_session(
+                self._encoder_path, provider=self._provider, cache_dir=self._cache_dir, info_out=enc_info
+            )
+        else:
+            enc_sess = self._encoder_sess
+        feeds = {'pixel_values': preprocess_encoder_input(rolled)}
+        del rolled
+        outs, sess_used, fell_back = run_oom_safe(self._encoder_path, enc_sess, feeds)
+        if fell_back:
+            self._provider = 'CPUExecutionProvider'  # sticky per tutta la sessione
+            self._is_cpu_fallback = True
+            self._encoder_sess = None
+            del sess_used
+        else:
+            self._encoder_sess = sess_used
+        self._embeddings_rolled = [np.ascontiguousarray(o.astype(np.float32)) for o in outs]
+        del outs
+        gc.collect()
+
+    # ------------------------------------------------------------------ decode
+
+    def _decode_with_embeddings(self, embeddings, points_uv_local, labels):
+        """Decodifica N punti etichettati (UV locali 0..1) e restituisce
+        (masks_bool, masks_logits, iou_scores, object_scores)."""
+        sess = self._decoder_sess
+        n = len(points_uv_local)
+        # Il decoder si aspetta punti in pixel 1024x1024 top down.
+        pts = np.zeros((1, 1, n, 2), dtype=np.float32)
+        labs = np.zeros((1, 1, n), dtype=np.int64)
+        for i, ((u_l, v_l), lab) in enumerate(zip(points_uv_local, labels)):
+            pts[0, 0, i, 0] = float(u_l) * 1024.0
+            pts[0, 0, i, 1] = (1.0 - float(v_l)) * 1024.0
+            labs[0, 0, i] = int(lab)
+        feeds = {
+            'input_points': pts,
+            'input_labels': labs,
+            'input_boxes': np.zeros((1, 0, 4), dtype=np.float32),
+        }
+        for idx, emb in enumerate(embeddings):
+            feeds[f'image_embeddings.{idx}'] = emb
+        outs, sess_used, fell_back = run_oom_safe(self._decoder_path, sess, feeds)
+        if fell_back:
+            self._decoder_sess = sess_used  # adotta la sessione CPU restituita
+            self._provider = 'CPUExecutionProvider'  # sticky
+
+        iou = outs[0][0, 0]                       # [3]
+        masks_logits = outs[1][0, 0]              # [3, H, W] logit grezzi
+        obj_scores = outs[2][0, 0]                # [3]
+        # Soglia leggermente inclusiva (prob ~0.41): bordi morbidi e ombre restano
+        # dentro la maschera invece di essere tagliati via a probabilita' 0.50.
+        mask_bools = [m > LOGIT_THRESHOLD for m in masks_logits]
+        return (
+            mask_bools,
+            np.ascontiguousarray(masks_logits),
+            np.asarray(iou, dtype=np.float32),
+            np.asarray(obj_scores, dtype=np.float32),
+        )
+
+    def _mask_to_candidate(self, mask_bool, mask_logits, points_uv_local, labels, u_shift,
+                           dilate_px=0, min_verts=4, target_max_verts=18, hard_max_verts=24):
+        """Componente cliccata -> contorno -> poligono semplificato -> poligono UV (o None).
+
+        `points_uv_local` sono coordinate 0..1 sulla griglia della maschera: il centro
+        pixel è `(u_l * grid_w - 0.5, (1.0 - v_l) * grid_h - 0.5)`. Per l'estrazione
+        della componente servono solo i punti positivi (label 1); con `dilate_px == 0`
+        il contorno si traccia subpixel dai logit grezzi. Annota temporaneamente
+        `area_frac` e `border_touches` (0..4 lati toccati), rimossi prima del return finale.
+        """
+        grid_w, grid_h = mask_bool.shape[1], mask_bool.shape[0]
+        pos_px = [
+            (float(u_l) * grid_w - 0.5, (1.0 - float(v_l)) * grid_h - 0.5)
+            for (u_l, v_l), lab in zip(points_uv_local, labels) if int(lab) == 1
+        ]
+        comp = extract_clicked_components(mask_bool, pos_px, dilate_px=dilate_px)
+        area = int(comp.sum())
+        if area < self.MIN_AREA_PX:
+            return None
+        if dilate_px == 0 and mask_logits is not None:
+            contour = trace_subpixel_contour(mask_logits, comp)
+        else:
+            contour = trace_outer_contour((comp * 255).astype(np.uint8))
+        if len(contour) < 3:
+            return None
+        poly_px = simplify_closed_polygon(
+            contour, min_verts=min_verts, target_max_verts=target_max_verts, hard_max_verts=hard_max_verts
+        )
+        if len(poly_px) < 3:
+            return None
+        cand = {
+            'polygon_uv': mask_px_to_uv_polygon(poly_px, grid_w, grid_h, u_shift=u_shift),
+            'area_px': area,
+            '_mask': comp,  # maschera booleana per la deduplicazione IoU
+        }
+        # Annotazioni temporanee per _pick_default_index (rimosse prima del return finale).
+        cand['area_frac'] = area / float(grid_w * grid_h)
+        cand['border_touches'] = int(
+            bool(comp[0, :].any()) + bool(comp[-1, :].any())
+            + bool(comp[:, 0].any()) + bool(comp[:, -1].any())
+        )
+        return cand
+
+    def _candidate_with_score(self, mask_bool, mask_logits, score, points_uv_local, labels, u_shift,
+                              dilate_px, min_verts, target_max_verts, hard_max_verts):
+        cand = self._mask_to_candidate(
+            mask_bool, mask_logits, points_uv_local, labels, u_shift,
+            dilate_px, min_verts, target_max_verts, hard_max_verts,
+        )
+        if cand is not None:
+            cand['score'] = float(score)
+        return cand
+
+    def _dedup_candidates(self, candidates):
+        """Scarta le scale quasi identiche (IoU > 0.95 sulle maschere booleane) e ordina per area crescente."""
+        kept = []
+        for cand in candidates:
+            mask_a = cand['_mask']
+            duplicate = False
+            for other in kept:
+                mask_b = other['_mask']
+                inter = int(np.logical_and(mask_a, mask_b).sum())
+                union = int(np.logical_or(mask_a, mask_b).sum())
+                if union > 0 and inter / float(union) > self.DEDUP_IOU:
+                    duplicate = True
+                    break
+            if not duplicate:
+                kept.append(cand)
+        kept.sort(key=lambda c: c['area_px'])
+        for cand in kept:
+            del cand['_mask']
+        return kept
+
+    @staticmethod
+    def _pick_default_index(candidates, scores):
+        """Seleziona il candidato predefinito tra quelli "oggetto" (area <= 45%, < 3 lati toccati).
+
+        Tra i candidati oggetto sceglie l'area_px maggiore tra quelli con
+        score >= max_s - 0.08 e score >= 0.65; se nessuno li soddisfa, il massimo
+        score tra loro. Senza candidati oggetto (cielo o murales esteso) sceglie
+        il candidato con score massimo.
+        """
+        if not candidates:
+            return 0
+        n = len(candidates)
+        obj_idx = [
+            i for i in range(n)
+            if float(candidates[i].get('area_frac', 1.0)) <= 0.45
+            and int(candidates[i].get('border_touches', 4)) < 3
+        ]
+        if not obj_idx:
+            return max(range(n), key=lambda i: float(scores[i]))
+        max_s = max(float(scores[i]) for i in obj_idx)
+        pool = [i for i in obj_idx if float(scores[i]) >= max_s - 0.08 and float(scores[i]) >= 0.65]
+        if not pool:
+            return max(obj_idx, key=lambda i: float(scores[i]))
+        return max(pool, key=lambda i: int(candidates[i]['area_px']))
+
+    # ----------------------------------------------------------------- predict
+
+    def predict_point(self, u, v, view_uv=None, dilate_px=1, min_verts=4, target_max_verts=18, hard_max_verts=24):
+        """Segmenta il punto (u, v) normalizzato e restituisce i candidati ordinati per area.
+
+        `dilate_px` default 1: margine di sicurezza esterno di ~1 px che compensa
+        il taglio verso l'interno delle corde rette tra pochi vertici sulle curve
+        convesse (testa, spalle) e include i bordi morbidi come le ombre.
+
+        Returns:
+            dict: {'candidates': [...], 'scores': [...], 'default_index': int, 'decode_ms': float}
+        """
+        return self.predict_points(
+            [(u, v)], [1], view_uv=view_uv, dilate_px=dilate_px,
+            min_verts=min_verts, target_max_verts=target_max_verts, hard_max_verts=hard_max_verts,
+        )
+
+    def predict_points(self, points_uv, labels, view_uv=None, dilate_px=1, min_verts=4,
+                       target_max_verts=18, hard_max_verts=24):
+        """Segmenta N punti etichettati (label 1 = aggiungi, 0 = escludi) e restituisce i candidati.
+
+        `dilate_px` default 1: margine di sicurezza esterno di ~1 px (vedi predict_point).
+
+        Con `view_uv` valido ((u_min, v_min, u_max, v_max) dell'inquadratura utente) e
+        GPU disponibile usa il ramo crop 1:1 guidato dalla vista; altrimenti ricade sul
+        ramo globale con cucitura 360 gradi se necessaria.
+        """
+        if self._embeddings is None or self._decoder_sess is None:
+            raise RuntimeError('encode_image() non ancora eseguito')
+        t0 = time.monotonic()
+        if not points_uv or len(points_uv) != len(labels):
+            raise ValueError('points_uv e labels devono avere la stessa lunghezza (>= 1)')
+        # Con wrap_x attivo il poligono viene restituito nello stesso tile del primo click
+        # (u fuori da [0, 1] se l'utente ha pannato sulla ripetizione laterale).
+        tile_shift = float(math.floor(float(points_uv[0][0]))) if self._wrap_x else 0.0
+        pts = [(float(u) % 1.0, min(max(float(v), 0.0), 1.0)) for u, v in points_uv]
+        labs = [int(l) for l in labels]
+        h_src, w_src = self._rgb_u8.shape[:2]
+
+        # Srotola le coordinate u rispetto al primo punto u0 se wrap_x è attivo:
+        # tutti i punti finiscono in [u0 - 0.5, u0 + 0.5).
+        if self._wrap_x:
+            u0 = pts[0][0]
+            pts_unwrapped = []
+            for u, v in pts:
+                d = (u - u0) % 1.0
+                if d > 0.5:
+                    d -= 1.0
+                pts_unwrapped.append((u0 + d, v))
+            # La vista segue lo stesso tile dei punti, così il crop 1:1 resta allineato.
+            if view_uv is not None and tile_shift != 0.0:
+                try:
+                    u_min, v_min, u_max, v_max = (float(x) for x in view_uv)
+                    view_uv = (u_min - tile_shift, v_min, u_max - tile_shift, v_max)
+                except (TypeError, ValueError):
+                    pass
+        else:
+            pts_unwrapped = list(pts)
+
+        outcome = self._predict_points_view(
+            pts_unwrapped, labs, view_uv, h_src, w_src,
+            dilate_px, min_verts, target_max_verts, hard_max_verts,
+        )
+        if outcome is None:
+            outcome = self._predict_points_global(
+                pts_unwrapped, labs, dilate_px, min_verts, target_max_verts, hard_max_verts
+            )
+
+        candidates = outcome['candidates']
+        grid_area = float(outcome['grid_w'] * outcome['grid_h'])
+        # Scarta le maschere degenerate troppo grandi se esistono alternative valide.
+        valid = [c for c in candidates if c['area_px'] <= self.MAX_AREA_FRAC * grid_area]
+        if valid:
+            candidates = valid
+
+        candidates = self._dedup_candidates(candidates)
+        # Le score viaggiano col candidato: restano allineate dopo dedup e ordinamento.
+        scores = [c['score'] for c in candidates]
+        default_index = self._pick_default_index(candidates, scores)
+        # Annotazioni temporanee di selezione: non fanno parte del contratto pubblico.
+        for cand in candidates:
+            if tile_shift != 0.0:
+                cand['polygon_uv'] = [(u + tile_shift, v) for u, v in cand['polygon_uv']]
+            cand.pop('area_frac', None)
+            cand.pop('border_touches', None)
+
+        return {
+            'candidates': candidates,
+            'scores': [round(float(s), 4) for s in scores],
+            'default_index': default_index,
+            'decode_ms': round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    # ------------------------------------------------------------- ramo vista 1:1
+
+    @staticmethod
+    def _points_fit_crop(pts_unwrapped, ox, oy, side, w_src, h_src, margin=0.02):
+        """True se tutti i punti cadono dentro il crop con almeno `margin` di margine relativo."""
+        lo = float(margin) * side
+        hi = (1.0 - float(margin)) * side
+        for u, v in pts_unwrapped:
+            px = float(u) * w_src
+            py = (1.0 - float(v)) * h_src
+            if not ox + lo <= px <= ox + hi:
+                return False
+            if not oy + lo <= py <= oy + hi:
+                return False
+        return True
+
+    def _extract_view_crop(self, cx0, cy0, side, w_src, h_src):
+        """Estrae un crop quadrato `side` px da self._rgb_u8; restituisce (crop, ox, oy).
+
+        Con wrap_x attivo le coordinate x sono srotolate e la finestra è presa con
+        avvolgimento circolare (l'origine restituita resta srotolata per la rimappatura
+        UV); y è dentro l'immagine (clamp qui).
+        """
+        rgb = self._rgb_u8
+        x0 = int(math.floor(cx0))
+        y0 = min(max(int(math.floor(cy0)), 0), h_src - side)
+        band = rgb[y0:y0 + side]
+        if self._wrap_x:
+            x_mod = x0 % w_src
+            # Colonne esplicite con avvolgimento circolare: la colonna j del crop
+            # corrisponde sempre a (x0 + j) % w_src, senza doppi shift.
+            cols = (np.arange(side, dtype=np.int64) + x_mod) % w_src
+            crop = band[:, cols]
+            ox = float(x0)  # origine srotolata (non ridotta modulo w) per la rimappatura UV
+        else:
+            x0 = min(max(x0, 0), w_src - side)
+            crop = band[:, x0:x0 + side]
+            ox = float(x0)
+        return (np.ascontiguousarray(crop), ox, float(y0))
+
+    @staticmethod
+    def _remap_crop_uv(poly_uv, ox, oy, side, w_src, h_src):
+        """Da UV locali del crop a UV globali (x srotolato se il crop avvolge la cucitura)."""
+        out = []
+        for (u_l, v_l) in poly_uv:
+            px = float(u_l) * side + ox
+            py = (1.0 - float(v_l)) * side + oy
+            out.append((px / float(w_src), 1.0 - py / float(h_src)))
+        return out
+
+    def _predict_points_view(self, pts_unwrapped, labs, view_uv, h_src, w_src,
+                             dilate_px, min_verts, target_max_verts, hard_max_verts):
+        """Ramo crop 1:1 guidato dall'inquadratura utente (view_uv); None se non attivo."""
+        if view_uv is None or self._is_cpu_fallback or h_src <= 0 or w_src <= 0:
+            return None
+        try:
+            u_min, v_min, u_max, v_max = (float(x) for x in view_uv)
+        except (TypeError, ValueError):
+            return None
+        if not (u_max > u_min and v_max > v_min):
+            return None
+
+        vis_w_px = (u_max - u_min) * w_src
+        vis_h_px = (v_max - v_min) * h_src
+        short_side = min(h_src, w_src)
+        if short_side < 320 or max(vis_w_px, vis_h_px) * 1.15 > short_side:
+            return None
+
+        side = int(round(max(vis_w_px, vis_h_px) * 1.25))
+        side = max(min(side, short_side), min(320, h_src))
+
+        # Centro della vista in pixel sorgente (spazio srotolato rispetto al primo punto).
+        cx_view = ((u_min + u_max) * 0.5) * w_src
+        cy_view = (1.0 - (v_min + v_max) * 0.5) * h_src
+        cx0 = cx_view - side * 0.5
+        if not self._wrap_x:
+            cx0 = min(max(cx0, 0.0), float(w_src - side))
+        cy0 = min(max(cy_view - side * 0.5, 0.0), float(h_src - side))
+
+        # Click singolo: margine cache più largo per non tagliare oggetti nuovi vicini al bordo.
+        cache = self._view_cache
+        cache_margin = 0.15 if len(pts_unwrapped) == 1 else 0.02
+        if (cache is not None
+                and 0.75 * cache['side'] <= side <= 1.35 * cache['side']
+                and self._points_fit_crop(
+                    pts_unwrapped, cache['ox'], cache['oy'], cache['side'], w_src, h_src, margin=cache_margin
+                )):
+            embeddings = cache['embeddings']
+            ox, oy, side = cache['ox'], cache['oy'], cache['side']
+        else:
+            if not self._points_fit_crop(pts_unwrapped, cx0, cy0, side, w_src, h_src):
+                # Espande side per coprire punti + vista con almeno 2% di margine.
+                pxs = [float(u) * w_src for (u, v) in pts_unwrapped]
+                pys = [(1.0 - float(v)) * h_src for (u, v) in pts_unwrapped]
+                x_lo = min(min(pxs), u_min * w_src)
+                x_hi = max(max(pxs), u_max * w_src)
+                y_lo = min(min(pys), (1.0 - v_max) * h_src)
+                y_hi = max(max(pys), (1.0 - v_min) * h_src)
+                side2 = int(math.ceil(max(x_hi - x_lo, y_hi - y_lo) / 0.96))
+                if side2 > short_side:
+                    return None  # ricaduta sul ramo globale
+                side = max(side2, min(320, h_src))
+                cx0 = (x_lo + x_hi) * 0.5 - side * 0.5
+                if not self._wrap_x:
+                    cx0 = min(max(cx0, 0.0), float(w_src - side))
+                cy0 = min(max((y_lo + y_hi) * 0.5 - side * 0.5, 0.0), float(h_src - side))
+                if not self._points_fit_crop(pts_unwrapped, cx0, cy0, side, w_src, h_src):
+                    return None
+
+            crop, ox, oy = self._extract_view_crop(cx0, cy0, side, w_src, h_src)
+            from PIL import Image
+            compact = np.asarray(
+                Image.fromarray(crop, 'RGB').resize((1024, 1024), Image.BILINEAR),
+                dtype=np.uint8,
+            )
+            del crop
+            enc_info = {}
+            if self._encoder_sess is None:
+                enc_sess = create_ort_session(
+                    self._encoder_path, provider=self._provider, cache_dir=self._cache_dir, info_out=enc_info
+                )
+            else:
+                enc_sess = self._encoder_sess
+            feeds = {'pixel_values': preprocess_encoder_input(compact)}
+            del compact
+            outs, sess_used, fell_back = run_oom_safe(self._encoder_path, enc_sess, feeds)
+            if fell_back:
+                self._provider = 'CPUExecutionProvider'  # sticky per tutta la sessione
+                self._is_cpu_fallback = True
+                self._encoder_sess = None
+                del sess_used
+            else:
+                self._encoder_sess = sess_used
+            embeddings = [np.ascontiguousarray(o.astype(np.float32)) for o in outs]
+            del outs
+            gc.collect()
+            self._view_cache = {'side': side, 'ox': ox, 'oy': oy, 'embeddings': embeddings}
+
+        # Punti locali nel crop (0..1) a partire dalle coordinate srotolate.
+        pts_local = [
+            ((float(u) * w_src - ox) / float(side), 1.0 - ((1.0 - float(v)) * h_src - oy) / float(side))
+            for (u, v) in pts_unwrapped
+        ]
+        mask_bools, mask_logits, iou_scores, _obj = self._decode_with_embeddings(
+            embeddings, pts_local, labs
+        )
+        grid_w = int(mask_bools[0].shape[1])
+        grid_h = int(mask_bools[0].shape[0])
+
+        candidates = []
+        for idx, m in enumerate(mask_bools):
+            cand = self._candidate_with_score(
+                m, mask_logits[idx], iou_scores[idx], pts_local, labs, 0.0,
+                dilate_px, min_verts, target_max_verts, hard_max_verts,
+            )
+            if cand is not None:
+                # Rimappa il poligono locale (crop) in UV globali.
+                cand['polygon_uv'] = self._remap_crop_uv(cand['polygon_uv'], ox, oy, side, w_src, h_src)
+                candidates.append(cand)
+
+        return {'candidates': candidates, 'grid_w': grid_w, 'grid_h': grid_h}
+
+    # -------------------------------------------------------------- ramo globale
+
+    def _predict_points_global(self, pts_unwrapped, labs, dilate_px, min_verts,
+                               target_max_verts, hard_max_verts):
+        """Ramo globale: decode sugli embedding dell'immagine intera con cucitura 360 gradi."""
+        pts_norm = [(u % 1.0, v) for (u, v) in pts_unwrapped]
+        mask_bools, mask_logits, iou_scores, _obj = self._decode_with_embeddings(
+            self._embeddings, pts_norm, labs
+        )
+        grid_w = int(mask_bools[0].shape[1])
+        grid_h = int(mask_bools[0].shape[0])
+
+        # Cucitura 360 gradi: attiva sia quando la componente migliore tocca esattamente
+        # un solo bordo verticale, sia quando i punti srotolati attraversano un confine di tile.
+        need_wrap = False
+        if self._wrap_x and any(l == 1 for l in labs):
+            span_u = max(u for (u, _) in pts_unwrapped) - min(u for (u, _) in pts_unwrapped)
+            if span_u > 0.5:
+                need_wrap = True
+            else:
+                best_idx = int(np.argmax(iou_scores))
+                pos_px = [
+                    (float(u) * grid_w - 0.5, (1.0 - float(v)) * grid_h - 0.5)
+                    for (u, v), l in zip(pts_unwrapped, labs) if l == 1
+                ]
+                clicked_comp = extract_clicked_components(
+                    mask_bools[best_idx], pos_px, dilate_px=dilate_px
+                )
+                touches_left = bool(clicked_comp[:, 0].any())
+                touches_right = bool(clicked_comp[:, -1].any())
+                need_wrap = (touches_left or touches_right) and not (touches_left and touches_right)
+
+        if need_wrap:
+            self._ensure_rolled_embeddings()
+            pts_local = [((u + 0.5) % 1.0, v) for (u, v) in pts_norm]
+            mask_bools, mask_logits, iou_scores, _obj = self._decode_with_embeddings(
+                self._embeddings_rolled, pts_local, labs
+            )
+            # Shift inverso in UV allineato vicino al primo punto: il poligono resta
+            # continuo attraverso la cucitura 0.0/1.0 (wrapping modulo 1).
+            u_shift = float(math.floor(pts_unwrapped[0][0] + 0.5)) - 0.5
+        else:
+            pts_local = pts_norm
+            u_shift = 0.0
+
+        candidates = []
+        for idx, m in enumerate(mask_bools):
+            cand = self._candidate_with_score(
+                m, mask_logits[idx], iou_scores[idx], pts_local, labs, u_shift,
+                dilate_px, min_verts, target_max_verts, hard_max_verts,
+            )
+            if cand is not None:
+                candidates.append(cand)
+
+        return {'candidates': candidates, 'grid_w': grid_w, 'grid_h': grid_h}
+
+    # ------------------------------------------------------------------ cleanup
+
+    def release(self):
+        """Libera sessioni e buffer: VRAM/RAM a zero."""
+        self._encoder_sess = None
+        self._decoder_sess = None
+        self._embeddings = None
+        self._embeddings_rolled = None
+        self._view_cache = None
+        self._rgb_u8 = None
+        gc.collect()

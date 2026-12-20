@@ -6,7 +6,7 @@
       "target_subfolder": "python_env",
       "dependencies": [
         "Pillow==10.2.0",
-        "opencv-python==4.9.0.80",
+        "opencv-python==4.12.0.88",
         "onnxruntime",
         "safetensors==0.4.5",
         "OpenEXR==3.5.5"

@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from .installer.orchestrator import Orchestrator
     from .installer.installation_validator import ServiceValidator
     from .inpaint_client import InpaintClient
+    from .segmentation_client import SegmentationClient
+    from .segmentation_client import discover_segmentation_model
 
 
 def __getattr__(name):
@@ -87,4 +89,10 @@ def __getattr__(name):
     if name == 'InpaintClient':
         from .inpaint_client import InpaintClient
         return InpaintClient
+    if name == 'SegmentationClient':
+        from .segmentation_client import SegmentationClient
+        return SegmentationClient
+    if name == 'discover_segmentation_model':
+        from .segmentation_client import discover_segmentation_model
+        return discover_segmentation_model
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
