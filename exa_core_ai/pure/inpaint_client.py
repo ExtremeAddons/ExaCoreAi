@@ -25,7 +25,7 @@ import time
 
 from .local_config_reader import LocalConfigReader
 from .paths import get_logs_dir
-from .py_bridge import bridge, close_all_bridges
+from .py_bridge import bridge, close_all_bridges, get_open_bridge
 
 
 _CHAIN_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix='inpaint-chain')
@@ -61,10 +61,14 @@ def _safe_free_instance(instance_id):
 
     bridge.free_instance triggers the daemon gc that destroys the ONNX session
     (unloading the model, freeing GB of VRAM): a slow operation that must not
-    block Blender's main thread (freeze UI / native crash).
+    block Blender's main thread (freeze UI / native crash). Usa solo il bridge
+    già aperto: dopo un teardown che lo ha chiuso non deve resuscitare un daemon.
     """
     try:
-        bridge.free_instance(instance_id)
+        instance = get_open_bridge("python")
+        if instance is None:
+            return
+        instance.free_instance(instance_id)
     except Exception:
         pass
 

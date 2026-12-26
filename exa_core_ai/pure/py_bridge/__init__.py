@@ -18,12 +18,16 @@
 # py_bridge
 
 import os
+import threading
 
 from .bridge_out import Bridge
 from ..local_config_reader import LocalConfigReader
 
 _instances = {}
 _default_payload_dirs = []
+# Serializza apertura/chiusura dei bridge: chi apre non riceve mai un bridge in
+# corso di chiusura (il daemon verrebbe terminato a metà richiesta).
+_bridge_lock = threading.RLock()
 
 
 def _normalize_payload_dirs(payload_dirs):
@@ -46,9 +50,10 @@ def set_payload_dirs(payload_dirs):
     builtin = get_builtin_workers_dir()
     if builtin not in normalized:
         normalized.append(builtin)
-    _default_payload_dirs = normalized
-    for instance in _instances.values():
-        instance.payload_dirs = list(_default_payload_dirs)
+    with _bridge_lock:
+        _default_payload_dirs = normalized
+        for instance in list(_instances.values()):
+            instance.payload_dirs = list(_default_payload_dirs)
 
 
 def add_payload_dir(payload_dir):
@@ -56,12 +61,13 @@ def add_payload_dir(payload_dir):
     if not payload_dir:
         return
     norm_path = os.path.abspath(payload_dir)
-    # Evita duplicati mantenendo l'ordine di registrazione
-    if norm_path not in _default_payload_dirs:
-        _default_payload_dirs.append(norm_path)
-    for instance in _instances.values():
-        if norm_path not in instance.payload_dirs:
-            instance.payload_dirs.append(norm_path)
+    with _bridge_lock:
+        # Evita duplicati mantenendo l'ordine di registrazione
+        if norm_path not in _default_payload_dirs:
+            _default_payload_dirs.append(norm_path)
+        for instance in list(_instances.values()):
+            if norm_path not in instance.payload_dirs:
+                instance.payload_dirs.append(norm_path)
 
 
 def set_payload_dir(payload_dir):
@@ -73,35 +79,49 @@ def get_bridge(runtime_name="python", payload_dirs=None):
     """Restituisce o inizializza il bridge per il runtime richiesto."""
     target_payload = _normalize_payload_dirs(payload_dirs) or list(_default_payload_dirs)
 
-    if runtime_name in _instances:
-        instance = _instances[runtime_name]
-        if target_payload:
-            instance.payload_dirs = list(target_payload)
-        return instance
+    with _bridge_lock:
+        if runtime_name in _instances:
+            instance = _instances[runtime_name]
+            if target_payload:
+                instance.payload_dirs = list(target_payload)
+            return instance
 
-    reader = LocalConfigReader()
-    if not reader.is_available():
-        return None
+        reader = LocalConfigReader()
+        if not reader.is_available():
+            return None
 
-    try:
-        executable = reader.get_runtime(runtime_name)
-        bridge_in_path = reader.get_bridge_in_path()
-        instance = Bridge(executable, bridge_in_path, target_payload)
-        _instances[runtime_name] = instance
-        return instance
-    except KeyError as error:
-        print(f"Errore configurazione Bridge: {error}")
-        return None
+        try:
+            executable = reader.get_runtime(runtime_name)
+            bridge_in_path = reader.get_bridge_in_path()
+            instance = Bridge(executable, bridge_in_path, target_payload)
+            _instances[runtime_name] = instance
+            return instance
+        except KeyError as error:
+            print(f"Errore configurazione Bridge: {error}")
+            return None
+
+
+def get_open_bridge(runtime_name="python"):
+    """Restituisce il bridge già inizializzato per il runtime, senza mai crearne uno."""
+    with _bridge_lock:
+        return _instances.get(runtime_name)
 
 
 def close_all_bridges():
-    """Chiude tutti i bridge avviati senza mai sollevare eccezioni."""
-    for instance in list(_instances.values()):
-        try:
-            instance.close()
-        except Exception:
-            pass
-    _instances.clear()
+    """Chiude tutti i bridge avviati senza mai sollevare eccezioni.
+
+    La chiusura resta serializzata con `get_bridge` (`_bridge_lock`): chi apre
+    un bridge concorrentemente attende la fine del teardown e ne ottiene uno nuovo,
+    mai un bridge con il daemon in fase di terminazione.
+    """
+    with _bridge_lock:
+        instances = list(_instances.values())
+        _instances.clear()
+        for instance in instances:
+            try:
+                instance.close()
+            except Exception:
+                pass
 
 
 class _LazyBridge:
