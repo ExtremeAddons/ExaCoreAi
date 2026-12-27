@@ -15,9 +15,26 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
-_TREE_DESC = "MaskRasterizer: rasterizza i poligoni del lazo in maschera grigia uint8 (PIL, wrap-around equirettangolare, fori sottrattivi)."
+_TREE_DESC = "MaskRasterizer: rasterizza i poligoni del lazo in maschera grigia uint8 (PIL, wrap-around equirettangolare, fori sottrattivi e isole annidate per profondità)."
 
 from PIL import Image, ImageDraw, ImageFilter
+
+
+def _point_in_polygon(point, polygon):
+    """Point-in-polygon (ray casting / even-odd) per il calcolo di annidamento."""
+    x, y = point
+    n = len(polygon)
+    if n < 3:
+        return False
+    inside = False
+    j = n - 1
+    for i in range(n):
+        xi, yi = polygon[i]
+        xj, yj = polygon[j]
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / (yj - yi) + xi):
+            inside = not inside
+        j = i
+    return inside
 
 
 def _wrap_copies(polygon, width):
@@ -74,34 +91,39 @@ class MaskRasterizer:
         mask = Image.new("L", (width, height), 0)
         draw = ImageDraw.Draw(mask)
 
-        all_polygons = []
+        # Forme (poligoni pieni e fori) ordinate per profondità di annidamento:
+        # un foro dentro un poligono viene disegnato dopo il poligono che lo
+        # contiene; un'isola piena dentro un foro viene disegnata dopo il foro.
+        # Per le maschere senza annidamento l'ordine coincide con il passato
+        # (tutti i poligoni, poi tutti i fori).
+        shapes = []
         for polygon in polygons:
-            if not polygon or len(polygon) < 3:
-                continue
-
-            all_polygons.append(polygon)
-
-            # Shifted copies per il wrap-around equirettangolare:
-            # se il poligono tocca un bordo verticale, disegna anche la copia
-            # shiftata sull'altro lato (PIL clippa automaticamente fuori dai bordi)
-            if wrap_around:
-                all_polygons.extend(_wrap_copies(polygon, width))
-
-        for polygon in all_polygons:
-            draw.polygon(polygon, fill=255)
-
-        # Fori interni (sottrazione): stessa logica di wrap-around dei poligoni
-        # additivi, disegnati con fill=0 sulla stessa immagine.
+            if polygon and len(polygon) >= 3:
+                shapes.append((polygon, False))
         if holes:
-            hole_fill = []
             for hole in holes:
-                if not hole or len(hole) < 3:
-                    continue
-                hole_fill.append(hole)
-                if wrap_around:
-                    hole_fill.extend(_wrap_copies(hole, width))
-            for hole in hole_fill:
-                draw.polygon(hole, fill=0)
+                if hole and len(hole) >= 3:
+                    shapes.append((hole, True))
+
+        order = []
+        for idx, (poly, is_hole) in enumerate(shapes):
+            sample = poly[0]
+            depth = 0
+            for other_idx, (other, _other_is_hole) in enumerate(shapes):
+                if other_idx != idx and _point_in_polygon(sample, other):
+                    depth += 1
+            order.append((depth, 1 if is_hole else 0, idx))
+        order.sort()
+
+        for _depth, _kind, idx in order:
+            poly, is_hole = shapes[idx]
+            fill = 0 if is_hole else 255
+            draw.polygon(poly, fill=fill)
+            if wrap_around:
+                # Copie shiftate per il wrap-around equirettangolare: se la forma
+                # tocca un bordo verticale disegna anche la copia sull'altro lato.
+                for copy_poly in _wrap_copies(poly, width):
+                    draw.polygon(copy_poly, fill=fill)
 
         # Dilatazione/erosione morfologica della maschera (MaxFilter = dilata,
         # MinFilter = erode). Kernel di lato 2*|expand|+1 ≈ spostamento di |expand| px.
