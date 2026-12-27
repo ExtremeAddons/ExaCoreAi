@@ -535,21 +535,31 @@ def _match_exposure(src_arr, out_arr, base_mask):
         ring = ~masked
     if not np.any(ring):
         return out_arr
-    src_sel = src_arr[ring].astype(np.float32)
-    out_sel = out_arr[ring].astype(np.float32)
-    n_ch = src_sel.shape[1] if src_sel.ndim == 2 else 1
-    scale = np.ones(n_ch, dtype=np.float32)
-    if src_sel.ndim == 2:
-        for c in range(n_ch):
-            out_med = float(np.median(out_sel[:, c]))
-            if out_med > 1e-6:
-                scale[c] = float(np.clip(float(np.median(src_sel[:, c])) / out_med, 0.85, 1.18))
+    src_f = src_arr.astype(np.float32)
+    out_f = out_arr.astype(np.float32)
+    luma_w = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    if src_f.ndim == 3 and src_f.shape[2] >= 3 and out_f.ndim == 3 and out_f.shape[2] >= 3:
+        src_luma = np.tensordot(src_f[..., :3], luma_w, axes=([-1], [0]))
+        out_luma = np.tensordot(out_f[..., :3], luma_w, axes=([-1], [0]))
     else:
-        out_med = float(np.median(out_sel))
-        if out_med > 1e-6:
-            scale[0] = float(np.clip(float(np.median(src_sel)) / out_med, 0.85, 1.18))
-    matched = out_arr.astype(np.float32) * scale
-    if out_arr.dtype == np.uint8:
+        src_luma = src_f[..., 0] if src_f.ndim == 3 else src_f
+        out_luma = out_f[..., 0] if out_f.ndim == 3 else out_f
+    is_uint8 = out_arr.dtype == np.uint8
+    # Esclude cielo sovraesposto e neri dall'anello di riferimento; fallback se troppo pochi.
+    if is_uint8:
+        valid = ring & (src_luma > 10.0) & (src_luma < 235.0) & (out_luma > 10.0) & (out_luma < 235.0)
+    else:
+        valid = ring & (src_luma > 0.01) & (src_luma < 1.5) & (out_luma > 0.01) & (out_luma < 1.5)
+    if np.count_nonzero(valid) < 64:
+        valid = ring
+    src_med = float(np.median(src_luma[valid]))
+    out_med = float(np.median(out_luma[valid]))
+    factor = 1.0
+    if out_med > 1e-6:
+        factor = float(np.clip(src_med / out_med, 0.85, 1.18))
+    # Un solo fattore scalare su tutti i canali: il rapporto cromatico RGB resta intatto.
+    matched = out_f * factor
+    if is_uint8:
         return np.clip(np.rint(matched), 0.0, 255.0).astype(np.uint8)
     return np.maximum(matched, 0.0).astype(np.float32)
 

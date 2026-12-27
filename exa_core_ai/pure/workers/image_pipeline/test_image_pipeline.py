@@ -80,6 +80,29 @@ class SkyExtrapolateEngine(BaseAIEngine):
         return out
 
 
+def test_tone_mapper_hdr_max_rgb_preserves_chroma():
+    """Cielo HDR blu saturo [0.5, 1.5, 6.0]: il rapporto B/R resta ~12 in forward e dopo inverse."""
+    from image_pipeline.tone_mapper import ToneMapper, _srgb_to_linear
+
+    sky = np.array([0.5, 1.5, 6.0], dtype=np.float32)
+    orig = np.tile(sky, (32, 32, 1))
+    ctx = PipelineContext()
+    u8 = ToneMapper().forward(orig, ctx)
+    assert ctx.is_hdr is True
+
+    expected_ratio = float(sky[2]) / float(sky[0])
+    fwd_lin = _srgb_to_linear(u8.astype(np.float32) / 255.0)
+    ratio_fwd = float(np.median(fwd_lin[..., 2])) / max(float(np.median(fwd_lin[..., 0])), 1e-6)
+    assert abs(ratio_fwd - expected_ratio) / expected_ratio < 0.08, (
+        f"rapporto B/R alterato in forward: atteso ~{expected_ratio:.2f}, ottenuto {ratio_fwd:.2f}")
+
+    inv = ToneMapper().inverse(u8, ctx)
+    ratio_inv = float(np.median(inv[..., 2])) / max(float(np.median(inv[..., 0])), 1e-6)
+    assert abs(ratio_inv - expected_ratio) / expected_ratio < 0.08, (
+        f"rapporto B/R alterato dopo inverse: atteso ~{expected_ratio:.2f}, ottenuto {ratio_inv:.2f}")
+    print(f"[OK] ToneMapper MaxRGB cielo blu: rapporto B/R forward={ratio_fwd:.2f}, inverse={ratio_inv:.2f} (atteso {expected_ratio:.2f})")
+
+
 def test_tone_mapper_hdr_roundtrip():
     rng = np.random.default_rng(42)
     orig = rng.random((64, 96, 3)).astype(np.float32) * 0.5 + 0.01
@@ -470,6 +493,29 @@ def test_match_exposure_ignores_masked_object():
     # Fattore atteso: clip(153/100, 0.85, 1.18) = 1.18 → 100 * 1.18 ≈ 118
     assert 114 <= med <= 122, f"mediana inattesa: {med} (atteso ~118)"
     print(f"[OK] _match_exposure ignora l'oggetto mascherato (mediana out={med:.1f})")
+
+
+def test_match_exposure_preserves_chromatic_ratio():
+    """_match_exposure applica un solo fattore scalare: il rapporto RGB della patch non cambia."""
+    from image_pipeline.orchestrator import _match_exposure
+
+    h, w = 256, 256
+    src = np.full((h, w, 3), 153, dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[100:156, 100:156] = 255
+    patch_color = np.array([100, 150, 60], dtype=np.uint8)
+    patch = np.empty((h, w, 3), dtype=np.uint8)
+    patch[:] = patch_color
+
+    out = _match_exposure(src, patch, mask)
+    out_color = out[0, 0].astype(np.float32)
+    in_color = patch_color.astype(np.float32)
+    for c in (0, 1, 2):
+        in_ratio = in_color[c] / max(float(in_color[1]), 1e-6)
+        out_ratio = out_color[c] / max(float(out_color[1]), 1e-6)
+        assert abs(out_ratio - in_ratio) <= 0.03, (
+            f"rapporto canale {c}/G alterato: atteso {in_ratio:.3f}, ottenuto {out_ratio:.3f}")
+    print(f"[OK] _match_exposure preserva il rapporto cromatico RGB (patch {in_color.tolist()} -> {out_color.tolist()})")
 
 
 def test_worker_three_steps_matches_run():
@@ -894,7 +940,7 @@ def test_discover_upscalers_subfolders():
 
 
 def test_osor_resolve_infer_size_default_2to1():
-    """resolve_infer_size((2027, 1014)) = (768, 512) con i default (min 512, max 768)."""
+    """resolve_infer_size((2027, 1014)) = (1024, 512) e crop 1:1 -> (1024, 1024) con i default (min 512, max 1024)."""
     import osor_sdxl_handler as _osor_mod
 
     assert _osor_mod.OsorSdxlEngine.DEFAULT_NATIVE_SIZE == (512, 512), (
@@ -904,11 +950,13 @@ def test_osor_resolve_infer_size_default_2to1():
     engine = _osor_mod.OsorSdxlEngine.__new__(_osor_mod.OsorSdxlEngine)
     engine._native_size = _osor_mod.OsorSdxlEngine.DEFAULT_NATIVE_SIZE
     engine._min_side = 512
-    engine._max_side = 768
+    engine._max_side = 1024
 
     resolved = engine.resolve_infer_size((2027, 1014))
-    assert resolved == (768, 512), f"risoluzione attesa (768, 512) per crop 2027x1014, ottenuta {resolved}"
-    print("[OK] OSOR resolve_infer_size: crop 2:1 (2027x1014) -> 768x512")
+    assert resolved == (1024, 512), f"risoluzione attesa (1024, 512) per crop 2027x1014, ottenuta {resolved}"
+    resolved_sq = engine.resolve_infer_size((1024, 1024))
+    assert resolved_sq == (1024, 1024), f"risoluzione attesa (1024, 1024) per crop 1:1, ottenuta {resolved_sq}"
+    print("[OK] OSOR resolve_infer_size: crop 2:1 (2027x1014) -> 1024x512, crop 1:1 -> 1024x1024")
 
 
 def _make_osor_stub_engine():
@@ -1605,6 +1653,7 @@ def test_blend_into_porter_duff_alpha():
 
 def main():
     tests = [
+        test_tone_mapper_hdr_max_rgb_preserves_chroma,
         test_tone_mapper_hdr_roundtrip,
         test_tone_mapper_ldr_passthrough,
         test_tone_mapper_float32_ldr_roundtrip,
@@ -1624,6 +1673,7 @@ def main():
         test_orchestrator_cropped_patch_matches_full_with_wrap_x,
         test_outward_feather_preserves_opaque_interior,
         test_match_exposure_ignores_masked_object,
+        test_match_exposure_preserves_chromatic_ratio,
         test_worker_three_steps_matches_run,
         test_shm_utils_roundtrip_and_creator_unlink,
         test_worker_finish_step_cropped_shm_and_uv_bounds,

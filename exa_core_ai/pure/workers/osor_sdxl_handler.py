@@ -131,7 +131,7 @@ class OsorSdxlEngine(BaseAIEngine):
 
         self._passes = max(1, int(self.config.get('passes', 1)))
         self._min_side = max(512, int(self.config.get('min_side', 512)))
-        self._max_side = max(self._min_side, int(self.config.get('max_side', 768)))
+        self._max_side = max(self._min_side, int(self.config.get('max_side', 1024)))
         self._timestep_val = int(self.config.get('timestep', 400))
         self._sqrt_alpha_prod, self._sqrt_one_minus_alpha_prod = _ddpm_noise_ratios(self._timestep_val)
 
@@ -206,12 +206,13 @@ class OsorSdxlEngine(BaseAIEngine):
         cw = max(1, int(crop_wh[0]))
         ch = max(1, int(crop_wh[1]))
         aspect = max(0.5, min(2.0, float(cw) / float(ch)))
+        # Parte dal lato lungo (max_side): crop quadrato 1:1 -> 1024x1024, crop 2:1 -> 1024x512.
         if aspect >= 1.0:
-            raw_h = float(min_side)
-            raw_w = min(float(max_side), raw_h * aspect)
+            raw_w = float(max_side)
+            raw_h = raw_w / aspect
         else:
-            raw_w = float(min_side)
-            raw_h = min(float(max_side), raw_w / aspect)
+            raw_h = float(max_side)
+            raw_w = raw_h * aspect
         tw = self._align_64(raw_w, min_side, max_side)
         th = self._align_64(raw_h, min_side, max_side)
         return (tw, th)
@@ -255,7 +256,7 @@ class OsorSdxlEngine(BaseAIEngine):
             seed_opt = self.config.get('seed')
         mask_cond_mode = str(opts.get('mask_cond_mode', 'ORIGINAL')).upper()
         alpha_mode = str(opts.get('alpha_mode', 'MAX_ALPHA_MASK')).upper()
-        mask_resize = str(opts.get('mask_resize', 'BILINEAR_05')).upper()
+        mask_resize = str(opts.get('mask_resize', 'CONSERVATIVE')).upper()
         sqrt_alpha_prod, sqrt_one_minus_alpha_prod = _ddpm_noise_ratios(timestep_val)
 
         # Risoluzione rettangolare dinamica dalle dimensioni effettive del crop
@@ -308,7 +309,9 @@ class OsorSdxlEngine(BaseAIEngine):
             reporter.record_timing('vae_enc_run', time.monotonic() - _t0)
         del enc_sess
         gc.collect()
-        # Il fattore di scala SDXL è già integrato nell'encoder (vae_scale=1.0).
+        # Il fattore di scala SDXL 0.13025 è già integrato nei grafi ONNX
+        # vae_encoder.onnx/vae_decoder.onnx (z_lq.std atteso ~0.8..1.2):
+        # nessuna moltiplicazione/divisione manuale del latente.
 
         if mask_u8 is not None:
             if mask_resize == 'CONSERVATIVE':
@@ -324,6 +327,11 @@ class OsorSdxlEngine(BaseAIEngine):
                 mask_lat = (mask_lat_u8 > 0.5).astype(np.float32)[None, None]
         else:
             mask_lat = np.zeros((1, 1, h // 8, w // 8), dtype=np.float32)
+
+        # Maschere estese (>20% dei pixel attivi): doppio pass automatico contro il
+        # ghosting, solo se 'passes' non è stato forzato esplicitamente.
+        if 'passes' not in opts and float(mask_lat.mean()) > 0.20:
+            passes = 2
 
         # OSOR multi-pass: a ogni passaggio l'UNet riceve il latente NOISY
         # z = add_noise(z_cur, noise, t=model_t); il terzo canale è z_cur (pulito).

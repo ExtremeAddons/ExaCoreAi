@@ -53,8 +53,13 @@ class ToneMapper:
                 med = float(np.median(valid))
                 ctx.exposure_scale = float(np.clip(0.18 / max(med, 1e-4), 0.1, 12.0))
             scaled = arr * ctx.exposure_scale
-            compressed = scaled / (1.0 + scaled)
-            return np.ascontiguousarray((np.clip(_linear_to_srgb(compressed), 0.0, 1.0) * 255.0).astype(np.uint8))
+            # Reinhard MaxRGB: un solo guadagno per pixel dal canale massimo, così il
+            # rapporto cromatico tra R, G e B resta invariato (niente viraggio grigio).
+            m = np.max(scaled, axis=2, keepdims=True)
+            m_comp = m / (1.0 + m)
+            gain = np.where(m > 0.000001, m_comp / np.maximum(m, 0.000001), 0.0)
+            compressed = np.clip(scaled * gain, 0.0, 1.0)
+            return np.ascontiguousarray((_linear_to_srgb(compressed) * 255.0).astype(np.uint8))
         ctx.is_hdr = False
         ctx.hdr_max = 0.0
         return np.ascontiguousarray((np.clip(_linear_to_srgb(arr), 0.0, 1.0) * 255.0).astype(np.uint8))
@@ -67,7 +72,11 @@ class ToneMapper:
             return linear.astype(np.float32)
         scale = float(ctx.exposure_scale) if ctx.exposure_scale > 0.0 else 1.0
         hdr_cap = (min(ctx.hdr_max, 100.0) if ctx.hdr_max > 0.0 else 100.0) * scale
-        max_lin = hdr_cap / (1.0 + hdr_cap)
-        linear = np.clip(linear, 0.0, max_lin)
-        restored = linear / (1.0 - linear)
-        return (restored / scale).astype(np.float32)
+        max_m = hdr_cap / (1.0 + hdr_cap)
+        # Inverso analitico esatto del Reinhard MaxRGB: ripristina il massimo per pixel
+        # e riapplica lo stesso guadagno uniforme ai tre canali.
+        m_lin = np.max(linear, axis=2, keepdims=True)
+        m_clamped = np.clip(m_lin, 0.0, max_m)
+        m_restored = m_clamped / np.maximum(np.subtract(1.0, m_clamped), 0.000001)
+        inv_gain = np.where(m_lin > 0.000001, m_restored / np.maximum(m_lin, 0.000001), 1.0)
+        return (linear * inv_gain / scale).astype(np.float32)
