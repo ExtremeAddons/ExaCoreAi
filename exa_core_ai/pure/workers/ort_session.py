@@ -226,4 +226,4 @@ def run_oom_safe(model_path, session, feeds, output_names=None):
         else ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     )
     cpu_sess = ort.InferenceSession(model_path, sess_options=cpu_opts, providers=['CPUExecutionProvider'])
-    return cpu_sess.run(None, feeds), cpu_sess, True
+    return cpu_sess.run(output_names, feeds), cpu_sess, True

@@ -129,6 +129,7 @@ class Sam2Worker:
         self._is_cpu_fallback = bool(enc_info.get('is_cpu_fallback')) or bool(fell_back)
         if fell_back:
             self._provider = 'CPUExecutionProvider'  # sticky per tutta la sessione
+            self._encoder_sess = None  # libera l'eventuale sessione GPU in cache da un encode precedente
             del sess_used  # rilasciato subito in fallback CPU
         else:
             self._encoder_sess = sess_used  # resta in cache (GPU) per i crop di vista
