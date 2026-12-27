@@ -15,6 +15,8 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
+_TREE_DESC = "paths: percorsi del runtime isolato ExaCoreAi (core dir, data dir, local_config)."
+
 import os
 
 _data_dir = None

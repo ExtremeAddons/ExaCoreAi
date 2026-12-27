@@ -15,6 +15,7 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
+_TREE_DESC = "LocalConfigReader: lettore puro di local_config.json (asset, modelli per tipo, percorsi runtime)."
 
 import json
 import os

@@ -15,6 +15,8 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
+_TREE_DESC = "exa_core_ai/pure: export pubblico lazy PEP 562 del nucleo ExaCoreAi senza bpy (config, bridge IPC, installer, client AI)."
+
 # pure: nucleo ExaCoreAi senza bpy (config, bridge IPC, installer).
 
 from typing import TYPE_CHECKING

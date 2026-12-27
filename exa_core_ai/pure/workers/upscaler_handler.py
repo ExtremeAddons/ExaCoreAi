@@ -165,11 +165,7 @@ def discover_upscalers(model_path):
             break
         cur = parent
 
-    def _log(msg):
-        print(f'[discover_upscalers] {msg}', file=sys.stderr, flush=True)
-
     if not upscaling_dir:
-        _log(f'cartella upscaling non trovata a monte di {model_path}')
         return (None, None)
 
     # Ricerca ricorsiva e deterministica dei .onnx (anche dentro sottocartelle,
@@ -182,7 +178,8 @@ def discover_upscalers(model_path):
                 if name.lower().endswith('.onnx'):
                     onnx_paths.append(os.path.join(dirpath, name))
     except OSError as err:
-        _log(f'errore durante la scansione di {upscaling_dir}: {err}')
+        print(f'[discover_upscalers] errore durante la scansione di {upscaling_dir}: {err}',
+              file=sys.stderr, flush=True)
         return (None, None)
 
     upscaler_2x = None
@@ -195,13 +192,5 @@ def discover_upscalers(model_path):
             upscaler_4x = OnnxUpscaler(full_path, scale=4)
         if upscaler_2x is not None and upscaler_4x is not None:
             break
-
-    _log(f'upscaling_dir: {upscaling_dir}')
-    for path in onnx_paths:
-        _log(f'  .onnx trovato: {os.path.relpath(path, upscaling_dir)}')
-    if not onnx_paths:
-        _log('  nessun file .onnx presente')
-    _log(f'upscaler_2x = {upscaler_2x.model_path if upscaler_2x is not None else None}')
-    _log(f'upscaler_4x = {upscaler_4x.model_path if upscaler_4x is not None else None}')
 
     return (upscaler_2x, upscaler_4x)

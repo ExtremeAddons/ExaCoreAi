@@ -15,6 +15,8 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
+_TREE_DESC = "size_format: formattatori puri per dimensioni byte e velocità di download (base 1024)."
+
 """
 Formattatori puri per dimensioni e velocità di download.
 Specchia la semantica di common/pure/file_utils.bytes_to_human (B/KiB/MiB/GiB/TiB, base 1024)
