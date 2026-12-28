@@ -1651,6 +1651,233 @@ def test_blend_into_porter_duff_alpha():
     print("[OK] _blend_into: fusione Porter-Duff straight alpha esatta")
 
 
+def test_lama_resolve_infer_size():
+    """LamaEngine.resolve_infer_size: aspect ratio preservato, multipli di 8, clamp max_side [512, 2048]."""
+    import lama_handler as _lama
+
+    assert _lama.LamaEngine.DEFAULT_NATIVE_SIZE == (1024, 1024), (
+        f"DEFAULT_NATIVE_SIZE atteso (1024, 1024), ottenuto {_lama.LamaEngine.DEFAULT_NATIVE_SIZE}")
+    assert _lama.LamaEngine.supports_rectangular is True
+    assert _lama.LamaEngine.dilate_mask_for_feather is True
+
+    engine = _lama.LamaEngine.__new__(_lama.LamaEngine)
+    engine.config = {'max_side': 1024}
+
+    res = engine.resolve_infer_size((2027, 1014))
+    assert res == (1024, 512), f"atteso (1024, 512), ottenuto {res}"
+    assert engine.resolve_infer_size((512, 512)) == (512, 512)
+
+    small = engine.resolve_infer_size((30, 20))
+    assert small == (64, 64), f"crop piccolo atteso (64, 64), ottenuto {small}"
+
+    wide = engine.resolve_infer_size((100, 50))
+    assert wide[0] % 8 == 0 and wide[1] % 8 == 0 and wide[0] >= 64 and wide[1] >= 64, wide
+    assert wide[0] > wide[1], f"aspect wide non preservato: {wide}"
+
+    assert engine.resolve_infer_size((2048, 1024), engine_options={'max_side': 512}) == (512, 256)
+    assert engine.resolve_infer_size((2048, 1024), engine_options={'max_side': 100}) == (512, 256)
+    assert engine.resolve_infer_size((4096, 2048), engine_options={'max_side': 9999}) == (2048, 1024)
+    print("[OK] Lama resolve_infer_size: multipli di 8, aspect preservato, clamp max_side")
+
+
+def test_lama_infer_session_reuse_and_ranges():
+    """LamaEngine.infer: sessione riusata tra regioni, rilasciata da release_models(), output [0..1] e [0..255]."""
+    import lama_handler as _lama
+
+    class StubInput:
+        def __init__(self, name, type='tensor(float)', shape=None):
+            self.name = name
+            self.type = type
+            self.shape = shape or []
+
+    class StubOutput:
+        def __init__(self, name='output'):
+            self.name = name
+
+    class StubSession:
+        def __init__(self, output_scale=1.0):
+            self.output_scale = output_scale
+            self.runs = 0
+            self.feeds_log = []
+
+        def get_inputs(self):
+            return [StubInput('image', shape=[1, 3, None, None]),
+                    StubInput('mask', shape=[1, 1, None, None])]
+
+        def get_outputs(self):
+            return [StubOutput()]
+
+        def run(self, output_names, feeds):
+            self.runs += 1
+            self.feeds_log.append({k: np.array(v, copy=True) for k, v in feeds.items()})
+            img = feeds['image']
+            if self.output_scale > 1.0:
+                return [img * self.output_scale]
+            return [img]
+
+    class ReporterStub:
+        def __init__(self):
+            self.updates = []
+            self.timings = []
+            self.ort = []
+
+        def update(self, **fields):
+            self.updates.append(fields)
+
+        def record_timing(self, key, seconds):
+            self.timings.append((key, seconds))
+
+        def publish_ort_info(self, info):
+            self.ort.append(dict(info))
+
+    creations = {'n': 0, 'sessions': []}
+
+    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
+        creations['n'] += 1
+        if isinstance(info_out, dict):
+            info_out.update({'active_provider': 'CPUExecutionProvider',
+                             'ort_version': 'stub', 'load_seconds': 0.01})
+        session = StubSession(output_scale=1.0)
+        creations['sessions'].append(session)
+        return session
+
+    def fake_create_255(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
+        creations['n'] += 1
+        if isinstance(info_out, dict):
+            info_out.update({'active_provider': 'CPUExecutionProvider',
+                             'ort_version': 'stub', 'load_seconds': 0.01})
+        session = StubSession(output_scale=255.0)
+        creations['sessions'].append(session)
+        return session
+
+    engine = _lama.LamaEngine.__new__(_lama.LamaEngine)
+    engine.config = {'max_side': 512}
+    engine._model_path = '/tmp/fake_big_lama.onnx'
+    engine._provider = None
+    engine._cache_dir = None
+    engine._session_cache = None
+    engine._native_size = _lama.LamaEngine.DEFAULT_NATIVE_SIZE
+    engine.last_pred_alpha = 'stale'
+    engine.last_used_seed = 99
+
+    rng = np.random.default_rng(7)
+    img = rng.integers(0, 256, (64, 64, 3), dtype=np.uint8)
+    mask = np.zeros((64, 64), dtype=np.uint8)
+    mask[16:48, 16:48] = 255
+
+    reporter = ReporterStub()
+    original = _lama.create_ort_session
+    _lama.create_ort_session = fake_create
+    try:
+        out1 = engine.infer(image_u8=img, mask_u8=mask, reporter=reporter)
+        assert engine.last_pred_alpha is None, "last_pred_alpha deve essere None"
+        assert engine.last_used_seed == 0, f"last_used_seed atteso 0, ottenuto {engine.last_used_seed}"
+        assert creations['n'] == 1, f"sessione attesa 1 volta, create {creations['n']}"
+        assert out1.dtype == np.uint8 and out1.shape == (64, 64, 3), (out1.dtype, out1.shape)
+        assert np.max(np.abs(out1.astype(np.int16) - img.astype(np.int16))) <= 1
+
+        session = creations['sessions'][0]
+        feeds = session.feeds_log[-1]
+        assert feeds['image'].shape == (1, 3, 64, 64), f"feed image shape: {feeds['image'].shape}"
+        assert feeds['mask'].shape == (1, 1, 64, 64), f"feed mask shape: {feeds['mask'].shape}"
+        assert float(feeds['image'].min()) >= 0.0 and float(feeds['image'].max()) <= 1.0
+        assert set(np.unique(feeds['mask']).tolist()).issubset({0.0, 1.0})
+        assert int(feeds['mask'].sum()) == 32 * 32, f"mask sum atteso {32 * 32}, ottenuto {feeds['mask'].sum()}"
+        assert any(u.get('stage') == 'lama_run' and u.get('step') == 2 and u.get('total_steps') == 3
+                   and 'Big LaMa' in str(u.get('label', '')) for u in reporter.updates), (
+            f"update reporter mancante: {reporter.updates}")
+        assert any(k == 'lama_run' for k, _ in reporter.timings), f"timing lama_run mancante: {reporter.timings}"
+
+        # Seconda regione: la sessione in cache viene riusata (1 solo load).
+        out2 = engine.infer(image_u8=img, mask_u8=mask)
+        assert creations['n'] == 1 and session.runs == 2, (
+            f"sessione riusata attesa (1 load, 2 run), create={creations['n']} run={session.runs}")
+        assert out2.shape == (64, 64, 3)
+
+        engine.release_models()
+        assert engine._session_cache is None, "release_models deve azzerare la cache sessione"
+        engine.infer(image_u8=img, mask_u8=mask)
+        assert creations['n'] == 2, f"dopo release atteso nuovo load, create {creations['n']}"
+        engine.release_models()
+
+        # Output in range [0..255]: stessa normalizzazione a uint8 del range [0..1].
+        engine._session_cache = None
+        _lama.create_ort_session = fake_create_255
+        out255 = engine.infer(image_u8=img, mask_u8=mask)
+        assert out255.dtype == np.uint8 and out255.shape == (64, 64, 3)
+        assert np.max(np.abs(out255.astype(np.int16) - img.astype(np.int16))) <= 1
+        engine.release_models()
+    finally:
+        _lama.create_ort_session = original
+    print("[OK] Lama infer: sessione riusata tra regioni, release_models, output [0..1] e [0..255]")
+
+
+def test_select_engine_lama_manifest_and_fallback():
+    """select_engine risolve 'lama' dal model_manifest.json e in fallback via LamaEngine.can_handle."""
+    import json
+    import tempfile
+    import pipeline_worker as _pw
+    import lama_handler as _lama
+
+    with tempfile.TemporaryDirectory() as tmp:
+        model_dir = os.path.join(tmp, 'big_lama_matmul_fft')
+        os.makedirs(model_dir)
+        onnx_path = os.path.join(model_dir, 'big_lama_matmul_fft_fp32.onnx')
+        with open(onnx_path, 'wb') as f:
+            f.write(b'')
+        manifest = {'label': 'Big LaMa', 'engine': 'lama',
+                    'variant': 'smile_forge_matmul_fft_4211d2c', 'max_side': 1024}
+        manifest_path = os.path.join(model_dir, 'model_manifest.json')
+        with open(manifest_path, 'w', encoding='utf-8') as f:
+            json.dump(manifest, f)
+
+        engine = _pw.select_engine(model_dir)
+        assert isinstance(engine, _lama.LamaEngine), f"atteso LamaEngine, ottenuto {type(engine)}"
+        assert engine._model_path == onnx_path, (engine._model_path, onnx_path)
+        assert engine._resolve_max_side() == 1024
+        assert _lama.LamaEngine.can_handle(onnx_path) is True
+        assert _lama.LamaEngine.can_handle(model_dir) is True
+
+        # Fallback senza manifest: LamaEngine.can_handle riconosce il .onnx unico non OSOR.
+        os.remove(manifest_path)
+        engine_fb = _pw.select_engine(model_dir)
+        assert isinstance(engine_fb, _lama.LamaEngine), f"fallback atteso LamaEngine, ottenuto {type(engine_fb)}"
+        assert _pw.select_engine(onnx_path).__class__ is _lama.LamaEngine
+    print("[OK] select_engine: engine 'lama' da manifest e fallback can_handle")
+
+
+def test_tone_mapper_forward_mask_excludes_dark_object():
+    """ToneMapper.forward(mask_arr=...): oggetto scuro dentro la maschera non altera l'esposizione del cielo."""
+    from image_pipeline.tone_mapper import ToneMapper
+
+    h, w = 128, 128
+    sky = np.array([0.5, 1.0, 2.0], dtype=np.float32)
+    img = np.tile(sky, (h, w, 1))
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[10:110, 10:110] = 255
+    img[mask > 127] = np.array([0.005, 0.005, 0.005], dtype=np.float32)
+
+    ctx_full = PipelineContext()
+    ToneMapper().forward(img, ctx_full)
+
+    ctx_mask = PipelineContext()
+    ToneMapper().forward(img, ctx_mask, mask_arr=mask)
+
+    sky_luma = 0.2126 * 0.5 + 0.7152 * 1.0 + 0.0722 * 2.0
+    expected = float(np.clip(0.18 / sky_luma, 0.1, 12.0))
+    assert abs(ctx_mask.exposure_scale - expected) < 1e-5, (
+        f"exposure_scale atteso {expected:.4f}, ottenuto {ctx_mask.exposure_scale:.4f}")
+    assert ctx_full.exposure_scale > ctx_mask.exposure_scale * 2.0, (
+        f"senza mask la mediana deve essere dominata dall'oggetto scuro: full={ctx_full.exposure_scale:.3f} "
+        f"mask={ctx_mask.exposure_scale:.3f}")
+
+    # Fuori maschera restano < 64 pixel: fallback a tutti i pixel validi (retrocompatibilita').
+    ctx_all_masked = PipelineContext()
+    ToneMapper().forward(img, ctx_all_masked, mask_arr=np.full((h, w), 255, dtype=np.uint8))
+    assert abs(ctx_all_masked.exposure_scale - ctx_full.exposure_scale) < 1e-6
+    print(f"[OK] ToneMapper mask_arr: exposure sky={ctx_mask.exposure_scale:.4f} (full={ctx_full.exposure_scale:.3f})")
+
+
 def main():
     tests = [
         test_tone_mapper_hdr_max_rgb_preserves_chroma,
@@ -1707,6 +1934,10 @@ def main():
         test_spherical_dynamic_tangent_size_on_8k,
         test_spherical_wide_mask_fallback_no_clipping,
         test_blend_into_porter_duff_alpha,
+        test_lama_resolve_infer_size,
+        test_lama_infer_session_reuse_and_ranges,
+        test_select_engine_lama_manifest_and_fallback,
+        test_tone_mapper_forward_mask_excludes_dark_object,
     ]
     failures = 0
     for t in tests:

@@ -35,7 +35,8 @@ def _srgb_to_linear(arr):
 
 class ToneMapper:
 
-    def forward(self, img_arr, ctx):
+    def forward(self, img_arr, ctx, mask_arr=None):
+        """Tone map reversibile: la mediana per l'esposizione esclude i pixel mascherati."""
         ctx.is_float = img_arr.dtype != np.uint8
         ctx.exposure_scale = 1.0
         if img_arr.dtype == np.uint8:
@@ -48,7 +49,16 @@ class ToneMapper:
             ctx.is_hdr = True
             ctx.hdr_max = peak
             luma = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
-            valid = luma[luma > 1e-4]
+            luma_valid = luma > 1e-4
+            if mask_arr is not None:
+                mask2d = np.asarray(mask_arr)
+                if mask2d.ndim == 3:
+                    mask2d = mask2d[..., 0]
+                if mask2d.shape[:2] == luma.shape[:2]:
+                    outside = luma_valid & (mask2d <= 127)
+                    if int(np.count_nonzero(outside)) >= 64:
+                        luma_valid = outside
+            valid = luma[luma_valid]
             if valid.size > 0:
                 med = float(np.median(valid))
                 ctx.exposure_scale = float(np.clip(0.18 / max(med, 1e-4), 0.1, 12.0))

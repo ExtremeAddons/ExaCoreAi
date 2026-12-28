@@ -245,7 +245,7 @@ class ImageAIOrchestrator:
             else:
                 infer_crop_mask = (np.asarray(crop_mask) > 127).astype(np.uint8) * 255
 
-            in_img = tone_mapper.forward(crop_img, rctx)
+            in_img = tone_mapper.forward(crop_img, rctx, mask_arr=infer_crop_mask)
             in_mask = infer_crop_mask
             if in_mask.ndim == 3:
                 in_mask = in_mask[..., 0]
@@ -545,11 +545,9 @@ def _match_exposure(src_arr, out_arr, base_mask):
         src_luma = src_f[..., 0] if src_f.ndim == 3 else src_f
         out_luma = out_f[..., 0] if out_f.ndim == 3 else out_f
     is_uint8 = out_arr.dtype == np.uint8
-    # Esclude cielo sovraesposto e neri dall'anello di riferimento; fallback se troppo pochi.
-    if is_uint8:
-        valid = ring & (src_luma > 10.0) & (src_luma < 235.0) & (out_luma > 10.0) & (out_luma < 235.0)
-    else:
-        valid = ring & (src_luma > 0.01) & (src_luma < 1.5) & (out_luma > 0.01) & (out_luma < 1.5)
+    # Esclude solo neri/nulli: il cielo HDR molto luminoso resta nel riferimento
+    # (nessun tetto massimo sulla luminanza); fallback se troppo pochi.
+    valid = ring & (src_luma > 0.0001) & (out_luma > 0.0001)
     if np.count_nonzero(valid) < 64:
         valid = ring
     src_med = float(np.median(src_luma[valid]))
