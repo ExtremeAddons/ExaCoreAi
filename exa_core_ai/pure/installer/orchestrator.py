@@ -43,6 +43,7 @@ class Orchestrator:
         self.message_queue.put(("CANCELLED", "Cancellation requested by user.", 0.0))
 
     def _run_pipeline(self):
+        plan = None
         try:
             # -1.0 = barra indeterminata (attività a tempo sconosciuto); la UI oscilla
             self.message_queue.put(("RUNNING", "Reading configuration...", -1.0))
@@ -51,9 +52,27 @@ class Orchestrator:
 
             reader = ConfigReader(self.base_path)
             plan = reader.get_installation_plan()
-            if not plan.get("jobs", []):
+            jobs = plan.get("jobs", [])
+            if not jobs:
                 self.message_queue.put(("FINISHED", "No work to execute.", 1.0))
                 return
+
+            pending_jobs = [job for job in jobs if job.get("pending")]
+            skipped_jobs = len(jobs) - len(pending_jobs)
+
+            if not pending_jobs:
+                # Tutto gia installato e valido: riconcilia solo lo stato su disco (nessun download)
+                from .local_config_writer import LocalConfigWriter
+                LocalConfigWriter(plan).write_config()
+                self.message_queue.put(("FINISHED", "Everything is already installed.", 1.0))
+                return
+
+            if skipped_jobs:
+                self.message_queue.put((
+                    "RUNNING",
+                    f"{skipped_jobs} components already installed, skipping...",
+                    -1.0
+                ))
 
             self.message_queue.put(("RUNNING", "Starting downloads...", -1.0))
 
@@ -95,7 +114,7 @@ class Orchestrator:
             # exists on disk (assets downloaded before the failure) without any download.
             try:
                 from .local_config_writer import LocalConfigWriter
-                target_dir = os.path.join(self.base_path, "ExaCoreAi")
+                target_dir = (plan or {}).get("global_target_dir") or os.path.join(self.base_path, "ExaCoreAi")
                 if os.path.isdir(target_dir):
                     LocalConfigWriter.resync_from_disk(target_dir)
             except Exception:

@@ -146,7 +146,7 @@ class Draw:
         row.enabled = not is_installing
 
         if service_ok:
-            text = "Reinstall Exa AI Core"
+            text = "Update / Repair Exa AI Core"
         else:
             text = "Install Exa AI Core"
 

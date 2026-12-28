@@ -186,14 +186,20 @@ class DependencyManager:
 
     def execute_installations(self):
         jobs = self.plan.get("jobs", [])
-        runtime_jobs = [
-            job for job in jobs
-            if job.get("type") == "runtime"
-            and job.get("executable")
-            and job.get("dependencies")
-        ]
+        runtime_jobs = []
+        for job in jobs:
+            if job.get("type") != "runtime" or not job.get("executable"):
+                continue
+            if job.get("skip_dependencies"):
+                continue
+            if not job.get("dependencies_to_install", job.get("dependencies", [])):
+                continue
+            runtime_jobs.append(job)
 
-        total_deps = sum(len(job.get("dependencies", [])) for job in runtime_jobs)
+        total_deps = sum(
+            len(job.get("dependencies_to_install", job.get("dependencies", [])))
+            for job in runtime_jobs
+        )
         if total_deps == 0:
             return
 
@@ -209,7 +215,7 @@ class DependencyManager:
             target_path = job.get("target_path")
             executable = job.get("executable")
             args = job.get("args", [])
-            dependencies = job.get("dependencies", [])
+            dependencies = job.get("dependencies_to_install", job.get("dependencies", []))
             runtime_name = job.get("name", "default")
 
             executable_path = os.path.join(target_path, executable)

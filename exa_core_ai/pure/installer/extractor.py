@@ -21,6 +21,8 @@ import shutil
 import tarfile
 import zipfile
 
+from .installation_validator import ServiceValidator
+
 
 class ResourceExtractor:
     """
@@ -41,6 +43,9 @@ class ResourceExtractor:
 
         for job in jobs:
             self._check_cancel()
+            if job.get("skip_download"):
+                # Componente gia installato/valido: niente estrazione per questo job
+                continue
             target_path = job.get("target_path")
             name = job.get("name")
 
@@ -54,9 +59,29 @@ class ResourceExtractor:
                     if os.path.isfile(file_path):
                         self._process_file(file_path, target_path, name)
 
+            self._verify_extracted(job)
+
+    def _verify_extracted(self, job):
+        """Controlla che l'estrazione abbia prodotto i file richiesti (asset) o l'eseguibile (runtime)."""
+        target_path = job.get("target_path")
+        job_type = job.get("type")
+        if job_type == "asset":
+            if not ServiceValidator.asset_files_present(target_path, job.get("required_files", [])):
+                raise RuntimeError(
+                    f"Estrazione incompleta per la risorsa {job.get('name')}: "
+                    f"file richiesti mancanti in {target_path}"
+                )
+        elif job_type == "runtime":
+            if not ServiceValidator.is_runtime_complete(job):
+                raise RuntimeError(
+                    f"Estrazione incompleta per il runtime {job.get('name')}: eseguibile non trovato in {target_path}"
+                )
+
     def _process_file(self, file_path, extract_dir, name):
         try:
             self._check_cancel()
+            if file_path.endswith(".tmp"):
+                return
             contents_before = set(os.listdir(extract_dir))
 
             if tarfile.is_tarfile(file_path):

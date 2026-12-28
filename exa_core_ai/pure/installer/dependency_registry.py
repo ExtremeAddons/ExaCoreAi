@@ -16,12 +16,34 @@
 #   Copyright 2019 2026(C) Andrea Donati
 #
 
+import re
+
 
 class DependencyRegistry:
     """
     Centralized registry to map hardware profiles to specific pip dependencies and URLs.
     This replaces hardcoded logic and scales to PyTorch, TensorFlow, xFormers etc.
     """
+
+    # Nome del modulo importabile per ogni pacchetto pip dichiarato in service_config.json
+    _IMPORT_NAMES = {
+        "pillow": "PIL",
+        "opencv-python": "cv2",
+        "opencv-python-headless": "cv2",
+        "onnxruntime": "onnxruntime",
+        "safetensors": "safetensors",
+        "openexr": "OpenEXR",
+    }
+
+    @classmethod
+    def get_import_name(cls, dependency):
+        """Nome del modulo Python importabile per una dipendenza pip (es. 'Pillow==10.2.0' -> 'PIL')."""
+        base_name = re.split(r'[=<>!~\[]', str(dependency).strip())[0].strip().lower()
+        if base_name in cls._IMPORT_NAMES:
+            return cls._IMPORT_NAMES[base_name]
+        if base_name.startswith("onnxruntime"):
+            return "onnxruntime"
+        return base_name.replace("-", "_")
 
     @staticmethod
     def get_install_instructions(profile, dependency_base_name):

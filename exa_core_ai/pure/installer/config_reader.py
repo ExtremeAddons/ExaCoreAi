@@ -20,6 +20,7 @@ import os
 import urllib.request
 import urllib.error
 
+from .installation_validator import ServiceValidator
 from .platform_detector import PlatformDetector
 
 
@@ -39,11 +40,24 @@ class ConfigReader:
             self.base_path,
             self.local_config.get("target_folder_name", "ExaCoreAi")
         )
+        self.installed_config = self._read_installed_config()
 
 
     def _read_local_config(self):
         with open(self.config_path, "r", encoding="utf_8") as file:
             return json.load(file)
+
+    def _read_installed_config(self):
+        """Legge local_config.json (stato installato) dalla cartella target, se esiste."""
+        config_path = os.path.join(self.global_target_dir, "local_config.json")
+        if not os.path.isfile(config_path):
+            return {}
+        try:
+            with open(config_path, "r", encoding="utf_8") as file:
+                data = json.load(file)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
 
     def _fetch_remote_manifest(self, url):
         if not url:
@@ -80,14 +94,23 @@ class ConfigReader:
         except KeyError:
             return {}
 
-    def get_installation_plan(self):
+    def get_installation_plan(self, force=False):
         """
         Restituisce il piano universale completo per il download e la gestione dei pacchetti.
+
+        Con force=False (default) ogni job viene validato in locale (file richiesti, dimensioni
+        registrate, firma remota) e marcato con i flag di delta:
+        - pending=False / skip_download=True se gia installato e valido;
+        - pending=True / skip_download=True se la sola parte mancante sono le dipendenze pip;
+        - dependencies_to_install: solo le dipendenze effettivamente da installare.
+        force=True forza il reinstall completo di tutte le unita.
         """
         plan = {
             "global_target_dir": self.global_target_dir,
             "jobs": []
         }
+
+        installed_asset_state = self.installed_config.get("asset_state", {}) or {}
 
         local_runtimes = self.local_config.get("runtimes", {})
         manifest_runtimes = self.manifest.get("runtimes", {})
@@ -100,7 +123,7 @@ class ConfigReader:
             versions_node = engine_node.get("versions", {})
             resource_info = self._resolve_resource(versions_node, version)
 
-            plan["jobs"].append({
+            job = {
                 "type": "runtime",
                 "name": name,
                 "version": version,
@@ -111,7 +134,25 @@ class ConfigReader:
                 "package_manager": engine_node.get("package_manager"),
                 "args": engine_node.get("args", []),
                 "dependencies": runtime.get("dependencies", [])
-            })
+            }
+
+            runtime_complete = (not force) and ServiceValidator.is_runtime_complete(job)
+            if runtime_complete:
+                missing_dependencies = ServiceValidator.get_missing_dependencies(job)
+                if missing_dependencies is None:
+                    # Sonda non eseguibile: runtime considerato valido (evita riscarichi pesanti)
+                    missing_dependencies = []
+                job["skip_download"] = True
+                job["dependencies_to_install"] = missing_dependencies
+                job["skip_dependencies"] = not missing_dependencies
+                job["pending"] = bool(missing_dependencies)
+            else:
+                job["skip_download"] = False
+                job["dependencies_to_install"] = list(job["dependencies"])
+                job["skip_dependencies"] = not job["dependencies_to_install"]
+                job["pending"] = True
+
+            plan["jobs"].append(job)
 
         local_assets = self.local_config.get("assets", [])
         manifest_assets = self.manifest.get("assets", {})
@@ -130,7 +171,7 @@ class ConfigReader:
                     f"nessuna url o parti disponibili. Verificare che il manifest_url punti a un commit aggiornato."
                 )
 
-            plan["jobs"].append({
+            job = {
                 "type": "asset",
                 "name": name,
                 "version": version,
@@ -139,6 +180,14 @@ class ConfigReader:
                 "parts": resource_info.get("parts"),
                 "required_files": asset.get("required_files", []),
                 "target_path": os.path.join(self.global_target_dir, subfolder)
-            })
+            }
+
+            asset_complete = (not force) and ServiceValidator.is_asset_complete(
+                job, installed_asset_state.get(name)
+            )
+            job["pending"] = not asset_complete
+            job["skip_download"] = asset_complete
+
+            plan["jobs"].append(job)
 
         return plan

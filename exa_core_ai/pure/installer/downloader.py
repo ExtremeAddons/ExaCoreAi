@@ -88,7 +88,10 @@ class ResourceDownloader:
         if global_dir and not os.path.exists(global_dir):
             os.makedirs(global_dir, exist_ok=True)
 
-        jobs = [j for j in self.plan.get("jobs", []) if j.get("download_url") or j.get("parts")]
+        jobs = [
+            j for j in self.plan.get("jobs", [])
+            if (j.get("download_url") or j.get("parts")) and not j.get("skip_download")
+        ]
         total_jobs = len(jobs)
 
         if total_jobs == 0:
@@ -125,6 +128,7 @@ class ResourceDownloader:
                 self._download_multipart(parts, target_path, name, index + 1, total_jobs)
                 continue
 
+            tmp_destination = file_destination + ".tmp"
             try:
                 hasher = hashlib.sha256()
 
@@ -133,7 +137,7 @@ class ResourceDownloader:
 
                 downloaded_bytes = 0
 
-                with urllib.request.urlopen(url, timeout=30) as response, open(file_destination, "wb") as out_file:
+                with urllib.request.urlopen(url, timeout=30) as response, open(tmp_destination, "wb") as out_file:
                     while True:
                         self._check_cancel()
                         chunk = response.read(1048576)
@@ -155,6 +159,9 @@ class ResourceDownloader:
                 if expected_sha and calculated_sha != expected_sha:
                     raise ValueError(f"Controllo integrita fallito per la risorsa {name}")
 
+                # Sostituzione atomica: il file definitivo compare solo dopo verifica riuscita
+                os.replace(tmp_destination, file_destination)
+
                 if self.message_queue:
                     self.message_queue.put(("RUNNING", f"Downloaded {name} ({index + 1}/{total_jobs})", 1.0))
 
@@ -164,13 +171,20 @@ class ResourceDownloader:
             except (IOError, OSError) as error:
                 self._check_cancel()
                 raise RuntimeError(f"Errore di scrittura su disco per {name}: {error}")
+            finally:
+                # Pulisce sempre il temporaneo: su errore, integrita fallita o cancellazione
+                if os.path.exists(tmp_destination):
+                    try:
+                        os.remove(tmp_destination)
+                    except OSError:
+                        pass
 
     def _download_multipart(self, parts, target_dir, name, job_index, total_jobs):
         os.makedirs(target_dir, exist_ok=True)
 
         archive_path = os.path.join(target_dir, f"{name}.archive")
-        if os.path.exists(archive_path):
-            os.remove(archive_path)
+        # Archivio assemblato in un temporaneo: compare in definitivo solo a verifica completata
+        archive_tmp = archive_path + ".tmp"
 
         total_parts = len(parts)
         current_part_tmp = None
@@ -180,7 +194,7 @@ class ResourceDownloader:
         self._reset_file_counters()
 
         try:
-            with open(archive_path, "wb") as archive_out:
+            with open(archive_tmp, "wb") as archive_out:
                 for p_idx, part in enumerate(parts):
                     self._check_cancel()
 
@@ -223,20 +237,22 @@ class ResourceDownloader:
                     os.remove(current_part_tmp)
                     current_part_tmp = None
 
+            os.replace(archive_tmp, archive_path)
+
             if self.message_queue:
                 self.message_queue.put(("RUNNING", f"Downloaded {name} ({job_index}/{total_jobs})", 1.0))
 
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as error:
             self._check_cancel()
-            if current_part_tmp and os.path.exists(current_part_tmp):
-                os.remove(current_part_tmp)
-            if os.path.exists(archive_path):
-                os.remove(archive_path)
             raise RuntimeError(f"Errore di rete durante il download di {name}: {error}")
         except (IOError, OSError) as error:
             self._check_cancel()
-            if current_part_tmp and os.path.exists(current_part_tmp):
-                os.remove(current_part_tmp)
-            if os.path.exists(archive_path):
-                os.remove(archive_path)
             raise RuntimeError(f"Errore di scrittura su disco per {name}: {error}")
+        finally:
+            # Pulisce sempre temporanei: su errore, integrita fallita o cancellazione
+            for leftover in (current_part_tmp, archive_tmp):
+                if leftover and os.path.exists(leftover):
+                    try:
+                        os.remove(leftover)
+                    except OSError:
+                        pass

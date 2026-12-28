@@ -114,7 +114,8 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
     def _popup_install(self, context):
         layout = self.layout
         layout.separator()
-        layout.label(text="Warning: Independent runtimes and assets will be downloaded.", icon='INFO')
+        layout.label(text="Warning: Missing or outdated components will be downloaded.", icon='INFO')
+        layout.label(text="Already installed components are skipped.")
         layout.label(text="This process requires an active internet connection.")
         layout.label(text="Files will be extracted to your disk without altering Blender.")
 
