@@ -98,7 +98,10 @@ class HttpStatusError(NetworkError):
         detail = f"HTTP {self.status_code}"
         if self.reason:
             detail = f"{detail} {self.reason}"
-        super().__init__(f"Il server ha risposto con un errore ({detail}) per {url}")
+        super().__init__(
+            f"The update server returned an error ({detail}) for {url}. "
+            "Check your internet connection and try again later."
+        )
         self.category = "http"
 
 
@@ -197,12 +200,14 @@ def resolve_host(host, port=None, timeout=DEFAULT_DNS_TIMEOUT, cancel_event=None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise DnsResolutionError(
-                f"Timeout nella risoluzione del nome del server '{host}' ({timeout}s)"
+                f"Could not reach the update server: timed out resolving the server name "
+                f"'{host}' ({timeout}s). Check your internet connection and try again."
             )
         thread.join(min(0.1, remaining))
     if result["error"] is not None:
         raise DnsResolutionError(
-            f"Impossibile risolvere il nome del server '{host}': {result['error']}"
+            f"Could not reach the update server: unable to resolve the server name "
+            f"'{host}' ({result['error']}). Check your internet connection and try again."
         )
     return host
 
@@ -259,12 +264,24 @@ def classify_exception(error, url=""):
     if isinstance(error, InstallerError):
         return error
     if _looks_like_timeout(error):
-        return NetworkTimeoutError(f"Tempo scaduto durante la comunicazione con il server ({url})")
+        return NetworkTimeoutError(
+            f"The connection to the update server timed out ({url}). "
+            "Check your internet connection and try again."
+        )
     if _looks_like_dns(error):
-        return DnsResolutionError(f"Impossibile risolvere il nome del server per {url}")
+        return DnsResolutionError(
+            f"Could not reach the update server: unable to resolve the server name for {url}. "
+            "Check your internet connection and try again."
+        )
     if _looks_like_tls(error):
-        return NetworkError(f"Errore TLS/certificato durante la connessione a {url}: {error}")
-    return NetworkError(f"Errore di rete durante la comunicazione con {url}: {error}")
+        return NetworkError(
+            f"TLS/certificate error while connecting to {url}: {error}. "
+            "Check your internet connection or system date and try again."
+        )
+    return NetworkError(
+        f"Network error while contacting {url}: {error}. "
+        "Check your internet connection and try again."
+    )
 
 
 class HttpResponse:
@@ -406,10 +423,10 @@ class HttpClient:
         parsed = urllib.parse.urlsplit(url)
         scheme = (parsed.scheme or "https").lower()
         if scheme not in ("http", "https"):
-            raise NetworkError(f"Protocollo non supportato per {url}")
+            raise NetworkError(f"Unsupported protocol for {url}")
         host = _proxy_host_for_url(scheme, parsed.hostname)
         if not host:
-            raise NetworkError(f"URL non valido: {url}")
+            raise NetworkError(f"Invalid URL: {url}")
         default_port = 443 if scheme == "https" else 80
         resolve_host(host, parsed.port or default_port, self.dns_timeout, self.cancel_event)
 
@@ -463,11 +480,18 @@ class HttpClient:
             reason = getattr(error, "reason", error)
             if isinstance(reason, socket.gaierror):
                 raise DnsResolutionError(
-                    f"Impossibile risolvere il nome del server per {url}: {reason}"
+                    f"Could not reach the update server: unable to resolve the server name "
+                    f"for {url} ({reason}). Check your internet connection and try again."
                 ) from error
             if isinstance(reason, (socket.timeout, TimeoutError)):
-                raise NetworkTimeoutError(f"Tempo scaduto durante la connessione a {url}") from error
-            raise NetworkError(f"Errore di rete durante la connessione a {url}: {reason}") from error
+                raise NetworkTimeoutError(
+                    f"Connection to the update server timed out ({url}). "
+                    "Check your internet connection and try again."
+                ) from error
+            raise NetworkError(
+                f"Network error while connecting to {url}: {reason}. "
+                "Check your internet connection and try again."
+            ) from error
         except Exception as error:
             raise classify_exception(error, url) from error
         status_code = int(getattr(response, "status", 200) or 200)

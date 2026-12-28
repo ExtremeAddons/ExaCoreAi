@@ -64,7 +64,7 @@ class Draw:
         :param op_prefix: The operator prefix registered by the current addon (required).
         """
         if not op_prefix or not str(op_prefix).strip():
-            raise ValueError("Draw richiede op_prefix (non vuoto).")
+            raise ValueError("Draw requires op_prefix (non-empty).")
 
         self.op_prefix = str(op_prefix).strip()
         self.local_config_path = get_local_config_path(extreme_addons_path)
@@ -169,6 +169,10 @@ class Draw:
                 box_error.label(text=line)
             if len(wrapped_lines) > 8:
                 box_error.label(text="...")
+            dismiss_row = box_error.row(align=True)
+            dismiss_row.operator(
+                f'{self.op_prefix}.dismiss_install_error', text="OK", icon='CHECKMARK'
+            )
             col.separator()
 
         service_ok = self.installation_ok
@@ -205,10 +209,26 @@ class Draw:
 
 
 class EXAAICORE_OT_toggle_details(bpy.types.Operator):
-    """Operatore leggero per gestire il click sul menu a tendina senza toccare i tipi globali"""
+    """Lightweight operator to toggle the details dropdown without touching global types."""
     bl_label = "Toggle Details"
     bl_options = {'INTERNAL'}
 
     def execute(self, context):
         Draw.show_details_state = not Draw.show_details_state
+        return {'FINISHED'}
+
+
+class EXAAICORE_OT_dismiss_install_error(bpy.types.Operator):
+    """Clear the persistent installer error shown in the preferences panel."""
+    bl_label = "Dismiss Installer Error"
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        from . import get_registered_prefix
+        prop_name = f'{get_registered_prefix()}_exa_install_error'
+        wm = context.window_manager
+        if hasattr(wm, prop_name):
+            setattr(wm, prop_name, "")
+        if context.area:
+            context.area.tag_redraw()
         return {'FINISHED'}

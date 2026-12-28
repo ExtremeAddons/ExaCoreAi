@@ -50,7 +50,7 @@ class LocalConfigReader:
     def _load_data(self) -> dict:
         if not self.is_available():
             raise FileNotFoundError(
-                f"Configurazione locale non trovata in {self.config_path}. Eseguire prima l'installazione."
+                f"Local configuration not found in {self.config_path}. Run the installation first."
             )
         with open(self.config_path, "r", encoding="utf_8") as file:
             data = json.load(file)
@@ -67,7 +67,7 @@ class LocalConfigReader:
         data = self._load_data()
         bridge_path = data.get("bridge_in_path")
         if not bridge_path:
-            raise KeyError("Chiave 'bridge_in_path' mancante nella configurazione locale.")
+            raise KeyError("Missing 'bridge_in_path' key in local configuration.")
         return bridge_path
 
     def get_runtime_entry(self, runtime_name: str) -> dict:

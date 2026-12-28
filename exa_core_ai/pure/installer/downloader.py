@@ -235,7 +235,7 @@ class ResourceDownloader:
                         break
                     hasher.update(chunk)
         except OSError as error:
-            raise DiskError(f"Errore di lettura su disco per {name}: {error}") from error
+            raise DiskError(f"Could not read {name} from disk: {error}") from error
         return hasher
 
     def _file_matches_sha(self, path, expected_sha):
@@ -291,7 +291,7 @@ class ResourceDownloader:
                 except OperationCancelled:
                     raise
                 except InstallerError as error:
-                    message = "Download di '{}' non riuscito: {}".format(name, error)
+                    message = "Download failed for '{}': {}".format(name, error)
                     self._log(message, "ERROR")
                     raise InstallerError(message, category=error.category) from error
         finally:
@@ -326,7 +326,7 @@ class ResourceDownloader:
             if not os.path.exists(parent_dir):
                 os.makedirs(parent_dir, exist_ok=True)
         except OSError as error:
-            raise DiskError("Errore di creazione cartella {}: {}".format(parent_dir, error)) from error
+            raise DiskError("Could not create folder {}: {}".format(parent_dir, error)) from error
 
         parts = job.get("parts")
         if parts:
@@ -387,7 +387,7 @@ class ResourceDownloader:
             try:
                 part_offset = os.path.getsize(part_path)
             except OSError as error:
-                raise DiskError("Errore di lettura su disco per {}: {}".format(display_name, error)) from error
+                raise DiskError("Could not read {} from disk: {}".format(display_name, error)) from error
 
         headers = {}
         if part_offset > 0:
@@ -405,7 +405,7 @@ class ResourceDownloader:
             if error.status_code == 416 and part_offset > 0:
                 self._remove_file_quietly(part_path)
                 raise NetworkError(
-                    "Intervallo richiesto non valido per {}: riavvio del download".format(display_name)
+                    "Invalid requested range for {}: restarting download".format(display_name)
                 ) from error
             raise
 
@@ -417,7 +417,7 @@ class ResourceDownloader:
                 if start is not None and start != part_offset:
                     self._remove_file_quietly(part_path)
                     raise NetworkError(
-                        "Content-Range inatteso per {} ({}): riavvio del download".format(
+                        "Unexpected Content-Range for {} ({}): restarting download".format(
                             display_name, content_range
                         )
                     )
@@ -440,7 +440,7 @@ class ResourceDownloader:
                 out_file = open(part_path, mode)
             except OSError as error:
                 raise DiskError(
-                    "Errore di scrittura su disco per {}: {}".format(display_name, error)
+                    "Could not write {} to disk: {}".format(display_name, error)
                 ) from error
 
             try:
@@ -451,7 +451,7 @@ class ResourceDownloader:
                             out_file.write(chunk)
                         except OSError as error:
                             raise DiskError(
-                                "Errore di scrittura su disco per {}: {}".format(display_name, error)
+                                "Could not write {} to disk: {}".format(display_name, error)
                             ) from error
                         hasher.update(chunk)
                         downloaded_new += len(chunk)
@@ -465,7 +465,7 @@ class ResourceDownloader:
                         self._emit_status()
             except OSError as error:
                 raise DiskError(
-                    "Errore di scrittura su disco per {}: {}".format(display_name, error)
+                    "Could not write {} to disk: {}".format(display_name, error)
                 ) from error
         finally:
             try:
@@ -476,20 +476,20 @@ class ResourceDownloader:
         downloaded_total = part_offset + downloaded_new
         if total_size > 0 and downloaded_total != total_size:
             raise NetworkError(
-                "Download incompleto per {}: ricevuti {} byte su {}".format(
+                "Incomplete download for {}: received {} of {} bytes".format(
                     display_name, downloaded_total, total_size
                 )
             )
 
         calculated_sha = hasher.hexdigest()
         if expected_sha and calculated_sha != expected_sha:
-            raise IntegrityError("Controllo integrità fallito per la risorsa {}".format(display_name))
+            raise IntegrityError("Integrity check failed for resource {}".format(display_name))
 
         try:
             os.replace(part_path, destination)
         except OSError as error:
             raise DiskError(
-                "Errore di scrittura su disco per {}: {}".format(display_name, error)
+                "Could not write {} to disk: {}".format(display_name, error)
             ) from error
 
         self._finish_status(done_label, 1.0)
@@ -503,7 +503,7 @@ class ResourceDownloader:
         try:
             os.makedirs(target_dir, exist_ok=True)
         except OSError as error:
-            raise DiskError("Errore di creazione cartella {}: {}".format(target_dir, error)) from error
+            raise DiskError("Could not create folder {}: {}".format(target_dir, error)) from error
 
         archive_path = os.path.join(target_dir, "{}.archive".format(name))
         if os.path.isfile(archive_path) and os.path.getsize(archive_path) > 0:
@@ -552,7 +552,7 @@ class ResourceDownloader:
                         part_file = open(part_path, "rb")
                     except OSError as error:
                         raise DiskError(
-                            "Errore di lettura su disco per {}: {}".format(name, error)
+                            "Could not read {} from disk: {}".format(name, error)
                         ) from error
                     with part_file:
                         while True:
@@ -564,13 +564,13 @@ class ResourceDownloader:
                                 archive_out.write(chunk)
                             except OSError as error:
                                 raise DiskError(
-                                    "Errore di scrittura su disco per {}: {}".format(name, error)
+                                    "Could not write {} to disk: {}".format(name, error)
                                 ) from error
                             self._accumulate_download(len(chunk))
             os.replace(archive_tmp, archive_path)
         except OSError as error:
             raise DiskError(
-                "Errore di scrittura su disco per {}: {}".format(name, error)
+                "Could not write {} to disk: {}".format(name, error)
             ) from error
         finally:
             self._remove_file_quietly(archive_tmp)

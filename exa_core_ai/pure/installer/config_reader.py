@@ -132,12 +132,12 @@ class ConfigReader:
         try:
             _atomic_write_json(self.manifest_cache_path, payload)
         except OSError as error:
-            self._log("Impossibile salvare la copia locale del manifest: {}".format(error), "WARNING")
+            self._log("Could not save the local manifest copy: {}".format(error), "WARNING")
 
     def _fetch_remote_manifest(self, url):
         """Download the remote manifest with retries, conditional GET and offline cache."""
         if not url:
-            raise ValueError("Manca il manifest url nella configurazione")
+            raise ValueError("Missing manifest url in configuration")
 
         cache_entry = self._load_manifest_cache()
         cache_matches_url = bool(cache_entry and cache_entry.get("url") == url)
@@ -188,7 +188,7 @@ class ConfigReader:
                             self._log("Manifest not modified (HTTP 304); using cached copy.")
                             return cached_manifest
                         if status != 200:
-                            raise HttpStatusError(url, status, "risposta inattesa")
+                            raise HttpStatusError(url, status, "unexpected response")
                         payload = response.read_all()
                         etag = response.header("ETag", "") or ""
                         last_modified = response.header("Last-Modified", "") or ""
@@ -198,12 +198,12 @@ class ConfigReader:
                         manifest = json.loads(payload.decode("utf_8"))
                     except (UnicodeDecodeError, ValueError) as error:
                         raise InstallerError(
-                            "L'elenco aggiornamenti scaricato non è valido: {}".format(error),
+                            "The downloaded update list is not valid: {}".format(error),
                             category="manifest",
                         ) from error
                     if not isinstance(manifest, dict):
                         raise InstallerError(
-                            "L'elenco aggiornamenti scaricato non è valido (formato inatteso).",
+                            "The downloaded update list is not valid (unexpected format).",
                             category="manifest",
                         )
                     self._save_manifest_cache(url, manifest, etag, last_modified)
@@ -234,7 +234,7 @@ class ConfigReader:
         finally:
             client.close()
 
-        self.manifest_error = str(last_error or "Errore sconosciuto durante il download dell'elenco aggiornamenti")
+        self.manifest_error = str(last_error or "Unknown error while downloading the update list")
         self.manifest_http_status = getattr(last_error, "status_code", None)
         self._log("Manifest unavailable: {}".format(self.manifest_error), "ERROR")
 
@@ -243,13 +243,12 @@ class ConfigReader:
             self.manifest_fetched_at = cache_entry.get("fetched_at")
             if self.manifest_http_status:
                 message = (
-                    "Impossibile scaricare l'elenco aggiornamenti dal server (HTTP {}): "
-                    "uso l'elenco salvato il {}.".format(self.manifest_http_status, self.manifest_fetched_at)
+                    "Could not download the update list from the server (HTTP {}): "
+                    "using the saved list from {}.".format(self.manifest_http_status, self.manifest_fetched_at)
                 )
             else:
                 message = (
-                    "Nessuna connessione a internet: uso l'elenco degli aggiornamenti "
-                    "salvato il {}.".format(self.manifest_fetched_at)
+                    "No internet connection: using the saved update list from {}.".format(self.manifest_fetched_at)
                 )
             self._warn(message)
             return cached_manifest
@@ -289,17 +288,17 @@ class ConfigReader:
         if self.manifest_error:
             if self.manifest_http_status:
                 return (
-                    "Impossibile scaricare l'elenco aggiornamenti dal server (HTTP {}) e "
-                    "nessuna copia locale è disponibile. Componenti mancanti: {}. "
-                    "Riprova più tardi.".format(self.manifest_http_status, names)
+                    "Could not download the update list from the server (HTTP {}) and "
+                    "no local copy is available. Missing components: {}. "
+                    "Please try again later.".format(self.manifest_http_status, names)
                 )
             return (
-                "Nessuna connessione a internet e nessun elenco aggiornamenti salvato sul "
-                "computer. Componenti mancanti: {}. Connettiti a internet e riprova.".format(names)
+                "No internet connection and no saved update list on this computer. "
+                "Missing components: {}. Connect to the internet and try again.".format(names)
             )
         return (
-            "Impossibile scaricare i componenti mancanti: nessun URL di download "
-            "nell'elenco aggiornamenti per: {}.".format(names)
+            "Could not download the missing components: no download URL in the "
+            "update list for: {}.".format(names)
         )
 
     def get_installation_plan(self, force=False):
@@ -425,8 +424,8 @@ class ConfigReader:
 
         if self.manifest_error and not missing_without_source:
             self._warn(
-                "Nessuna connessione a internet: il controllo locale conferma che i "
-                "componenti installati sono già aggiornati.",
+                "No internet connection: the local check confirms the installed "
+                "components are already up to date.",
                 "INFO",
             )
 

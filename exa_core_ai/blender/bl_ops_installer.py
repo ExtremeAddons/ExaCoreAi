@@ -16,11 +16,9 @@
 #   Copyright 2019 2026(C) Andrea Donati
 #
 
-import math
 import os
 import queue
 import shutil
-import time
 
 import bpy
 from ..pure.file_lock import file_lock, is_lock_acquired
@@ -245,7 +243,7 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
                     # Keep the "Cancelling..." message visible until the pipeline confirms
                     self._indeterminate = True
                     continue
-                # -1.0 = activity with unknown duration: indeterminate oscillating bar
+                # -1.0 = activity with unknown duration: keep the last progress value stable
                 self._indeterminate = progress < 0.0
                 setattr(wm, self._prop('msg'), message)
                 setattr(wm, self._prop('detail'), detail)
@@ -279,8 +277,8 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
     def _handle_unexpected_stop(self, context):
         """Persist and display an error when the pipeline thread dies without a terminal message."""
         message = (
-            "L'installer si è interrotto inaspettatamente. "
-            "Controlla il log in ExaCoreAi/logs per i dettagli."
+            "The installer stopped unexpectedly. "
+            "Check the log in ExaCoreAi/logs for details."
         )
         try:
             from ..pure.installer.installer_log import InstallerLog
@@ -319,12 +317,6 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
                     return self._handle_unexpected_stop(context)
             if terminal is not None:
                 return self._handle_terminal(context, terminal)
-
-            if getattr(self, "_indeterminate", False):
-                # Animation of the indeterminate bar (the 0.1s timer drives redraws)
-                wm = context.window_manager
-                oscillation = 50.0 + 45.0 * math.sin(time.monotonic() * 3.0)
-                setattr(wm, self._prop('progress'), oscillation)
 
             if context.area:
                 context.area.tag_redraw()

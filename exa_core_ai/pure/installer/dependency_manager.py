@@ -223,7 +223,7 @@ class DependencyManager:
                 **_no_window_kwargs()
             )
         except OSError as error:
-            raise RuntimeError("Impossibile avviare pip per '{}': {}".format(dep_label, error)) from error
+            raise RuntimeError("Could not start pip for '{}': {}".format(dep_label, error)) from error
 
         lines_queue = queue.Queue()
 
@@ -253,7 +253,7 @@ class DependencyManager:
                     if (now - last_output) > PIP_STALL_TIMEOUT:
                         self._terminate_process(process)
                         raise NetworkTimeoutError(
-                            "L'installazione di '{}' è bloccata da {}s: pip non risponde.".format(
+                            "Installing '{}' stalled for {}s: pip is not responding.".format(
                                 dep_label, int(PIP_STALL_TIMEOUT)
                             )
                         )
@@ -407,7 +407,7 @@ class DependencyManager:
                                 "ERROR",
                             )
                             raise RuntimeError(
-                                f"Errore durante l'installazione di '{dep}' (anche il fallback CPU è fallito):\n{error_tail}"
+                                f"Error installing '{dep}' (the CPU fallback also failed):\n{error_tail}"
                             )
                         installed_dependencies.extend(['onnxruntime'])
                     else:
@@ -417,7 +417,7 @@ class DependencyManager:
                             "ERROR",
                         )
                         raise RuntimeError(
-                            f"Errore durante l'installazione di '{dep}':\n{error_tail}"
+                            f"Error installing '{dep}':\n{error_tail}"
                         )
                 else:
                     # Record the actually installed dependency names

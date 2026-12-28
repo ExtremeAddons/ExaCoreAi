@@ -71,7 +71,7 @@ def file_lock(path, timeout=0.0, poll_interval=0.1):
     timeout=None attende indefinitamente; timeout=0 tenta una sola volta.
     """
     if not path:
-        raise ValueError("Percorso lock non valido.")
+        raise ValueError("Invalid lock path.")
     key = os.path.abspath(path)
 
     with _held_guard:

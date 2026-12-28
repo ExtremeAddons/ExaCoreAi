@@ -40,6 +40,11 @@ di Blender ed evita il blocco o il crash dell interfaccia utente.
 * Gestione Dinamica dei Percorsi: Non scrivere mai percorsi assoluti nel codice o nei file JSON. Usa sempre os.path per
 * costruire i percorsi a runtime basandoti sulla posizione effettiva dell addon nel computer dell utente.
 *
+* Messaggi Utente in Inglese: tutti i messaggi mostrati all utente finale (UI, pannelli, errori, warning, stato, errori
+* persistiti) devono essere sempre in lingua inglese, chiari e non troppo tecnici, con un suggerimento azionabile
+* (es. "Check your internet connection and try again."). I dettagli tecnici (URL, eccezioni, codici, traceback) vanno
+* solo nei log, non nel messaggio principale.
+*
 
 ## 4. Importazione moduli python
 * Per importare una funzione o una classe o qualsiasi altra cosa che è parte costruita nel progetto, usa sempre il . relativo.

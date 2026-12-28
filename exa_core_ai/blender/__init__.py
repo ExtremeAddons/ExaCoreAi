@@ -78,11 +78,11 @@ def register_ai_exa_core(tasks_dir=None, data_dir=None, addon_root=None, op_pref
     import bpy
 
     if not op_prefix or not str(op_prefix).strip():
-        raise ValueError("register_ai_exa_core richiede op_prefix (non vuoto).")
+        raise ValueError("register_ai_exa_core requires op_prefix (non-empty).")
     op_prefix = str(op_prefix).strip()
 
     from .icons import register_custom_icons
-    from .bl_draw import EXAAICORE_OT_toggle_details
+    from .bl_draw import EXAAICORE_OT_dismiss_install_error, EXAAICORE_OT_toggle_details
     from .bl_ops_installer import EXAAICORE_OT_installer
     from ..pure.paths import set_addon_identity, set_data_dir
     from ..pure.py_bridge import get_builtin_workers_dir
@@ -112,6 +112,7 @@ def register_ai_exa_core(tasks_dir=None, data_dir=None, addon_root=None, op_pref
     # i bl_idname non collidono mai.
     _register_operator(EXAAICORE_OT_installer, op_prefix, 'install_microservice')
     _register_operator(EXAAICORE_OT_toggle_details, op_prefix, 'toggle_details')
+    _register_operator(EXAAICORE_OT_dismiss_install_error, op_prefix, 'dismiss_install_error')
 
     _register_window_manager_properties(op_prefix)
 
@@ -125,7 +126,11 @@ def unregister_ai_exa_core():
     import bpy
 
     from .icons import unregister_custom_icons
-    from .bl_draw import EXAAICORE_OT_toggle_details, invalidate_status_cache
+    from .bl_draw import (
+        EXAAICORE_OT_dismiss_install_error,
+        EXAAICORE_OT_toggle_details,
+        invalidate_status_cache,
+    )
     from .bl_ops_installer import EXAAICORE_OT_installer
     from ..pure.py_bridge import close_bridge
     from ..pure.paths import get_default_runtime
@@ -166,7 +171,11 @@ def unregister_ai_exa_core():
         if hasattr(wm, prop_name):
             delattr(wm, prop_name)
 
-    for cls in (EXAAICORE_OT_toggle_details, EXAAICORE_OT_installer):
+    for cls in (
+        EXAAICORE_OT_dismiss_install_error,
+        EXAAICORE_OT_toggle_details,
+        EXAAICORE_OT_installer,
+    ):
         try:
             bpy.utils.unregister_class(cls)
         except Exception:

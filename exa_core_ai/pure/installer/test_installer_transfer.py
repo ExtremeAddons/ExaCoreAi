@@ -24,6 +24,7 @@ Run from the Blender addon root:
 """
 
 import hashlib
+import io
 import json
 import os
 import queue
@@ -34,6 +35,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -42,7 +44,15 @@ _PARENT_ROOT = os.path.dirname(_CORE_ROOT)
 if _PARENT_ROOT not in sys.path:
     sys.path.insert(0, _PARENT_ROOT)
 
-from exa_core_ai.pure.installer import config_reader, dependency_manager, downloader, extractor, http_client, orchestrator  # noqa: E402
+from exa_core_ai.pure.installer import (  # noqa: E402
+    config_reader,
+    dependency_manager,
+    downloader,
+    extractor,
+    http_client,
+    local_config_writer,
+    orchestrator,
+)
 from exa_core_ai.pure.installer.http_client import (  # noqa: E402
     DnsResolutionError,
     HttpClient,
@@ -52,6 +62,7 @@ from exa_core_ai.pure.installer.http_client import (  # noqa: E402
     sleep_with_cancel,
     resolve_host,
 )
+from exa_core_ai.pure.installer.installation_validator import compute_deps_hash  # noqa: E402
 
 os.environ.setdefault("NO_PROXY", "127.0.0.1,localhost")
 os.environ.setdefault("no_proxy", "127.0.0.1,localhost")
@@ -62,9 +73,55 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    block_on_close = False
 
     def handle_error(self, request, client_address):
         pass
+
+
+class _ListLog:
+    """Minimal installer-log stub collecting every written line."""
+
+    def __init__(self):
+        self.entries = []
+
+    def write(self, message, level="INFO"):
+        self.entries.append((level, str(message)))
+
+
+def _closed_local_url():
+    """Reserve then release a localhost port and return its now-dead base URL."""
+    reserve = _ServerContext(_NoOpHandler)
+    base_url = reserve.base_url
+    reserve.server.server_close()
+    return base_url
+
+
+def _single_job_plan(tmp_dir, url, payload, sha=None, name="asset.bin"):
+    """Build a one-job asset plan and return (plan, destination path)."""
+    destination = os.path.join(tmp_dir, name)
+    job = {
+        "type": "asset",
+        "name": name,
+        "download_url": url,
+        "sha256": sha if sha is not None else hashlib.sha256(payload).hexdigest(),
+        "required_files": [],
+        "target_path": destination,
+    }
+    return {"global_target_dir": tmp_dir, "jobs": [job]}, destination
+
+
+def _write_service_config(base_dir, manifest_url, runtimes=None, assets=None):
+    """Write a minimal service_config.json in base_dir and return its path."""
+    path = os.path.join(base_dir, "service_config.json")
+    with open(path, "w", encoding="utf-8") as config_file:
+        json.dump({
+            "manifest_url": manifest_url,
+            "target_folder_name": "ExaCoreAi",
+            "runtimes": runtimes or {},
+            "assets": assets or [],
+        }, config_file)
+    return path
 
 
 class _NoOpHandler(BaseHTTPRequestHandler):
@@ -108,6 +165,7 @@ class DownloaderResumeTests(unittest.TestCase):
             "RETRY_BASE_DELAY": downloader.RETRY_BASE_DELAY,
             "RETRY_MAX_DELAY": downloader.RETRY_MAX_DELAY,
             "READ_TIMEOUT": downloader.READ_TIMEOUT,
+            "DOWNLOAD_CHUNK_SIZE": downloader.DOWNLOAD_CHUNK_SIZE,
         }
         downloader.MAX_FILE_ATTEMPTS = 3
         downloader.RETRY_BASE_DELAY = 0.05
@@ -302,6 +360,482 @@ class DownloaderResumeTests(unittest.TestCase):
         timer.cancel()
         self.assertLess(elapsed, 1.5)
 
+    def test_blackhole_stall_times_out_with_range_resume(self):
+        payload = bytes(range(256)) * 2000
+        downloader.READ_TIMEOUT = 0.4
+        downloader.DOWNLOAD_CHUNK_SIZE = 4096
+        requests_seen = []
+        release = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            first_stall_done = False
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                range_header = self.headers.get("Range")
+                requests_seen.append(range_header)
+                start = int(range_header.split("=")[1].split("-")[0]) if range_header else 0
+                body = payload[start:]
+                if not Handler.first_stall_done:
+                    Handler.first_stall_done = True
+                    self.send_response(206 if range_header else 200)
+                    if range_header:
+                        self.send_header(
+                            "Content-Range",
+                            "bytes {}-{}/{}".format(start, len(payload) - 1, len(payload)),
+                        )
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(body[:20000])
+                        self.wfile.flush()
+                        release.wait(5.0)
+                        self.wfile.write(body[20000:])
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    self.close_connection = True
+                    return
+                self.send_response(206 if range_header else 200)
+                if range_header:
+                    self.send_header(
+                        "Content-Range",
+                        "bytes {}-{}/{}".format(start, len(payload) - 1, len(payload)),
+                    )
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+
+        with _ServerContext(Handler) as server:
+            plan, destination = self._single_job_plan(server.base_url + "/asset.bin", payload)
+            try:
+                downloader.ResourceDownloader(plan).execute_downloads()
+            finally:
+                release.set()
+
+        with open(destination, "rb") as result_file:
+            self.assertEqual(result_file.read(), payload)
+        self.assertFalse(os.path.exists(destination + ".part"))
+        self.assertEqual(len(requests_seen), 2)
+        self.assertIsNone(requests_seen[0])
+        self.assertTrue(requests_seen[1].startswith("bytes="))
+
+    def test_heartbeat_emits_waiting_detail_during_stall(self):
+        payload = b"H" * 8192
+        downloader.READ_TIMEOUT = 6.0
+        downloader.DOWNLOAD_CHUNK_SIZE = 4096
+        messages = queue.Queue()
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                try:
+                    self.wfile.write(payload[:4096])
+                    self.wfile.flush()
+                    time.sleep(3.0)
+                    self.wfile.write(payload[4096:])
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                self.close_connection = True
+
+        with _ServerContext(Handler) as server:
+            plan, destination = self._single_job_plan(server.base_url + "/asset.bin", payload)
+            downloader.ResourceDownloader(plan, message_queue=messages).execute_downloads()
+
+        with open(destination, "rb") as result_file:
+            self.assertEqual(result_file.read(), payload)
+        emitted = []
+        while not messages.empty():
+            emitted.append(messages.get_nowait())
+        self.assertTrue(emitted)
+        self.assertTrue(all(len(item) == 4 and item[0] == "RUNNING" for item in emitted))
+        self.assertTrue(any("waiting" in item[3] for item in emitted))
+
+    def test_cancel_during_active_download_raises_quickly(self):
+        downloader.READ_TIMEOUT = 2.0
+        downloader.DOWNLOAD_CHUNK_SIZE = 64
+        stop_server = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(1024 * 1024))
+                self.end_headers()
+                chunk = b"c" * 64
+                try:
+                    while not stop_server.is_set():
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                        stop_server.wait(0.15)
+                except OSError:
+                    pass
+                self.close_connection = True
+
+        cancel_event = threading.Event()
+        errors = []
+        with _ServerContext(Handler) as server:
+            plan, destination = self._single_job_plan(server.base_url + "/asset.bin", b"x" * 100)
+            worker = threading.Thread(
+                target=lambda: self._run_download_expecting_error(plan, cancel_event, errors)
+            )
+            worker.start()
+            try:
+                part_path = destination + ".part"
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if os.path.exists(part_path):
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(os.path.exists(part_path))
+                time.sleep(0.4)
+
+                started = time.monotonic()
+                cancel_event.set()
+                worker.join(timeout=3.0)
+                elapsed = time.monotonic() - started
+            finally:
+                stop_server.set()
+
+        self.assertFalse(worker.is_alive())
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], OperationCancelled)
+        self.assertFalse(os.path.exists(destination))
+        self.assertTrue(os.path.exists(destination + ".part"))
+        self.assertGreater(os.path.getsize(destination + ".part"), 0)
+
+    @staticmethod
+    def _run_download_expecting_error(plan, cancel_event, errors):
+        try:
+            downloader.ResourceDownloader(plan, cancel_event=cancel_event).execute_downloads()
+        except BaseException as error:  # recorded for the main thread
+            errors.append(error)
+
+    def test_http_403_and_404_are_not_retried(self):
+        for status in (403, 404):
+            with self.subTest(status=status):
+                requests_seen = []
+
+                class Handler(BaseHTTPRequestHandler):
+                    protocol_version = "HTTP/1.1"
+
+                    def log_message(self, *args):
+                        pass
+
+                    def do_GET(self):
+                        requests_seen.append(self.path)
+                        self.send_response(status)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+
+                with _ServerContext(Handler) as server:
+                    plan, destination = self._single_job_plan(
+                        server.base_url + "/asset.bin",
+                        b"irrelevant",
+                        name="asset_{}.bin".format(status),
+                    )
+                    with self.assertRaises(InstallerError) as context:
+                        downloader.ResourceDownloader(plan).execute_downloads()
+                self.assertEqual(len(requests_seen), 1)
+                self.assertEqual(context.exception.category, "http")
+                self.assertIn(str(status), str(context.exception))
+                self.assertIn("Check your internet connection", str(context.exception))
+                self.assertFalse(os.path.exists(destination))
+
+    def test_retryable_http_statuses_are_retried(self):
+        payload = b"retry-payload" * 100
+        for status in (408, 429, 500, 502, 503, 504):
+            with self.subTest(status=status):
+                state = {"count": 0}
+
+                class Handler(BaseHTTPRequestHandler):
+                    protocol_version = "HTTP/1.1"
+
+                    def log_message(self, *args):
+                        pass
+
+                    def do_GET(self):
+                        state["count"] += 1
+                        if state["count"] == 1:
+                            self.send_response(status)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        self.wfile.flush()
+
+                with _ServerContext(Handler) as server:
+                    plan, destination = self._single_job_plan(
+                        server.base_url + "/asset.bin",
+                        payload,
+                        name="retry_{}.bin".format(status),
+                    )
+                    downloader.ResourceDownloader(plan).execute_downloads()
+                self.assertEqual(state["count"], 2)
+                with open(destination, "rb") as result_file:
+                    self.assertEqual(result_file.read(), payload)
+
+    def test_416_on_range_removes_part_and_downloads_from_zero(self):
+        payload = b"fresh-payload" * 200
+        requests_seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                range_header = self.headers.get("Range")
+                requests_seen.append(range_header)
+                if range_header:
+                    self.send_response(416)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+
+        with _ServerContext(Handler) as server:
+            plan, destination = self._single_job_plan(server.base_url + "/asset.bin", payload)
+            with open(destination + ".part", "wb") as part_file:
+                part_file.write(b"garbage" * 10)
+            downloader.ResourceDownloader(plan).execute_downloads()
+
+        with open(destination, "rb") as result_file:
+            self.assertEqual(result_file.read(), payload)
+        self.assertFalse(os.path.exists(destination + ".part"))
+        self.assertEqual(len(requests_seen), 2)
+        self.assertTrue(requests_seen[0].startswith("bytes="))
+        self.assertIsNone(requests_seen[1])
+
+    def test_206_wrong_content_range_start_restarts_clean(self):
+        payload = b"content-range-test" * 300
+        requests_seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                range_header = self.headers.get("Range")
+                requests_seen.append(range_header)
+                if range_header and len(requests_seen) == 1:
+                    body = payload[123:]
+                    self.send_response(206)
+                    self.send_header(
+                        "Content-Range",
+                        "bytes 123-{}/{}".format(len(payload) - 1, len(payload)),
+                    )
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(body)
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+
+        with _ServerContext(Handler) as server:
+            plan, destination = self._single_job_plan(server.base_url + "/asset.bin", payload)
+            with open(destination + ".part", "wb") as part_file:
+                part_file.write(b"z" * 50)
+            downloader.ResourceDownloader(plan).execute_downloads()
+
+        with open(destination, "rb") as result_file:
+            self.assertEqual(result_file.read(), payload)
+        self.assertFalse(os.path.exists(destination + ".part"))
+        self.assertEqual(len(requests_seen), 2)
+        self.assertTrue(requests_seen[0].startswith("bytes=50"))
+        self.assertIsNone(requests_seen[1])
+
+    def test_200_ignoring_range_restarts_clean(self):
+        payload = b"full-body-ignoring-range" * 200
+        requests_seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests_seen.append(self.headers.get("Range"))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+
+        with _ServerContext(Handler) as server:
+            plan, destination = self._single_job_plan(server.base_url + "/asset.bin", payload)
+            with open(destination + ".part", "wb") as part_file:
+                part_file.write(b"stale-content")
+            downloader.ResourceDownloader(plan).execute_downloads()
+
+        with open(destination, "rb") as result_file:
+            self.assertEqual(result_file.read(), payload)
+        self.assertFalse(os.path.exists(destination + ".part"))
+        self.assertEqual(len(requests_seen), 1)
+        self.assertTrue(requests_seen[0].startswith("bytes="))
+
+    def test_disk_error_when_parent_path_is_a_file(self):
+        payload = b"disk-error-payload"
+        requests_seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests_seen.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+
+        blocker = os.path.join(self.tmp_dir, "blocker")
+        with open(blocker, "w", encoding="utf-8") as handle:
+            handle.write("not a directory")
+        destination = os.path.join(blocker, "asset.bin")
+        with _ServerContext(Handler) as server:
+            plan = {
+                "global_target_dir": self.tmp_dir,
+                "jobs": [{
+                    "type": "asset",
+                    "name": "asset.bin",
+                    "download_url": server.base_url + "/asset.bin",
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "required_files": [],
+                    "target_path": destination,
+                }],
+            }
+            with self.assertRaises(InstallerError) as context:
+                downloader.ResourceDownloader(plan).execute_downloads()
+        self.assertEqual(len(requests_seen), 1)
+        self.assertEqual(context.exception.category, "disk")
+        self.assertIn("asset.bin", str(context.exception))
+        self.assertFalse(os.path.exists(destination))
+
+    def test_disk_error_on_replace_is_not_retried(self):
+        payload = b"replace-failure" * 100
+        requests_seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests_seen.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+
+        with _ServerContext(Handler) as server:
+            plan, destination = self._single_job_plan(server.base_url + "/asset.bin", payload)
+            with mock.patch.object(
+                downloader.os, "replace", side_effect=OSError("disk full")
+            ):
+                with self.assertRaises(InstallerError) as context:
+                    downloader.ResourceDownloader(plan).execute_downloads()
+        self.assertEqual(len(requests_seen), 1)
+        self.assertEqual(context.exception.category, "disk")
+        self.assertFalse(os.path.exists(destination))
+
+    def test_resume_after_connection_drop_with_urllib_fallback(self):
+        payload = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 90000
+        requests_seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            dropped = False
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                range_header = self.headers.get("Range")
+                requests_seen.append(range_header)
+                if range_header:
+                    start = int(range_header.split("=")[1].split("-")[0])
+                    body = payload[start:]
+                    self.send_response(206)
+                    self.send_header(
+                        "Content-Range",
+                        "bytes {}-{}/{}".format(start, len(payload) - 1, len(payload)),
+                    )
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                    return
+                if not Handler.dropped:
+                    Handler.dropped = True
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    half = len(payload) // 2
+                    self.wfile.write(payload[:half])
+                    self.wfile.flush()
+                    try:
+                        self.connection.close()
+                    except OSError:
+                        pass
+                    self.close_connection = True
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+
+        with _ServerContext(Handler) as server:
+            plan, destination = self._single_job_plan(server.base_url + "/asset.bin", payload)
+            with mock.patch.object(http_client, "requests", None):
+                downloader.ResourceDownloader(plan).execute_downloads()
+
+        with open(destination, "rb") as result_file:
+            self.assertEqual(result_file.read(), payload)
+        self.assertFalse(os.path.exists(destination + ".part"))
+        self.assertTrue(any(header and header.startswith("bytes=") for header in requests_seen))
+
 
 class MultipartDownloadTests(unittest.TestCase):
     """Tests for multipart downloads that keep completed parts."""
@@ -404,6 +938,123 @@ class MultipartDownloadTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(target_dir, "bundle.part01")))
         self.assertTrue(any(name == "part01" and header for name, header in seen_ranges))
 
+    def _multipart_plan(self, base_url, target_dir, part0, part1):
+        return {
+            "global_target_dir": self.tmp_dir,
+            "jobs": [{
+                "type": "asset",
+                "name": "bundle",
+                "required_files": ["a.txt"],
+                "target_path": target_dir,
+                "parts": [
+                    {
+                        "url": base_url + "/bundle.tar.part00",
+                        "sha256": hashlib.sha256(part0).hexdigest(),
+                    },
+                    {
+                        "url": base_url + "/bundle.tar.part01",
+                        "sha256": hashlib.sha256(part1).hexdigest(),
+                    },
+                ],
+            }],
+        }
+
+    def test_all_parts_already_valid_skips_http_and_assembles(self):
+        part0 = b"P0" * 500
+        part1 = b"P1" * 500
+        requests_seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests_seen.append(self.path)
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        with _ServerContext(Handler) as server:
+            target_dir = os.path.join(self.tmp_dir, "bundle_valid")
+            os.makedirs(target_dir, exist_ok=True)
+            with open(os.path.join(target_dir, "bundle.part00"), "wb") as handle:
+                handle.write(part0)
+            with open(os.path.join(target_dir, "bundle.part01"), "wb") as handle:
+                handle.write(part1)
+            plan = self._multipart_plan(server.base_url, target_dir, part0, part1)
+            downloader.ResourceDownloader(plan).execute_downloads()
+
+        self.assertEqual(requests_seen, [])
+        with open(os.path.join(target_dir, "bundle.archive"), "rb") as archive_file:
+            self.assertEqual(archive_file.read(), part0 + part1)
+        self.assertFalse(os.path.exists(os.path.join(target_dir, "bundle.part00")))
+        self.assertFalse(os.path.exists(os.path.join(target_dir, "bundle.part01")))
+
+    def test_part_with_wrong_sha_is_redownloaded(self):
+        part0 = b"GOOD0" * 500
+        part1 = b"GOOD1" * 500
+        requests_seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests_seen.append(self.path)
+                payload = part0 if self.path.endswith("part00") else part1
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+
+        with _ServerContext(Handler) as server:
+            target_dir = os.path.join(self.tmp_dir, "bundle_redownload")
+            os.makedirs(target_dir, exist_ok=True)
+            with open(os.path.join(target_dir, "bundle.part00"), "wb") as handle:
+                handle.write(b"WRONG" * 100)
+            with open(os.path.join(target_dir, "bundle.part01"), "wb") as handle:
+                handle.write(part1)
+            plan = self._multipart_plan(server.base_url, target_dir, part0, part1)
+            downloader.ResourceDownloader(plan).execute_downloads()
+
+        self.assertEqual(requests_seen, ["/bundle.tar.part00"])
+        with open(os.path.join(target_dir, "bundle.archive"), "rb") as archive_file:
+            self.assertEqual(archive_file.read(), part0 + part1)
+
+    def test_existing_archive_skips_multipart(self):
+        requests_seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests_seen.append(self.path)
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        with _ServerContext(Handler) as server:
+            target_dir = os.path.join(self.tmp_dir, "bundle_existing")
+            os.makedirs(target_dir, exist_ok=True)
+            archive_path = os.path.join(target_dir, "bundle.archive")
+            with open(archive_path, "wb") as archive_file:
+                archive_file.write(b"existing-archive")
+            plan = self._multipart_plan(server.base_url, target_dir, b"P0", b"P1")
+            downloader.ResourceDownloader(plan).execute_downloads()
+
+        self.assertEqual(requests_seen, [])
+        with open(archive_path, "rb") as archive_file:
+            self.assertEqual(archive_file.read(), b"existing-archive")
+        self.assertFalse(os.path.exists(os.path.join(target_dir, "bundle.part00")))
+
 
 class HttpClientDnsTests(unittest.TestCase):
     """Tests for DNS timeout and cancellation."""
@@ -415,9 +1066,10 @@ class HttpClientDnsTests(unittest.TestCase):
 
         with mock.patch.object(http_client.socket, "getaddrinfo", side_effect=slow_getaddrinfo):
             started = time.monotonic()
-            with self.assertRaises(DnsResolutionError):
+            with self.assertRaises(DnsResolutionError) as context:
                 resolve_host("slow.invalid", timeout=0.15)
             self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn("Check your internet connection", str(context.exception))
 
     def test_resolve_host_cancel(self):
         def slow_getaddrinfo(*args, **kwargs):
@@ -443,6 +1095,7 @@ class ManifestCacheTests(unittest.TestCase):
             "MANIFEST_FETCH_ATTEMPTS": config_reader.MANIFEST_FETCH_ATTEMPTS,
             "MANIFEST_RETRY_BASE_DELAY": config_reader.MANIFEST_RETRY_BASE_DELAY,
             "MANIFEST_RETRY_MAX_DELAY": config_reader.MANIFEST_RETRY_MAX_DELAY,
+            "MANIFEST_READ_TIMEOUT": config_reader.MANIFEST_READ_TIMEOUT,
         }
         config_reader.MANIFEST_FETCH_ATTEMPTS = 2
         config_reader.MANIFEST_RETRY_BASE_DELAY = 0.05
@@ -517,7 +1170,7 @@ class ManifestCacheTests(unittest.TestCase):
             self.assertEqual(offline.manifest, manifest_payload)
             self.assertTrue(offline.manifest_from_cache)
             self.assertIsNotNone(offline.manifest_error)
-            self.assertTrue(any("Nessuna connessione" in warning for warning in offline.warnings))
+            self.assertTrue(any("No internet connection" in warning for warning in offline.warnings))
 
         self.assertEqual(requests_seen, [None, etag])
 
@@ -542,8 +1195,418 @@ class ManifestCacheTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as context:
                 reader.get_installation_plan()
             message = str(context.exception)
-            self.assertIn("Nessuna connessione a internet", message)
+            self.assertIn("No internet connection", message)
             self.assertIn("missing_asset", message)
+
+    def test_conditional_get_and_offline_fallback_with_urllib(self):
+        manifest_payload = {
+            "runtimes": {},
+            "assets": {
+                "demo": {"Universal": {"Universal": {"url": "http://example.invalid/demo", "sha256": "a" * 64}}}
+            },
+        }
+        etag = '"urllib-etag"'
+        requests_seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                request_etag = self.headers.get("If-None-Match")
+                requests_seen.append(request_etag)
+                if request_etag == etag:
+                    self.send_response(304)
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                body = json.dumps(manifest_payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("ETag", etag)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+
+        with _ServerContext(Handler) as server:
+            config_path = self._write_service_config(server.base_url + "/exa_manifest.json")
+            with mock.patch.object(config_reader, "get_service_config_path", lambda: config_path), \
+                    mock.patch.object(http_client, "requests", None):
+                first = config_reader.ConfigReader(self.base_dir)
+                self.assertEqual(first.manifest, manifest_payload)
+                self.assertFalse(first.manifest_from_cache)
+                self.assertTrue(os.path.isfile(first.manifest_cache_path))
+                second = config_reader.ConfigReader(self.base_dir)
+                self.assertEqual(second.manifest, manifest_payload)
+                self.assertTrue(second.manifest_from_cache)
+                self.assertEqual(second.warnings, [])
+        self.assertEqual(requests_seen, [None, etag])
+
+    def test_cancel_during_manifest_fetch_raises_operation_cancelled(self):
+        config_reader.MANIFEST_READ_TIMEOUT = 0.4
+        config_reader.MANIFEST_FETCH_ATTEMPTS = 3
+        release = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                release.wait(3.0)
+
+        cancel_event = threading.Event()
+        timer = threading.Timer(0.1, cancel_event.set)
+        timer.start()
+        try:
+            with _ServerContext(Handler) as server:
+                config_path = self._write_service_config(server.base_url + "/exa_manifest.json")
+                with mock.patch.object(config_reader, "get_service_config_path", lambda: config_path):
+                    started = time.monotonic()
+                    with self.assertRaises(OperationCancelled):
+                        config_reader.ConfigReader(self.base_dir, cancel_event=cancel_event)
+                    elapsed = time.monotonic() - started
+        finally:
+            timer.cancel()
+            release.set()
+        self.assertLess(elapsed, 2.0)
+
+    def test_cancel_during_manifest_retry_backoff(self):
+        config_reader.MANIFEST_FETCH_ATTEMPTS = 3
+        config_reader.MANIFEST_RETRY_BASE_DELAY = 5.0
+        config_reader.MANIFEST_RETRY_MAX_DELAY = 5.0
+        config_reader.MANIFEST_READ_TIMEOUT = 2.0
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        cancel_event = threading.Event()
+        timer = threading.Timer(0.2, cancel_event.set)
+        timer.start()
+        try:
+            with _ServerContext(Handler) as server:
+                config_path = self._write_service_config(server.base_url + "/exa_manifest.json")
+                with mock.patch.object(config_reader, "get_service_config_path", lambda: config_path):
+                    started = time.monotonic()
+                    with self.assertRaises(OperationCancelled):
+                        config_reader.ConfigReader(self.base_dir, cancel_event=cancel_event)
+                    elapsed = time.monotonic() - started
+        finally:
+            timer.cancel()
+        self.assertLess(elapsed, 1.5)
+
+
+class ConfigReaderOfflinePlanTests(unittest.TestCase):
+    """Tests for offline plans from cached manifests, local completion and HTTP failures."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base_dir = self._tmp.name
+        self._saved = {
+            "MANIFEST_FETCH_ATTEMPTS": config_reader.MANIFEST_FETCH_ATTEMPTS,
+            "MANIFEST_RETRY_BASE_DELAY": config_reader.MANIFEST_RETRY_BASE_DELAY,
+            "MANIFEST_RETRY_MAX_DELAY": config_reader.MANIFEST_RETRY_MAX_DELAY,
+            "MANIFEST_READ_TIMEOUT": config_reader.MANIFEST_READ_TIMEOUT,
+        }
+        config_reader.MANIFEST_FETCH_ATTEMPTS = 2
+        config_reader.MANIFEST_RETRY_BASE_DELAY = 0.05
+        config_reader.MANIFEST_RETRY_MAX_DELAY = 0.1
+        config_reader.MANIFEST_READ_TIMEOUT = 0.5
+
+    def tearDown(self):
+        for key, value in self._saved.items():
+            setattr(config_reader, key, value)
+        self._tmp.cleanup()
+
+    def _asset_declaration(self):
+        return [{
+            "name": "demo_asset",
+            "version": "1.0.0",
+            "manifest_version": "Universal",
+            "type": "inpainting",
+            "target_subfolder": "models/demo_asset",
+            "required_files": ["model.bin"],
+        }]
+
+    def _write_local_config(self, data):
+        core_dir = os.path.join(self.base_dir, "ExaCoreAi")
+        os.makedirs(core_dir, exist_ok=True)
+        path = os.path.join(core_dir, "local_config.json")
+        with open(path, "w", encoding="utf-8") as config_file:
+            json.dump(data, config_file)
+        return path
+
+    def test_offline_with_cache_returns_pending_job_and_downloader_fails_clearly(self):
+        payload = b"cached-manifest-asset"
+        manifest_payload = {
+            "runtimes": {},
+            "assets": {
+                "demo_asset": {
+                    "Universal": {
+                        "url": "",
+                        "sha256": hashlib.sha256(payload).hexdigest(),
+                    }
+                }
+            },
+        }
+        state = {"requests": 0}
+
+        class ManifestHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                state["requests"] += 1
+                body = json.dumps(manifest_payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+
+        with _ServerContext(ManifestHandler) as server:
+            dead_download_base = _closed_local_url()
+            manifest_payload["assets"]["demo_asset"]["Universal"]["url"] = (
+                dead_download_base + "/demo_asset.tar"
+            )
+            config_path = _write_service_config(
+                self.base_dir,
+                server.base_url + "/exa_manifest.json",
+                assets=self._asset_declaration(),
+            )
+            with mock.patch.object(config_reader, "get_service_config_path", lambda: config_path):
+                online = config_reader.ConfigReader(self.base_dir)
+                self.assertEqual(online.manifest, manifest_payload)
+                self.assertFalse(online.manifest_from_cache)
+                self.assertEqual(state["requests"], 1)
+
+        with mock.patch.object(config_reader, "get_service_config_path", lambda: config_path):
+            offline = config_reader.ConfigReader(self.base_dir)
+            self.assertEqual(offline.manifest, manifest_payload)
+            self.assertTrue(offline.manifest_from_cache)
+            self.assertTrue(any(
+                "No internet connection: using the saved update list" in warning
+                for warning in offline.warnings
+            ))
+            plan = offline.get_installation_plan()
+
+        self.assertTrue(plan["manifest_from_cache"])
+        asset_jobs = [job for job in plan["jobs"] if job["type"] == "asset"]
+        self.assertEqual(len(asset_jobs), 1)
+        job = asset_jobs[0]
+        self.assertTrue(job["pending"])
+        self.assertEqual(job["download_url"], dead_download_base + "/demo_asset.tar")
+
+        with mock.patch.multiple(
+            downloader,
+            MAX_FILE_ATTEMPTS=1,
+            RETRY_BASE_DELAY=0.05,
+            RETRY_MAX_DELAY=0.1,
+            READ_TIMEOUT=0.5,
+        ):
+            with self.assertRaises(InstallerError) as context:
+                downloader.ResourceDownloader(plan).execute_downloads()
+        self.assertEqual(context.exception.category, "network")
+        self.assertIn("demo_asset", str(context.exception))
+        self.assertIn("Download failed", str(context.exception))
+        self.assertIn("Check your internet connection", str(context.exception))
+        self.assertFalse(os.path.exists(
+            os.path.join(job["target_path"], "demo_asset.archive")
+        ))
+
+    def test_offline_without_cache_all_complete_warns_and_uses_runtime_defaults(self):
+        dead_base = _closed_local_url()
+        config_path = _write_service_config(
+            self.base_dir,
+            dead_base + "/exa_manifest.json",
+            runtimes={
+                "py": {
+                    "engine": "python",
+                    "version": "3.11.1",
+                    "target_subfolder": "runtimes/py",
+                    "dependencies": [],
+                }
+            },
+            assets=self._asset_declaration(),
+        )
+        core_dir = os.path.join(self.base_dir, "ExaCoreAi")
+        runtime_dir = os.path.join(core_dir, "runtimes", "py")
+        bin_dir = os.path.join(runtime_dir, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        stub_python = os.path.join(bin_dir, "python3")
+        with open(stub_python, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexit 0\n")
+        asset_dir = os.path.join(core_dir, "models", "demo_asset")
+        os.makedirs(asset_dir, exist_ok=True)
+        with open(os.path.join(asset_dir, "model.bin"), "wb") as handle:
+            handle.write(b"installed-model")
+        self._write_local_config({
+            "schema_version": 1,
+            "install_path": core_dir,
+            "runtimes": {
+                "py": {
+                    "version": "3.11.1",
+                    "executable": stub_python,
+                    "deps_hash": compute_deps_hash([]),
+                    "dependencies": [],
+                    "installed_packages": {},
+                }
+            },
+            "assets": {},
+            "consumers": {},
+        })
+
+        with mock.patch.object(config_reader, "get_service_config_path", lambda: config_path):
+            reader = config_reader.ConfigReader(self.base_dir)
+            self.assertEqual(reader.manifest, {})
+            self.assertIsNotNone(reader.manifest_error)
+            self.assertFalse(reader.manifest_from_cache)
+            plan = reader.get_installation_plan()
+
+        self.assertTrue(plan["jobs"])
+        self.assertTrue(all(job["pending"] is False for job in plan["jobs"]))
+        self.assertTrue(all(job["skip_download"] is True for job in plan["jobs"]))
+        self.assertTrue(any(
+            "No internet connection: the local check confirms" in warning
+            for warning in reader.warnings
+        ))
+        runtime_job = [job for job in plan["jobs"] if job["type"] == "runtime"][0]
+        self.assertEqual(runtime_job["args"], ["-m", "pip", "install"])
+        self.assertEqual(runtime_job["package_manager"], "pip")
+        self.assertIsNone(runtime_job["download_url"])
+
+    def test_manifest_404_not_retried_without_cache(self):
+        request_count = {"n": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                request_count["n"] += 1
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        with _ServerContext(Handler) as server:
+            config_path = _write_service_config(
+                self.base_dir,
+                server.base_url + "/exa_manifest.json",
+                assets=self._asset_declaration(),
+            )
+            with mock.patch.object(config_reader, "get_service_config_path", lambda: config_path):
+                reader = config_reader.ConfigReader(self.base_dir)
+                self.assertEqual(request_count["n"], 1)
+                self.assertEqual(reader.manifest, {})
+                self.assertEqual(reader.manifest_http_status, 404)
+                self.assertFalse(reader.manifest_from_cache)
+                self.assertEqual(reader.warnings, [])
+                with self.assertRaises(RuntimeError) as context:
+                    reader.get_installation_plan()
+            message = str(context.exception)
+            self.assertIn("HTTP 404", message)
+            self.assertIn("demo_asset", message)
+
+    def test_manifest_404_with_cache_uses_cache_and_reports_http_status(self):
+        manifest_payload = {"runtimes": {}, "assets": {}}
+        state = {"mode": "ok", "requests": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                state["requests"] += 1
+                if state["mode"] == "404":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = json.dumps(manifest_payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("ETag", '"manifest-v1"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+
+        with _ServerContext(Handler) as server:
+            config_path = _write_service_config(
+                self.base_dir,
+                server.base_url + "/exa_manifest.json",
+            )
+            with mock.patch.object(config_reader, "get_service_config_path", lambda: config_path):
+                first = config_reader.ConfigReader(self.base_dir)
+                self.assertEqual(first.manifest, manifest_payload)
+                self.assertEqual(state["requests"], 1)
+                state["mode"] = "404"
+                second = config_reader.ConfigReader(self.base_dir)
+                self.assertEqual(state["requests"], 2)
+                self.assertEqual(second.manifest, manifest_payload)
+                self.assertTrue(second.manifest_from_cache)
+                self.assertEqual(second.manifest_http_status, 404)
+                warnings = "\n".join(second.warnings)
+                self.assertIn("HTTP 404", warnings)
+                self.assertIn("using the saved list", warnings)
+
+    def test_manifest_malformed_json_with_single_attempt_reports_error(self):
+        request_count = {"n": 0}
+        config_reader.MANIFEST_FETCH_ATTEMPTS = 1
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                request_count["n"] += 1
+                body = b"{not valid json"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+
+        with _ServerContext(Handler) as server:
+            config_path = _write_service_config(
+                self.base_dir,
+                server.base_url + "/exa_manifest.json",
+                assets=self._asset_declaration(),
+            )
+            with mock.patch.object(config_reader, "get_service_config_path", lambda: config_path):
+                reader = config_reader.ConfigReader(self.base_dir)
+                self.assertEqual(request_count["n"], 1)
+                self.assertEqual(reader.manifest, {})
+                self.assertIsNotNone(reader.manifest_error)
+                self.assertIn("not valid", reader.manifest_error)
+                self.assertIsNone(reader.manifest_http_status)
+                with self.assertRaises(RuntimeError) as context:
+                    reader.get_installation_plan()
+            message = str(context.exception)
+            self.assertIn("No internet connection and no saved update list", message)
+            self.assertIn("demo_asset", message)
 
 
 class OrchestratorTests(unittest.TestCase):
@@ -614,17 +1677,140 @@ class OrchestratorTests(unittest.TestCase):
             with open(instance.log.path, "r", encoding="utf-8") as log_file:
                 self.assertIn("boom", log_file.read())
 
+    def test_cancel_before_start_emits_single_cancelled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            instance = orchestrator.Orchestrator(tmp)
+            instance.request_cancel()
+            self.assertEqual(self._drain(instance), [])
+            with mock.patch.object(orchestrator, "ConfigReader") as reader_class:
+                instance._run_pipeline()
+            reader_class.assert_not_called()
+            items = self._drain(instance)
+            cancelled = [item for item in items if item[0] == "CANCELLED"]
+            self.assertEqual(len(cancelled), 1)
+            self.assertEqual(cancelled[0][1], "Operation cancelled.")
+            self.assertFalse(any(item[0] == "ERROR" for item in items))
+
+    def test_cancel_during_manifest_fetch_emits_single_cancelled(self):
+        release = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                release.wait(3.0)
+
+        saved = {
+            "MANIFEST_READ_TIMEOUT": config_reader.MANIFEST_READ_TIMEOUT,
+            "MANIFEST_FETCH_ATTEMPTS": config_reader.MANIFEST_FETCH_ATTEMPTS,
+            "MANIFEST_RETRY_BASE_DELAY": config_reader.MANIFEST_RETRY_BASE_DELAY,
+            "MANIFEST_RETRY_MAX_DELAY": config_reader.MANIFEST_RETRY_MAX_DELAY,
+        }
+        config_reader.MANIFEST_READ_TIMEOUT = 0.4
+        config_reader.MANIFEST_FETCH_ATTEMPTS = 3
+        config_reader.MANIFEST_RETRY_BASE_DELAY = 0.05
+        config_reader.MANIFEST_RETRY_MAX_DELAY = 0.1
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with _ServerContext(Handler) as server:
+                    config_path = _write_service_config(
+                        tmp,
+                        server.base_url + "/exa_manifest.json",
+                    )
+                    with mock.patch.object(
+                        config_reader, "get_service_config_path", lambda: config_path
+                    ):
+                        instance = orchestrator.Orchestrator(tmp)
+                        instance.start_installation_async()
+                        time.sleep(0.15)
+                        instance.request_cancel()
+                        instance.thread.join(timeout=5.0)
+                        items = self._drain(instance)
+        finally:
+            release.set()
+            for key, value in saved.items():
+                setattr(config_reader, key, value)
+        self.assertFalse(instance.is_alive())
+        cancelled = [item for item in items if item[0] == "CANCELLED"]
+        self.assertEqual(len(cancelled), 1)
+        self.assertEqual(cancelled[0][1], "Operation cancelled.")
+        self.assertFalse(any(item[0] == "ERROR" for item in items))
+
+    def test_lock_occupied_emits_error(self):
+        if os.name == "nt":
+            self.skipTest("fcntl-based lock test")
+        import fcntl
+
+        from exa_core_ai.pure.paths import get_install_lock_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = get_install_lock_path(tmp)
+            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+            descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                instance = orchestrator.Orchestrator(tmp)
+                instance._run_pipeline()
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                os.close(descriptor)
+            items = self._drain(instance)
+            with open(instance.log.path, "r", encoding="utf-8") as log_file:
+                log_text = log_file.read()
+        self.assertEqual(items[-1][0], "ERROR")
+        self.assertEqual(
+            items[-1][1],
+            "Another ExaCoreAi installation is already in progress.",
+        )
+        self.assertIn(
+            "Another ExaCoreAi installation is already in progress.",
+            log_text,
+        )
+
+    def test_resync_failure_does_not_mask_original_error(self):
+        class ErrorReader:
+            def __init__(self, base_path, cancel_event=None, message_queue=None, log=None):
+                pass
+
+            def get_installation_plan(self, force=False):
+                raise RuntimeError("original failure")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "ExaCoreAi"), exist_ok=True)
+            instance = orchestrator.Orchestrator(tmp)
+            with mock.patch.object(orchestrator, "ConfigReader", ErrorReader), \
+                    mock.patch.object(
+                        local_config_writer.LocalConfigWriter,
+                        "resync_from_disk",
+                        side_effect=RuntimeError("resync boom"),
+                    ):
+                instance._run_pipeline()
+            items = self._drain(instance)
+            with open(instance.log.path, "r", encoding="utf-8") as log_file:
+                log_text = log_file.read()
+        self.assertEqual(items[-1][0], "ERROR")
+        self.assertEqual(items[-1][1], "original failure")
+        self.assertIn("original failure", log_text)
+        self.assertIn("Traceback (most recent call last)", log_text)
+        self.assertIn("Post-failure resync failed: resync boom", log_text)
+
 
 class DependencyManagerTests(unittest.TestCase):
     """Tests for pip subprocess reading, cancellation and stall watchdog."""
 
-    def _make_manager(self, cancel_event=None, message_queue=None):
+    def _make_manager(self, cancel_event=None, message_queue=None, log=None):
         profile = mock.Mock(os_type="linux", compute_backend="cpu")
         with mock.patch.object(
             dependency_manager.ProGraphicScanner, "get_system_profile", return_value=profile
         ):
             return dependency_manager.DependencyManager(
-                {"jobs": []}, cancel_event=cancel_event, message_queue=message_queue
+                {"jobs": []},
+                cancel_event=cancel_event,
+                message_queue=message_queue,
+                log=log,
             )
 
     def test_pip_output_is_read_and_mapped(self):
@@ -693,6 +1879,96 @@ class DependencyManagerTests(unittest.TestCase):
         finally:
             dependency_manager.PIP_STALL_TIMEOUT = saved_timeout
 
+    def test_pip_failure_returns_code_and_logs_all_lines(self):
+        log = _ListLog()
+        manager = self._make_manager(log=log)
+        script = (
+            "import sys; print('first-line'); print('second-line'); sys.exit(3)"
+        )
+        returncode, recent_logs = manager._run_pip_install(
+            sys.executable,
+            ["-c", script],
+            [],
+            [],
+            dict(os.environ, PYTHONIOENCODING="utf-8"),
+            "demo-pkg",
+            1,
+            1,
+            0.0,
+        )
+        self.assertEqual(returncode, 3)
+        self.assertIn("first-line", recent_logs)
+        self.assertIn("second-line", recent_logs)
+        logged_text = "\n".join(message for _level, message in log.entries)
+        self.assertIn("first-line", logged_text)
+        self.assertIn("second-line", logged_text)
+        self.assertTrue(any("demo-pkg" in message for _level, message in log.entries))
+
+    def test_pip_network_args_are_forwarded_to_pip(self):
+        manager = self._make_manager()
+        script = "import sys; print('ARGV::' + '|'.join(sys.argv[1:]))"
+        returncode, recent_logs = manager._run_pip_install(
+            sys.executable,
+            ["-c", script],
+            ["--extra-flag"],
+            ["demo-pkg"],
+            dict(os.environ, PYTHONIOENCODING="utf-8"),
+            "demo-pkg",
+            1,
+            1,
+            0.0,
+        )
+        self.assertEqual(returncode, 0)
+        argv_lines = [line for line in recent_logs if line.startswith("ARGV::")]
+        self.assertEqual(len(argv_lines), 1)
+        expected_tail = dependency_manager.PIP_NETWORK_ARGS + ["--extra-flag", "demo-pkg"]
+        self.assertEqual(argv_lines[0], "ARGV::" + "|".join(expected_tail))
+
+    def test_execute_installations_resolves_local_executable_without_manifest_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_dir = os.path.join(tmp, "runtimes", "py")
+            bin_dir = os.path.join(runtime_dir, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            stub_executable = os.path.join(bin_dir, "python3")
+            with open(stub_executable, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\nexit 0\n")
+            plan = {
+                "jobs": [{
+                    "type": "runtime",
+                    "name": "py",
+                    "profile_id": "py",
+                    "engine": "python",
+                    "version": "3.11.1",
+                    "target_path": runtime_dir,
+                    "executable": None,
+                    "args": ["-m", "pip", "install"],
+                    "package_manager": "pip",
+                    "dependencies": ["demo-pkg"],
+                    "dependencies_to_install": ["demo-pkg"],
+                    "skip_dependencies": False,
+                    "pending": True,
+                }]
+            }
+            profile = mock.Mock(os_type="linux", compute_backend="cpu")
+            with mock.patch.object(
+                dependency_manager.ProGraphicScanner,
+                "get_system_profile",
+                return_value=profile,
+            ):
+                manager = dependency_manager.DependencyManager(plan)
+                fake_run = mock.Mock(return_value=(0, []))
+                manager._run_pip_install = fake_run
+                manager.execute_installations()
+            self.assertEqual(fake_run.call_count, 1)
+            call_args = fake_run.call_args.args
+            self.assertEqual(
+                os.path.normpath(call_args[0]),
+                os.path.normpath(stub_executable),
+            )
+            self.assertEqual(call_args[1], ["-m", "pip", "install"])
+            self.assertEqual(call_args[3], ["demo-pkg"])
+            self.assertEqual(plan["resolved_dependencies"]["py"], ["demo-pkg"])
+
 
 class ExtractorTests(unittest.TestCase):
     """Tests for file-by-file extraction progress and cancellation."""
@@ -757,6 +2033,125 @@ class ExtractorTests(unittest.TestCase):
         with self.assertRaises(OperationCancelled):
             extractor.ResourceExtractor(plan, cancel_event=cancel_event).execute_extractions()
         self.assertFalse(os.path.isfile(os.path.join(target_dir, "a.txt")))
+
+    def test_zip_extraction_normalizes_wrapper_and_emits_progress(self):
+        target_dir = os.path.join(self.tmp_dir, "zip_bundle")
+        os.makedirs(target_dir, exist_ok=True)
+        archive_path = os.path.join(target_dir, "bundle.zip")
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("wrapper/a.txt", "a")
+            archive.writestr("wrapper/b.txt", "b")
+        messages = queue.Queue()
+        plan = {"jobs": [{
+            "type": "asset",
+            "name": "bundle",
+            "target_path": target_dir,
+            "required_files": ["a.txt", "b.txt"],
+            "skip_download": False,
+        }]}
+        extractor.ResourceExtractor(plan, message_queue=messages).execute_extractions()
+
+        for name in ("a.txt", "b.txt"):
+            self.assertTrue(os.path.isfile(os.path.join(target_dir, name)))
+        self.assertFalse(os.path.exists(os.path.join(target_dir, "wrapper")))
+        self.assertFalse(os.path.exists(archive_path))
+        collected = []
+        while not messages.empty():
+            collected.append(messages.get_nowait())
+        self.assertTrue(any("Extracting bundle" in item[1] for item in collected))
+        self.assertTrue(any(isinstance(item[2], float) and 0.0 <= item[2] <= 1.0 for item in collected))
+
+    def test_tar_path_traversal_is_rejected(self):
+        target_dir = os.path.join(self.tmp_dir, "tar_traversal")
+        os.makedirs(target_dir, exist_ok=True)
+        archive_path = os.path.join(target_dir, "evil.tar")
+        with tarfile.open(archive_path, "w") as archive:
+            info = tarfile.TarInfo("../escaped.txt")
+            payload = b"evil"
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        plan = {"jobs": [{
+            "type": "asset",
+            "name": "bundle",
+            "target_path": target_dir,
+            "required_files": ["escaped.txt"],
+            "skip_download": False,
+        }]}
+        with self.assertRaises(RuntimeError) as context:
+            extractor.ResourceExtractor(plan).execute_extractions()
+        self.assertIn("Unsafe path in archive", str(context.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp_dir, "escaped.txt")))
+        self.assertFalse(any(
+            name.startswith(".staging_") for name in os.listdir(self.tmp_dir)
+        ))
+
+    def test_tar_symlink_escape_is_rejected(self):
+        target_dir = os.path.join(self.tmp_dir, "tar_symlink")
+        os.makedirs(target_dir, exist_ok=True)
+        archive_path = os.path.join(target_dir, "evil_link.tar")
+        with tarfile.open(archive_path, "w") as archive:
+            info = tarfile.TarInfo("link")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "../../outside_file"
+            archive.addfile(info)
+        plan = {"jobs": [{
+            "type": "asset",
+            "name": "bundle",
+            "target_path": target_dir,
+            "required_files": ["link"],
+            "skip_download": False,
+        }]}
+        with self.assertRaises(RuntimeError) as context:
+            extractor.ResourceExtractor(plan).execute_extractions()
+        self.assertIn("Unsafe link in archive", str(context.exception))
+        self.assertFalse(os.path.exists(os.path.join(target_dir, "link")))
+
+    def test_zip_path_traversal_is_rejected(self):
+        target_dir = os.path.join(self.tmp_dir, "zip_traversal")
+        os.makedirs(target_dir, exist_ok=True)
+        archive_path = os.path.join(target_dir, "evil.zip")
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            archive.writestr("../escaped_zip.txt", "evil")
+        plan = {"jobs": [{
+            "type": "asset",
+            "name": "bundle",
+            "target_path": target_dir,
+            "required_files": ["escaped_zip.txt"],
+            "skip_download": False,
+        }]}
+        with self.assertRaises(RuntimeError) as context:
+            extractor.ResourceExtractor(plan).execute_extractions()
+        self.assertIn("Unsafe path in archive", str(context.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp_dir, "escaped_zip.txt")))
+
+    def test_cancel_between_members_cleans_staging(self):
+        target_dir = os.path.join(self.tmp_dir, "cancel_mid")
+        self._make_archive(target_dir)
+        cancel_event = threading.Event()
+        plan = {"jobs": [{
+            "type": "asset",
+            "name": "bundle",
+            "target_path": target_dir,
+            "required_files": ["a.txt"],
+            "skip_download": False,
+        }]}
+        instance = extractor.ResourceExtractor(plan, cancel_event=cancel_event)
+        original_emit = instance._emit
+
+        def emit_and_cancel(message, progress=-1.0):
+            original_emit(message, progress)
+            if str(message).startswith("Extracting bundle"):
+                cancel_event.set()
+
+        instance._emit = emit_and_cancel
+        with self.assertRaises(OperationCancelled):
+            instance.execute_extractions()
+        self.assertFalse(os.path.isfile(os.path.join(target_dir, "a.txt")))
+        self.assertFalse(os.path.isfile(os.path.join(target_dir, "b.txt")))
+        self.assertEqual(
+            [name for name in os.listdir(self.tmp_dir) if name.startswith(".staging_")],
+            [],
+        )
 
 
 if __name__ == "__main__":

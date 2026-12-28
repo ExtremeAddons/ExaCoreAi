@@ -93,7 +93,7 @@ class ResourceExtractor:
             if os.path.isdir(staging_dir):
                 shutil.rmtree(staging_dir, ignore_errors=True)
             self._log("Extraction failed for '{}': {}".format(name, error), "ERROR")
-            raise RuntimeError(f"Errore durante l estrazione della risorsa {name}: {error}")
+            raise RuntimeError(f"Error extracting resource {name}: {error}")
         finally:
             if os.path.isdir(staging_dir):
                 shutil.rmtree(staging_dir, ignore_errors=True)
@@ -126,17 +126,17 @@ class ResourceExtractor:
         """Validate every tar member against path traversal and unsafe links."""
         for member in archive.getmembers():
             if not self._is_within(dest_dir, member.name):
-                raise RuntimeError(f"Percorso non sicuro nell'archivio: {member.name}")
+                raise RuntimeError(f"Unsafe path in archive: {member.name}")
             if member.issym() or member.islnk():
                 link_target = member.linkname
                 if os.path.isabs(link_target):
-                    raise RuntimeError(f"Link non sicuro nell'archivio: {member.name}")
+                    raise RuntimeError(f"Unsafe link in archive: {member.name}")
                 if member.issym():
                     resolved = os.path.join(os.path.dirname(member.name), link_target)
                 else:
                     resolved = link_target
                 if not self._is_within(dest_dir, resolved):
-                    raise RuntimeError(f"Link non sicuro nell'archivio: {member.name}")
+                    raise RuntimeError(f"Unsafe link in archive: {member.name}")
 
     def _extract_tar_members(self, archive, dest_dir, name):
         """Extract a tar archive member by member with progress and cancellation."""
@@ -157,7 +157,7 @@ class ResourceExtractor:
         """Validate every zip member against path traversal."""
         for info in archive.infolist():
             if not self._is_within(dest_dir, info.filename):
-                raise RuntimeError(f"Percorso non sicuro nell'archivio: {info.filename}")
+                raise RuntimeError(f"Unsafe path in archive: {info.filename}")
 
     def _extract_zip_members(self, archive, dest_dir, name):
         """Extract a zip archive member by member with progress and cancellation."""
@@ -202,13 +202,13 @@ class ResourceExtractor:
         if job_type == "asset":
             if not ServiceValidator.asset_files_present(target_path, job.get("required_files", [])):
                 raise RuntimeError(
-                    f"Estrazione incompleta per la risorsa {job.get('name')}: "
-                    f"file richiesti mancanti in {target_path}"
+                    f"Incomplete extraction for resource {job.get('name')}: "
+                    f"missing required files in {target_path}"
                 )
         elif job_type == "runtime":
             if ServiceValidator.resolve_runtime_executable(job) is None:
                 raise RuntimeError(
-                    f"Estrazione incompleta per il runtime {job.get('name')}: eseguibile non trovato in {target_path}"
+                    f"Incomplete extraction for runtime {job.get('name')}: executable not found in {target_path}"
                 )
 
     def _normalize_wrapper(self, staging_dir):
@@ -251,4 +251,4 @@ class ResourceExtractor:
             raise
         except Exception as error:
             self._check_cancel()
-            raise RuntimeError(f"Errore durante l estrazione della risorsa {name}: {error}")
+            raise RuntimeError(f"Error extracting resource {name}: {error}")
