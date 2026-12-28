@@ -87,6 +87,15 @@ import subprocess
 
 from .graphic_scanner import ProGraphicScanner
 from .dependency_registry import DependencyRegistry
+from .installation_validator import ServiceValidator
+
+
+def _no_window_kwargs():
+    if os.name == 'nt':
+        creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        if creationflags:
+            return {'creationflags': creationflags}
+    return {}
 
 
 class DependencyManager:
@@ -110,6 +119,16 @@ class DependencyManager:
         if self.cancel_event and self.cancel_event.is_set():
             if process and process.poll() is None:
                 process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    try:
+                        process.wait(timeout=5)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
             raise RuntimeError("Operation cancelled.")
 
     def _resolve_single_dependency(self, dep):
@@ -138,7 +157,8 @@ class DependencyManager:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=env,
-                cwd=os.path.expanduser('~')
+                cwd=os.path.expanduser('~'),
+                **_no_window_kwargs()
             )
         except Exception:
             pass
@@ -165,7 +185,8 @@ class DependencyManager:
             text=True,
             bufsize=1,
             env=env,
-            cwd=os.path.expanduser("~")
+            cwd=os.path.expanduser("~"),
+            **_no_window_kwargs()
         )
 
         recent_logs = deque(maxlen=25)
@@ -208,6 +229,7 @@ class DependencyManager:
         # Dictionary to store resolved dependency names per runtime,
         # so LocalConfigWriter can record what was actually installed.
         resolved_dependencies_map = self.plan.setdefault("resolved_dependencies", {})
+        installed_packages_map = self.plan.setdefault("installed_packages", {})
 
         for job in runtime_jobs:
             self._check_cancel()
@@ -296,3 +318,6 @@ class DependencyManager:
 
             # Store resolved dependencies for this runtime in the plan
             resolved_dependencies_map[runtime_name] = installed_dependencies
+            installed_packages_map[runtime_name] = ServiceValidator.probe_installed_packages(
+                executable_path, job.get("dependencies", [])
+            )

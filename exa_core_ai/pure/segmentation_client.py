@@ -28,6 +28,16 @@ from .py_bridge import bridge
 _SEG_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix='sam2_chain')
 
 
+def shutdown_executors():
+    """Spegne l'executor della segmentazione (e lo ricrea per una eventuale ri-registrazione)."""
+    global _SEG_EXECUTOR
+    try:
+        _SEG_EXECUTOR.shutdown(wait=False)
+    except Exception:
+        pass
+    _SEG_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix='sam2_chain')
+
+
 def _is_valid_model_folder(path):
     """True se `path` è una cartella con encoder (fp16 o fp32) + decoder SAM 2.1."""
     if not path or not os.path.isdir(path):
@@ -67,13 +77,12 @@ def discover_segmentation_model():
         return None
     # Profondità 2: <root>/<modello>/ oppure <root>/<sottocartella>/<modello>/.
     for dirpath, dirnames, _filenames in os.walk(root):
+        if _is_valid_model_folder(dirpath):
+            return dirpath
         rel = os.path.relpath(dirpath, root)
         depth = 0 if rel == '.' else rel.count(os.sep) + 1
         if depth >= 2:
             dirnames[:] = []
-            continue
-        if _is_valid_model_folder(dirpath):
-            return dirpath
     return None
 
 

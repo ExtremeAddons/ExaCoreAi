@@ -20,8 +20,9 @@ import os
 import urllib.request
 import urllib.error
 
-from .installation_validator import ServiceValidator
+from .installation_validator import ServiceValidator, compute_deps_hash, get_desired_signature
 from .platform_detector import PlatformDetector
+from ..paths import get_local_config_path, get_op_prefix, get_service_config_path
 
 
 class ConfigReader:
@@ -31,17 +32,15 @@ class ConfigReader:
     def __init__(self, base_path):
         self.cancel_event = None
         self.base_path = base_path
-        self.config_path = os.path.join(os.path.dirname(__file__), "../../service_config.json")
+        self.config_path = get_service_config_path()
         self.local_config = self._read_local_config()
         self.manifest = self._fetch_remote_manifest(self.local_config.get("manifest_url"))
 
         self.os_name, self.arch_name = PlatformDetector.get_platform_keys()
-        self.global_target_dir = os.path.join(
-            self.base_path,
-            self.local_config.get("target_folder_name", "ExaCoreAi")
-        )
+        self.target_folder_name = self.local_config.get("target_folder_name", "ExaCoreAi")
+        self.global_target_dir = os.path.join(self.base_path, self.target_folder_name)
         self.installed_config = self._read_installed_config()
-
+        self.op_prefix = get_op_prefix()
 
     def _read_local_config(self):
         with open(self.config_path, "r", encoding="utf_8") as file:
@@ -49,7 +48,7 @@ class ConfigReader:
 
     def _read_installed_config(self):
         """Legge local_config.json (stato installato) dalla cartella target, se esiste."""
-        config_path = os.path.join(self.global_target_dir, "local_config.json")
+        config_path = get_local_config_path(self.base_path, self.target_folder_name)
         if not os.path.isfile(config_path):
             return {}
         try:
@@ -63,7 +62,7 @@ class ConfigReader:
         if not url:
             raise ValueError("Manca il manifest url nella configurazione")
         try:
-            with urllib.request.urlopen(url) as response:
+            with urllib.request.urlopen(url, timeout=30) as response:
                 return json.loads(response.read().decode("utf_8"))
         except urllib.error.URLError as error:
             raise RuntimeError(f"Errore nel download del manifest: {error}")
@@ -107,36 +106,46 @@ class ConfigReader:
         """
         plan = {
             "global_target_dir": self.global_target_dir,
+            "op_prefix": self.op_prefix,
             "jobs": []
         }
 
-        installed_asset_state = self.installed_config.get("asset_state", {}) or {}
+        installed_runtimes = self.installed_config.get("runtimes", {}) or {}
+        installed_assets = self.installed_config.get("assets", {}) or {}
 
         local_runtimes = self.local_config.get("runtimes", {})
         manifest_runtimes = self.manifest.get("runtimes", {})
 
         for name, runtime in local_runtimes.items():
             version = runtime.get("version")
-            subfolder = runtime.get("target_subfolder", name)
+            subfolder = runtime.get("target_subfolder", f"runtimes/{name}")
+            engine = runtime.get("engine", name)
+            dependencies = runtime.get("dependencies", []) or []
 
-            engine_node = manifest_runtimes.get(name, {})
+            engine_node = manifest_runtimes.get(engine, {})
             versions_node = engine_node.get("versions", {})
             resource_info = self._resolve_resource(versions_node, version)
 
             job = {
                 "type": "runtime",
                 "name": name,
+                "profile_id": name,
+                "engine": engine,
                 "version": version,
+                "deps_hash": compute_deps_hash(dependencies),
                 "download_url": resource_info.get("url"),
                 "sha256": resource_info.get("sha256"),
                 "executable": resource_info.get("executable"),
                 "target_path": os.path.join(self.global_target_dir, subfolder),
                 "package_manager": engine_node.get("package_manager"),
                 "args": engine_node.get("args", []),
-                "dependencies": runtime.get("dependencies", [])
+                "dependencies": dependencies
             }
 
-            runtime_complete = (not force) and ServiceValidator.is_runtime_complete(job)
+            stored_runtime = installed_runtimes.get(name)
+            runtime_complete = (not force) and ServiceValidator.is_runtime_complete(
+                job, stored_runtime if isinstance(stored_runtime, dict) else None
+            )
             if runtime_complete:
                 missing_dependencies = ServiceValidator.get_missing_dependencies(job)
                 if missing_dependencies is None:
@@ -160,10 +169,11 @@ class ConfigReader:
         for asset in local_assets:
             name = asset.get("name")
             version = asset.get("version")
+            manifest_version = asset.get("manifest_version", version)
             subfolder = asset.get("target_subfolder", name)
 
             asset_node = manifest_assets.get(name)
-            resource_info = self._resolve_resource(asset_node, version)
+            resource_info = self._resolve_resource(asset_node, manifest_version)
 
             if not resource_info.get("url") and not resource_info.get("parts"):
                 raise RuntimeError(
@@ -173,8 +183,10 @@ class ConfigReader:
 
             job = {
                 "type": "asset",
+                "asset_type": asset.get("type"),
                 "name": name,
                 "version": version,
+                "manifest_version": manifest_version,
                 "download_url": resource_info.get("url"),
                 "sha256": resource_info.get("sha256"),
                 "parts": resource_info.get("parts"),
@@ -182,9 +194,18 @@ class ConfigReader:
                 "target_path": os.path.join(self.global_target_dir, subfolder)
             }
 
+            asset_key = f"{name}@{version}"
+            stored_asset = installed_assets.get(asset_key)
             asset_complete = (not force) and ServiceValidator.is_asset_complete(
-                job, installed_asset_state.get(name)
+                job, stored_asset if isinstance(stored_asset, dict) else None
             )
+            if not asset_complete:
+                newer_key, _newer = ServiceValidator.find_newer_installed_asset(
+                    installed_assets, name, version, job.get("required_files")
+                )
+                if newer_key:
+                    # Revisione immutabile piu recente gia presente: mai downgrade.
+                    asset_complete = True
             job["pending"] = not asset_complete
             job["skip_download"] = asset_complete
 

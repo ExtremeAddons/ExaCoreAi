@@ -27,7 +27,7 @@ import time
 
 import numpy as np
 
-from ort_session import create_ort_session, run_oom_safe
+from ort_session import create_ort_session, resolve_ort_cache_dir, run_oom_safe
 from shm_utils import read_shm_array
 from sam2_geometry import (
     LOGIT_THRESHOLD,
@@ -82,7 +82,7 @@ class Sam2Worker:
             raise FileNotFoundError(f'Modello decoder SAM 2.1 assente: {self._decoder_path}')
 
         self._provider = provider
-        self._cache_dir = os.path.join(self.model_dir, '.ort_cache')
+        self._cache_dir = resolve_ort_cache_dir(self.model_dir)
         # Nessuna sessione nel costruttore: caricamento dentro encode_image.
         self._encoder_sess = None
         self._is_cpu_fallback = False

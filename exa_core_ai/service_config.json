@@ -1,9 +1,11 @@
 {
-  "description": "Configuration file for the ExaCoreAi microservice installer. Specifies the standalone Python version, required AI/ML dependencies (OpenCV, ONNX Runtime, Pillow, OpenEXR), model assets to download (OSOR SDXL inpainting model, SAM 2.1 segmentation model, RealESRGAN upscalers), and the remote manifest URL that maps platform-specific download links. The installer reads this file to build an isolated environment separate from Blender's Python interpreter.",
+  "description": "Configuration file for the ExaCoreAi microservice installer.",
+  "default_runtime": "python_311_v1",
   "runtimes": {
-    "python": {
+    "python_311_v1": {
+      "engine": "python",
       "version": "3.11.18",
-      "target_subfolder": "python_env",
+      "target_subfolder": "runtimes/python_311_v1",
       "dependencies": [
         "Pillow==10.2.0",
         "opencv-python==4.12.0.88",
@@ -16,8 +18,10 @@
   "assets": [
     {
       "name": "osor_sdxl_inpaint_onnx",
-      "version": "Universal",
-      "target_subfolder": "models/inpainting/osor_sdxl_inpaint_onnx",
+      "type": "inpainting",
+      "version": "1.0.0",
+      "manifest_version": "Universal",
+      "target_subfolder": "models/inpainting/osor_sdxl_inpaint_onnx/1.0.0",
       "required_files": [
         "unet.onnx",
         "unet.onnx.data",
@@ -28,16 +32,20 @@
     },
     {
       "name": "big_lama_matmul_fft.tar",
-      "version": "Universal",
-      "target_subfolder": "models/inpainting/big_lama_matmul_fft",
+      "type": "inpainting",
+      "version": "1.0.0",
+      "manifest_version": "Universal",
+      "target_subfolder": "models/inpainting/big_lama_matmul_fft/1.0.0",
       "required_files": [
         "big_lama_matmul_fft_fp32.onnx"
       ]
     },
     {
       "name": "sam2.1-onnx",
-      "version": "Universal",
-      "target_subfolder": "models/segmentation/sam2.1-onnx",
+      "type": "segmentation",
+      "version": "1.0.0",
+      "manifest_version": "Universal",
+      "target_subfolder": "models/segmentation/sam2.1-onnx/1.0.0",
       "required_files": [
         "prompt_encoder_mask_decoder.onnx",
         "prompt_encoder_mask_decoder.onnx_data",
@@ -47,16 +55,20 @@
     },
     {
       "name": "RealESRGAN_x2plus.tar",
-      "version": "Universal",
-      "target_subfolder": "models/upscaling",
+      "type": "upscaling",
+      "version": "1.0.0",
+      "manifest_version": "Universal",
+      "target_subfolder": "models/upscaling/RealESRGAN_x2plus/1.0.0",
       "required_files": [
         "RealESRGAN_x2plus.onnx"
       ]
     },
     {
       "name": "RealESRGAN_x4plus.tar",
-      "version": "Universal",
-      "target_subfolder": "models/upscaling",
+      "type": "upscaling",
+      "version": "1.0.0",
+      "manifest_version": "Universal",
+      "target_subfolder": "models/upscaling/RealESRGAN_x4plus/1.0.0",
       "required_files": [
         "RealESRGAN_x4plus.onnx"
       ]

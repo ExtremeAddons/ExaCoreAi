@@ -60,22 +60,29 @@ class Bridge:
     length header. It supports both synchronous and asynchronous execution modes.
     """
 
-    def __init__(self, python_executable, bridge_in_path, payload_dirs):
+    def __init__(self, python_executable, bridge_in_path=None, payload_dirs=None, runtime_name=None):
         """Initialize the Bridge with the worker process configuration.
 
         Args:
             python_executable (str): Path to the isolated Python interpreter executable.
-            bridge_in_path (str): Path to the worker entry-point script (bridge_in).
+            bridge_in_path (str | None): Legacy entry-point path (ignored: the daemon script
+                is resolved by content hash via paths.get_bridge_script_path()).
             payload_dirs (str | list[str]): Directory (or directories) containing
-                the AI modules to be loaded by the worker.
+                the AI modules to be loaded by the worker (first = highest priority).
+            runtime_name (str | None): Runtime profile key in local_config.json.
         """
         if isinstance(payload_dirs, str):
             payload_dirs = [payload_dirs]
         self.payload_dirs = [os.path.abspath(p) for p in (payload_dirs or [])]
-        self._core = CoreProcess(python_executable, bridge_in_path)
+        self._core = CoreProcess(python_executable, bridge_in_path, runtime_name=runtime_name)
         self._lock = threading.Lock()
         self._executor = ThreadPoolExecutor(max_workers=1)
         self._executor_shutdown = False
+
+    def _sys_paths_payload(self):
+        """DAEMON_CODE inserisce ogni path con sys.path.insert(0, ...): invia l'ordine invertito
+        cosi che il primo elemento di payload_dirs (priorita piu alta) resti in testa a sys.path."""
+        return list(reversed(self.payload_dirs))
 
     def _send_request(self, request_data):
         """Serialize and send a request to the worker, then read the response.
@@ -108,13 +115,19 @@ class Bridge:
             # può restituire meno byte, troncando la risposta)
             raw_len = _read_exact(process.stdout, 8)
             if not raw_len:
+                self._core.close()
                 raise RuntimeError("Connection closed unexpectedly.")
 
             response_length = struct.unpack('>Q', raw_len)[0]
             response_bytes = _read_exact(process.stdout, response_length)
             if len(response_bytes) < response_length:
+                self._core.close()
                 raise RuntimeError("Connection closed unexpectedly (partial response).")
-            response = pickle.loads(response_bytes)
+            try:
+                response = pickle.loads(response_bytes)
+            except Exception as error:
+                self._core.close()
+                raise RuntimeError(f"Risposta non valida dal worker: {error}")
 
             # Raise an error if the worker reported a failure
             if not response.get("success"):
@@ -168,7 +181,7 @@ class Bridge:
         """
         req = {
             "action": "run_function",
-            "sys_paths": self.payload_dirs,
+            "sys_paths": self._sys_paths_payload(),
             "module": module,
             "function": function,
             "args": args or (),
@@ -191,7 +204,7 @@ class Bridge:
         """
         req = {
             "action": "instantiate",
-            "sys_paths": self.payload_dirs,
+            "sys_paths": self._sys_paths_payload(),
             "module": module,
             "class_name": class_name,
             "args": args or (),
@@ -214,7 +227,7 @@ class Bridge:
         """
         req = {
             "action": "call_method",
-            "sys_paths": self.payload_dirs,
+            "sys_paths": self._sys_paths_payload(),
             "instance_id": instance_id,
             "method": method,
             "args": args or (),
@@ -234,7 +247,7 @@ class Bridge:
         """
         req = {
             "action": "free_instance",
-            "sys_paths": self.payload_dirs,
+            "sys_paths": self._sys_paths_payload(),
             "instance_id": instance_id
         }
         return self.execute(req, sync)

@@ -22,13 +22,24 @@ import json
 import os
 import tempfile
 import time
+import uuid
 
 from .local_config_reader import LocalConfigReader
-from .paths import get_logs_dir
-from .py_bridge import bridge, close_all_bridges, get_open_bridge
+from .paths import get_bridge_log_path, get_default_runtime, make_progress_file_path
+from .py_bridge import bridge, close_bridge, get_open_bridge
 
 
-_CHAIN_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix='inpaint-chain')
+_CHAIN_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='inpaint-chain')
+
+
+def shutdown_executors():
+    """Spegne l'executor della catena (e lo ricrea per una eventuale ri-registrazione)."""
+    global _CHAIN_EXECUTOR
+    try:
+        _CHAIN_EXECUTOR.shutdown(wait=False)
+    except Exception:
+        pass
+    _CHAIN_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='inpaint-chain')
 
 
 def _chained(fut, fn):
@@ -47,13 +58,27 @@ def _chained(fut, fn):
 
 
 def _resolve_progress_paths():
-    """Risolvi (progress_file, log_path) in get_logs_dir() con fallback su tempfile.gettempdir()."""
+    """Risolvi (progress_file, log_path) con fallback su tempfile.gettempdir()."""
     try:
-        logs_dir = get_logs_dir()
+        progress_path = make_progress_file_path()
+        log_path = get_bridge_log_path()
     except Exception:
         logs_dir = os.path.join(tempfile.gettempdir(), 'ExaCoreAi', 'logs')
-    return (os.path.join(logs_dir, 'inpaint_progress.json'),
-            os.path.join(logs_dir, 'bridge_stderr.log'))
+        os.makedirs(os.path.join(logs_dir, 'progress'), exist_ok=True)
+        progress_path = os.path.join(
+            logs_dir, 'progress', f'inpaint_progress_{os.getpid()}_{uuid.uuid4().hex}.json'
+        )
+        log_path = os.path.join(logs_dir, 'bridge_stderr.log')
+    return (progress_path, log_path)
+
+
+def _safe_remove_file(path):
+    """Rimuove un file temporaneo senza sollevare eccezioni (path locale, mai stato condiviso)."""
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
 
 
 def _safe_free_instance(instance_id):
@@ -65,7 +90,7 @@ def _safe_free_instance(instance_id):
     già aperto: dopo un teardown che lo ha chiuso non deve resuscitare un daemon.
     """
     try:
-        instance = get_open_bridge("python")
+        instance = get_open_bridge()
         if instance is None:
             return
         instance.free_instance(instance_id)
@@ -85,6 +110,21 @@ def _read_manifest_label(model_path, fallback):
         except Exception:
             pass
     return fallback
+
+
+def _model_display_fallback(path, asset_name):
+    """Nome leggibile di fallback: cartella modello (mai la versione o estensione archivio)."""
+    norm = path.replace('\\', '/').rstrip('/')
+    base = os.path.basename(norm)
+    parent = os.path.basename(os.path.dirname(norm))
+    candidate = parent if base and all(part.isdigit() for part in base.split('.')) else base
+    if not candidate:
+        candidate = asset_name or ''
+    for suffix in ('.tar.gz', '.tar.xz', '.tar', '.zip', '.tgz'):
+        if candidate.lower().endswith(suffix):
+            candidate = candidate[:-len(suffix)]
+            break
+    return candidate
 
 
 class InpaintClient:
@@ -109,15 +149,20 @@ class InpaintClient:
         """
         instance_id = self._cached_instance_id
         alive = self._daemon_alive
+        progress_path = self._progress_path
         self._cached_instance_id = None
         self._cached_model_path = None
         self._daemon_alive = False
         self._pending_future = None
+        self._progress_path = None
         if instance_id is not None and alive:
             _CHAIN_EXECUTOR.submit(_safe_free_instance, instance_id)
-        # Chiude i bridge subprocess del daemon: restituisce subito al sistema operativo
+        if progress_path:
+            # Variabile locale: non puo cancellare il progress file di un job successivo.
+            _CHAIN_EXECUTOR.submit(_safe_remove_file, progress_path)
+        # Chiude il bridge subprocess del daemon: restituisce subito al sistema operativo
         # la VRAM del contesto CUDA/cuDNN di ONNX Runtime e la RAM dell'heap glibc.
-        _CHAIN_EXECUTOR.submit(close_all_bridges)
+        _CHAIN_EXECUTOR.submit(close_bridge, get_default_runtime())
 
     def list_models(self):
         """Ritorna i modelli di inpainting installati ([] se la config non c'è).
@@ -135,16 +180,18 @@ class InpaintClient:
         seen = set()
         for m in models:
             name, path = m['name'], m['path']
+            if not path:
+                continue
             norm = path.replace('\\', '/').rstrip('/')
             if os.path.isdir(path):
                 key = ('folder', norm)
-                fallback = os.path.basename(norm) or name
+                fallback = _model_display_fallback(path, name)
                 display = _read_manifest_label(path, fallback)
                 target = path
             elif name.lower().endswith('unet.onnx'):
                 folder = os.path.dirname(path)
                 key = ('folder', os.path.dirname(norm))
-                fallback = os.path.basename(folder)
+                fallback = os.path.basename(folder) or name
                 display = _read_manifest_label(folder, fallback)
                 target = folder
             else:
@@ -159,6 +206,20 @@ class InpaintClient:
             results.append({'name': display, 'path': target})
         return results
 
+    @staticmethod
+    def _resolve_upscaler_paths():
+        """Percorsi espliciti dei modelli di upscaling dichiarati (local_config + service_config)."""
+        try:
+            models = LocalConfigReader().get_models(model_type='upscaling')
+        except (FileNotFoundError, KeyError, RuntimeError):
+            return None
+        paths = []
+        for model in models:
+            path = model.get('path')
+            if path and os.path.exists(path):
+                paths.append(path)
+        return paths or None
+
     def _get_or_create_worker(self, model_path):
         """Istanzia (o riusa) l'ImagePipelineWorker nel daemon per model_path."""
         if self._cached_instance_id is not None and self._cached_model_path == model_path:
@@ -167,7 +228,7 @@ class InpaintClient:
         instance_id = bridge.instantiate(
             module='pipeline_worker',
             class_name='ImagePipelineWorker',
-            args=(model_path,),
+            args=(model_path, None, '', self._resolve_upscaler_paths()),
         )
         self._cached_model_path = model_path
         self._cached_instance_id = instance_id
@@ -278,7 +339,7 @@ class InpaintClient:
 
         # Nuova istanza worker: instantiation + prepare in catena (mai il main thread).
         # Libera l'eventuale istanza precedente SOLO se esiste: un release() a vuoto
-        # deferisce close_all_bridges in background che, correndo dopo l'instantiate,
+        # deferisce close_bridge in background che, correndo dopo l'instantiate,
         # spegnerebbe il daemon appena creato e farebbe perdere l'istanza nel worker
         # (KeyError su active_instances).
         if self._cached_instance_id is not None:
@@ -293,7 +354,7 @@ class InpaintClient:
         instantiate_fut = bridge.instantiate(
             module='pipeline_worker',
             class_name='ImagePipelineWorker',
-            args=(model_path, progress_path, log_path),
+            args=(model_path, progress_path, log_path, self._resolve_upscaler_paths()),
             sync=False,
         )
 
@@ -331,6 +392,8 @@ class InpaintClient:
 
     def get_progress(self):
         """Legge e restituisce il dict dello stato live del job dal progress_file (None se assente/invalido)."""
+        if not self._progress_path:
+            return None
         try:
             with open(self._progress_path, 'r', encoding='utf-8') as fp:
                 data = json.load(fp)
@@ -339,13 +402,13 @@ class InpaintClient:
             return None
 
     def cancel(self):
-        """Annulla il job in corso: chiude TUTTI i bridge (processo worker incluso) e azzera la cache.
+        """Annulla il job in corso: chiude il bridge del runtime (processo worker incluso) e azzera la cache.
 
-        Usa close_all_bridges() (mai bridge.close(): lascerebbe l'istanza con ThreadPoolExecutor
+        Usa close_bridge() (mai bridge.close(): lascerebbe l'istanza con ThreadPoolExecutor
         spento nei registri, rompendo il run successivo). Idempotente, non solleva eccezioni.
         """
         try:
-            close_all_bridges()
+            close_bridge(get_default_runtime())
         except Exception:
             pass
 

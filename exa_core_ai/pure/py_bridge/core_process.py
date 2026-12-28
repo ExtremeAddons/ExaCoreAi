@@ -21,8 +21,11 @@ import hashlib
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import atexit
+
+from ..paths import get_bridge_log_path, get_bridge_script_path, get_default_runtime, get_ort_cache_dir
 
 DAEMON_CODE = '''import sys
 import gc
@@ -130,17 +133,30 @@ if __name__ == "__main__":
 '''
 
 class CoreProcess:
-    def __init__(self, python_executable, install_path):
+    def __init__(self, python_executable, install_path=None, runtime_name=None):
         self.python_executable = python_executable
         self.install_path = install_path
-        self.daemon_script_path = install_path
-        self.process = None
+        self.runtime_name = runtime_name
+        self.daemon_script_path = self._resolve_daemon_script_path(install_path)
         self._stderr_file = None
+        self._stderr_path = None
+        self.process = None
         self.lock = threading.Lock()
         atexit.register(self.close)
 
+    @staticmethod
+    def _resolve_daemon_script_path(install_path=None):
+        code_hash12 = hashlib.sha256(DAEMON_CODE.encode("utf8")).hexdigest()[:12]
+        try:
+            return get_bridge_script_path(code_hash12)
+        except Exception:
+            fallback = tempfile.gettempdir() if not install_path else os.path.dirname(os.path.dirname(os.path.abspath(install_path)))
+            bridge_dir = os.path.join(fallback, 'ExaCoreAi', 'bridge')
+            os.makedirs(bridge_dir, exist_ok=True)
+            return os.path.join(bridge_dir, f'bridge_in_{code_hash12}.py')
+
     def _ensure_daemon_script(self):
-        """Riscrive lo script del daemon se assente o cambiato rispetto a DAEMON_CODE."""
+        """Scrive lo script del daemon (atomico) se assente o cambiato rispetto a DAEMON_CODE."""
         parent = os.path.dirname(self.daemon_script_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -154,8 +170,24 @@ class CoreProcess:
         except (OSError, UnicodeDecodeError):
             pass
 
-        with open(self.daemon_script_path, "w", encoding="utf8") as f:
+        tmp_path = f"{self.daemon_script_path}.{os.getpid()}.tmp"
+        with open(tmp_path, "w", encoding="utf8") as f:
             f.write(DAEMON_CODE)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, self.daemon_script_path)
+
+    def _resolve_ort_cache_dir(self):
+        profile = self.runtime_name or get_default_runtime() or 'default'
+        try:
+            return get_ort_cache_dir(profile)
+        except Exception:
+            cache_dir = os.path.join(tempfile.gettempdir(), 'ExaCoreAi', 'cache', profile)
+            os.makedirs(cache_dir, exist_ok=True)
+            return cache_dir
 
     def _build_bridge_env(self):
         bridge_env = os.environ.copy()
@@ -201,7 +233,16 @@ class CoreProcess:
                 existing = bridge_env.get('PATH', '')
                 bridge_env['PATH'] = os.pathsep.join(dirs + ([existing] if existing else []))
 
+        bridge_env['EXA_ORT_CACHE_DIR'] = self._resolve_ort_cache_dir()
         return bridge_env
+
+    def _resolve_stderr_path(self):
+        try:
+            return get_bridge_log_path()
+        except Exception:
+            logs_dir = os.path.join(os.path.dirname(self.daemon_script_path), "logs")
+            os.makedirs(logs_dir, exist_ok=True)
+            return os.path.join(logs_dir, "bridge_stderr.log")
 
     def start(self):
         with self.lock:
@@ -213,12 +254,16 @@ class CoreProcess:
 
             # stderr su file di log: con PIPE nessuno lo drena e il processo
             # va in deadlock appena il buffer (64KB) si riempie.
-            logs_dir = os.path.join(os.path.dirname(self.daemon_script_path), "logs")
-            os.makedirs(logs_dir, exist_ok=True)
-            if self._stderr_file is None:
-                self._stderr_file = open(
-                    os.path.join(logs_dir, "bridge_stderr.log"), "a", encoding="utf8"
-                )
+            stderr_path = self._resolve_stderr_path()
+            os.makedirs(os.path.dirname(stderr_path) or '.', exist_ok=True)
+            if self._stderr_file is None or self._stderr_path != stderr_path:
+                if self._stderr_file is not None:
+                    try:
+                        self._stderr_file.close()
+                    except OSError:
+                        pass
+                self._stderr_file = open(stderr_path, "a", encoding="utf8")
+                self._stderr_path = stderr_path
 
             bridge_env = self._build_bridge_env()
 
@@ -240,7 +285,16 @@ class CoreProcess:
             if self.process is not None:
                 if self.process.poll() is None:
                     self.process.terminate()
-                    self.process.wait()
+                    try:
+                        self.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        try:
+                            self.process.wait(timeout=5)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
                 self.process = None
             if self._stderr_file is not None:
                 try:
@@ -248,3 +302,8 @@ class CoreProcess:
                 except OSError:
                     pass
                 self._stderr_file = None
+                self._stderr_path = None
+        try:
+            atexit.unregister(self.close)
+        except Exception:
+            pass

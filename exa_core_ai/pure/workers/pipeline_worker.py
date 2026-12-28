@@ -101,17 +101,18 @@ class ImagePipelineWorker:
         orchestrator (ImageAIOrchestrator): pipeline tone mapping/crop/upscale/infer.
     """
 
-    def __init__(self, model_path, progress_file=None, log_path=''):
+    def __init__(self, model_path, progress_file=None, log_path='', upscaler_paths=None):
         """Carica il modello e prepara l'orchestratore con upscaler adattivo (2x/4x ONNX se presenti).
 
         Args:
             model_path (str): percorso del modello o della cartella modello.
             progress_file (str | None): JSON di stato live del job, scritto dal ProgressReporter.
             log_path (str): percorso del log stderr del bridge, pubblicato per la UI.
+            upscaler_paths (list | dict | None): percorsi espliciti dei modelli di upscaling.
         """
         self.model_path = model_path
         self.engine = select_engine(model_path)
-        up_2x, up_4x = discover_upscalers(model_path)
+        up_2x, up_4x = discover_upscalers(model_path, upscaler_paths=upscaler_paths)
         self.orchestrator = ImageAIOrchestrator(
             self.engine,
             AdaptiveUpscaler(upscaler_2x=up_2x, upscaler_4x=up_4x),

@@ -17,13 +17,39 @@
 
 _TREE_DESC = 'create_ort_session: factory unica ONNX Runtime con preload DLL CUDA/cuDNN, opzioni per backend e fallback CPU.'
 import gc
+import hashlib
 import os
 import sys
+import tempfile
 import time
 import onnxruntime as ort
 
 
 _LARGE_MODEL_BYTES = 200 * 1024 * 1024
+
+
+def resolve_ort_cache_dir(model_path):
+    """Cartella cache ORT/CoreML isolata per profilo runtime (EXA_ORT_CACHE_DIR) e per modello.
+
+    Crea <EXA_ORT_CACHE_DIR>/<model_hash12>/ (hash del percorso modello); se la variabile
+    non e impostata (test standalone) usa il tempdir di sistema.
+    """
+    base = os.environ.get('EXA_ORT_CACHE_DIR', '').strip()
+    if not base:
+        base = os.path.join(tempfile.gettempdir(), 'ExaCoreAi', 'ort_cache')
+    key = ''
+    if model_path:
+        try:
+            norm = os.path.abspath(str(model_path))
+            key = hashlib.sha256(norm.encode('utf-8', 'surrogatepass')).hexdigest()[:12]
+        except Exception:
+            key = ''
+    cache_dir = os.path.join(base, key) if key else base
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+    except OSError:
+        pass
+    return cache_dir
 
 
 def _is_large_model(model_path):

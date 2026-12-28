@@ -25,7 +25,7 @@ import sys
 import numpy as np
 
 from image_pipeline.upscaler import BaseUpscaler
-from ort_session import create_ort_session, run_oom_safe
+from ort_session import create_ort_session, resolve_ort_cache_dir, run_oom_safe
 
 
 class OnnxUpscaler(BaseUpscaler):
@@ -52,8 +52,8 @@ class OnnxUpscaler(BaseUpscaler):
         self.default_overlap = int(overlap or 32)
 
     def _cache_dir(self):
-        if self.model_path and os.path.dirname(self.model_path):
-            return os.path.join(os.path.dirname(self.model_path), '.ort_cache')
+        if self.model_path:
+            return resolve_ort_cache_dir(self.model_path)
         return None
 
     def _run_with_session(self, session, img_u8):
@@ -135,62 +135,101 @@ class OnnxUpscaler(BaseUpscaler):
             gc.collect()
 
 
-def discover_upscalers(model_path):
-    """Trova gli upscaler Real-ESRGAN nella cartella `upscaling` a monte del modello.
-
-    Risale fino a 4 directory padre partendo dal percorso del modello cercando
-    `upscaling/` o `models/upscaling/`; istanzia OnnxUpscaler (nessuna sessione ONNX
-    viene aperta qui) per il primo file x2 e il primo file x4 in ordine alfabetico.
-
-    Returns:
-        tuple: (upscaler_2x | None, upscaler_4x | None).
-    """
-    if not model_path:
-        return (None, None)
-
-    cur = os.path.abspath(model_path)
-    if os.path.isfile(cur):
-        cur = os.path.dirname(cur)
-
-    upscaling_dir = None
-    for _ in range(4):
-        for candidate in (os.path.join(cur, 'upscaling'), os.path.join(cur, 'models', 'upscaling')):
-            if os.path.isdir(candidate):
-                upscaling_dir = candidate
-                break
-        if upscaling_dir:
-            break
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-
-    if not upscaling_dir:
-        return (None, None)
-
-    # Ricerca ricorsiva e deterministica dei .onnx (anche dentro sottocartelle,
-    # es. realesrgan_x4/model.onnx)
+def _collect_onnx_paths(root):
+    """Percorsi .onnx sotto `root` (file singolo o albero di directory), ordine deterministico."""
+    if not root or not os.path.exists(root):
+        return []
+    if os.path.isfile(root):
+        return [root] if root.lower().endswith('.onnx') else []
     onnx_paths = []
     try:
-        for dirpath, dirnames, filenames in os.walk(upscaling_dir):
+        for dirpath, dirnames, filenames in os.walk(root):
             dirnames.sort()
             for name in sorted(filenames):
                 if name.lower().endswith('.onnx'):
                     onnx_paths.append(os.path.join(dirpath, name))
     except OSError as err:
-        print(f'[discover_upscalers] errore durante la scansione di {upscaling_dir}: {err}',
+        print(f'[discover_upscalers] errore durante la scansione di {root}: {err}',
               file=sys.stderr, flush=True)
-        return (None, None)
+    return onnx_paths
 
+
+def _discover_from_paths(upscaler_paths):
+    """Istanzia OnnxUpscaler 2x/4x dai percorsi espliciti (mai apre sessioni ONNX)."""
     upscaler_2x = None
     upscaler_4x = None
-    for full_path in onnx_paths:
-        rel = os.path.relpath(full_path, upscaling_dir).lower()
-        if upscaler_2x is None and ('x2' in rel or '2x' in rel):
-            upscaler_2x = OnnxUpscaler(full_path, scale=2)
-        elif upscaler_4x is None and ('x4' in rel or '4x' in rel):
-            upscaler_4x = OnnxUpscaler(full_path, scale=4)
-        if upscaler_2x is not None and upscaler_4x is not None:
-            break
+
+    if isinstance(upscaler_paths, dict):
+        items = []
+        for key, value in upscaler_paths.items():
+            key_lower = str(key).lower()
+            scale = 2 if ('2' in key_lower) else (4 if ('4' in key_lower) else None)
+            values = value if isinstance(value, (list, tuple)) else [value]
+            for item in values:
+                items.append((item, scale))
+    else:
+        items = [(item, None) for item in (upscaler_paths or [])]
+
+    for item_path, explicit_scale in items:
+        if isinstance(item_path, dict):
+            explicit_scale = item_path.get('scale', explicit_scale)
+            item_path = item_path.get('path')
+        for full_path in _collect_onnx_paths(item_path):
+            rel = '|'.join((
+                os.path.basename(full_path).lower(),
+                os.path.basename(os.path.dirname(full_path)).lower(),
+                os.path.basename(os.path.dirname(os.path.dirname(full_path))).lower(),
+            ))
+            scale = explicit_scale
+            if scale is None:
+                if 'x2' in rel or '2x' in rel:
+                    scale = 2
+                elif 'x4' in rel or '4x' in rel:
+                    scale = 4
+            if scale == 2 and upscaler_2x is None:
+                upscaler_2x = OnnxUpscaler(full_path, scale=2)
+            elif scale == 4 and upscaler_4x is None:
+                upscaler_4x = OnnxUpscaler(full_path, scale=4)
+            if upscaler_2x is not None and upscaler_4x is not None:
+                return (upscaler_2x, upscaler_4x)
 
     return (upscaler_2x, upscaler_4x)
+
+
+def _find_upscaling_dir(model_path):
+    """Ricava la cartella `upscaling` sister del root `models` che contiene il modello."""
+    if not model_path:
+        return None
+    cur = os.path.abspath(model_path)
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
+    for _ in range(8):
+        if os.path.basename(cur) == 'models':
+            candidate = os.path.join(cur, 'upscaling')
+            if os.path.isdir(candidate):
+                return candidate
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def discover_upscalers(model_path=None, upscaler_paths=None):
+    """Trova gli upscaler Real-ESRGAN x2/x4 senza aprire sessioni ONNX.
+
+    Se `upscaler_paths` e fornito (percorsi espliciti risolti dal client da local_config /
+    service_config) lo usa direttamente. Altrimenti, per compatibilita standalone/test,
+    risolve la cartella `models/upscaling` a partire dal percorso del modello.
+
+    Returns:
+        tuple: (upscaler_2x | None, upscaler_4x | None).
+    """
+    if upscaler_paths:
+        return _discover_from_paths(upscaler_paths)
+    if not model_path:
+        return (None, None)
+    upscaling_dir = _find_upscaling_dir(model_path)
+    if not upscaling_dir:
+        return (None, None)
+    return _discover_from_paths([upscaling_dir])

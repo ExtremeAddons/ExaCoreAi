@@ -24,7 +24,7 @@ import sys
 import time
 import numpy as np
 from image_pipeline.base_engine import BaseAIEngine
-from ort_session import create_ort_session, run_oom_safe
+from ort_session import create_ort_session, resolve_ort_cache_dir, run_oom_safe
 
 _SAFETENSORS_DTYPES = {
     'F16': np.float16,
@@ -136,7 +136,7 @@ class OsorSdxlEngine(BaseAIEngine):
         self._sqrt_alpha_prod, self._sqrt_one_minus_alpha_prod = _ddpm_noise_ratios(self._timestep_val)
 
         self._provider = provider
-        self._cache_dir = os.path.join(self.model_dir, '.ort_cache')
+        self._cache_dir = resolve_ort_cache_dir(self.model_dir)
         # I tre modelli ONNX NON vengono aperti qui: infer() li carica in sequenza
         # liberando la VRAM tra uno stadio e l'altro (mai 3 sessioni aperte insieme)
         self._encoder_path = os.path.join(self.model_dir, 'vae_encoder.onnx')

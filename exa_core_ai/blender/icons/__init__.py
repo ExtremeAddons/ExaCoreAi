@@ -23,6 +23,10 @@ path = os.path.join(os.path.dirname(__file__), 'asset')
 
 
 def register_custom_icons():
+    if not os.path.isdir(path):
+        return
+    if ExaCoreAiIcons.custom_icons:
+        unregister_custom_icons()
     ExaCoreAiIcons.custom_icons = bpy.utils.previews.new()
     for idx, ic in enumerate(os.listdir(path)):
         if not ic.startswith("."):
@@ -31,6 +35,14 @@ def register_custom_icons():
 
 def unregister_custom_icons():
     if ExaCoreAiIcons.custom_icons:
-        bpy.utils.previews.remove(ExaCoreAiIcons.custom_icons)
-        ExaCoreAiIcons.custom_icons.clear()
+        try:
+            bpy.utils.previews.remove(ExaCoreAiIcons.custom_icons)
+        except Exception:
+            pass
+        try:
+            ExaCoreAiIcons.custom_icons.clear()
+        except Exception:
+            pass
+    ExaCoreAiIcons.custom_icons = None
+    ExaCoreAiIcons.custom_icons_prop.clear()
 

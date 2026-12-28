@@ -18,9 +18,29 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 
 from .dependency_registry import DependencyRegistry
+from ..paths import get_core_dir, get_local_config_path, get_service_config_path
+
+
+def compute_deps_hash(dependencies):
+    """Impronta deterministica della lista dipendenze dichiarate in service_config.json."""
+    items = sorted(str(dep).strip() for dep in (dependencies or []) if str(dep).strip())
+    return hashlib.sha256("\n".join(items).encode("utf-8")).hexdigest()
+
+
+def _parse_version(value):
+    parts = [int(part) for part in re.split(r'[^0-9]+', str(value or '')) if part.isdigit()]
+    return tuple(parts) or (0,)
+
+
+def is_newer_version(candidate, baseline):
+    """True se candidate e una revisione piu recente di baseline."""
+    if not candidate or not baseline:
+        return False
+    return _parse_version(candidate) > _parse_version(baseline)
 
 
 def normalize_sha256(expected_sha):
@@ -66,12 +86,7 @@ class ServiceValidator:
 
     def __init__(self, base_path):
         self.base_path = base_path
-        # If the passed path is a file (e.g. local_config.json), use it directly as config source.
-        # Otherwise treat it as a base directory and default to service_config.json.
-        if os.path.isfile(base_path):
-            self.config_path = base_path
-        else:
-            self.config_path = os.path.join(os.path.dirname(__file__), "../../service_config.json")
+        self.config_path = get_service_config_path()
 
     def get_resource_lists(self) -> dict:
         """
@@ -148,13 +163,104 @@ class ServiceValidator:
         return None
 
     @staticmethod
-    def is_runtime_complete(job):
-        """True se la cartella runtime e il suo eseguibile esistono gia su disco."""
-        return ServiceValidator.resolve_runtime_executable(job) is not None
+    def is_runtime_complete(job, stored_entry=None):
+        """True se il profilo runtime e completo: eseguibile, versione e deps_hash combaciano."""
+        if ServiceValidator.resolve_runtime_executable(job) is None:
+            return False
+        if not isinstance(stored_entry, dict):
+            return False
+        if stored_entry.get("version") != job.get("version"):
+            return False
+        if stored_entry.get("deps_hash") != job.get("deps_hash"):
+            return False
+        return True
+
+    @staticmethod
+    def _probe_runtime(executable_path, dependencies):
+        """Interroga il runtime isolato: importabilita e versione (importlib.metadata) per dipendenza."""
+        if not executable_path or not dependencies:
+            return {}
+        payload = []
+        for dep in dependencies:
+            payload.append({
+                "dep": str(dep),
+                "import": DependencyRegistry.get_import_name(dep),
+                "dists": DependencyRegistry.get_distribution_candidates(dep),
+            })
+        probe_script = (
+            "import importlib.util, importlib.metadata, json, sys\n"
+            "payload = json.loads(sys.argv[1])\n"
+            "out = {}\n"
+            "for item in payload:\n"
+            "    imp = item.get('import') or ''\n"
+            "    try:\n"
+            "        importable = importlib.util.find_spec(imp) is not None if imp else True\n"
+            "    except Exception:\n"
+            "        importable = False\n"
+            "    version = None\n"
+            "    for dist in item.get('dists') or []:\n"
+            "        try:\n"
+            "            version = importlib.metadata.version(dist)\n"
+            "            break\n"
+            "        except Exception:\n"
+            "            continue\n"
+            "    out[item['dep']] = {'importable': importable, 'version': version}\n"
+            "sys.stdout.write('__EXA_PROBE__' + json.dumps(out))\n"
+        )
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        kwargs = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
+            "text": True,
+            "timeout": 30,
+            "env": env,
+            "cwd": os.path.expanduser("~"),
+        }
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if creationflags:
+                kwargs["creationflags"] = creationflags
+        try:
+            result = subprocess.run(
+                [executable_path, "-c", probe_script, json.dumps(payload)],
+                **kwargs
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        marker = "__EXA_PROBE__"
+        output = result.stdout or ""
+        index = output.rfind(marker)
+        if index < 0:
+            return None
+        try:
+            data = json.loads(output[index + len(marker):])
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def probe_installed_packages(executable_path, dependencies):
+        """Mappa {nome_pacchetto: versione} delle dipendenze effettivamente installate nel runtime."""
+        dependencies = list(dependencies or [])
+        if not executable_path or not dependencies:
+            return {}
+        probe = ServiceValidator._probe_runtime(executable_path, dependencies)
+        if not probe:
+            return {}
+        installed = {}
+        for dep in dependencies:
+            info = probe.get(str(dep)) or {}
+            version = info.get("version")
+            if version:
+                installed[DependencyRegistry.get_package_key(dep)] = str(version)
+        return installed
 
     @staticmethod
     def get_missing_dependencies(job):
-        """Dipendenze dichiarate nel job non importabili nel runtime di destinazione.
+        """Dipendenze dichiarate nel job mancanti o con versione diversa dal pin esatto.
 
         Ritorna None quando la sonda non puo essere eseguita (stato sconosciuto):
         il chiamante deve considerare il runtime installato per non riscaricare GB inutilmente.
@@ -166,33 +272,20 @@ class ServiceValidator:
         if not executable_path:
             return dependencies
 
-        import_name_by_dep = {
-            dep: DependencyRegistry.get_import_name(dep) for dep in dependencies
-        }
-        probe_names = sorted(set(import_name_by_dep.values()))
-        probe_script = (
-            "import importlib.util, sys\n"
-            "missing = [n for n in sys.argv[1:] if importlib.util.find_spec(n) is None]\n"
-            "sys.stdout.write('\\n'.join(missing))\n"
-        )
-        env = os.environ.copy()
-        env.pop("PYTHONPATH", None)
-        try:
-            result = subprocess.run(
-                [executable_path, "-c", probe_script] + probe_names,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=20,
-                env=env,
-                cwd=os.path.expanduser("~"),
-            )
-        except (OSError, subprocess.SubprocessError):
+        probe = ServiceValidator._probe_runtime(executable_path, dependencies)
+        if probe is None:
             return None
-        if result.returncode != 0:
-            return None
-        missing_names = {line.strip() for line in result.stdout.splitlines() if line.strip()}
-        return [dep for dep in dependencies if import_name_by_dep.get(dep) in missing_names]
+        missing = []
+        for dep in dependencies:
+            info = probe.get(str(dep)) or {}
+            importable = bool(info.get("importable"))
+            version = info.get("version")
+            pinned = DependencyRegistry.get_pinned_version(dep)
+            if not importable:
+                missing.append(dep)
+            elif pinned is not None and str(version) != str(pinned):
+                missing.append(dep)
+        return missing
 
     @staticmethod
     def asset_files_present(asset_path, required_files=None):
@@ -256,6 +349,10 @@ class ServiceValidator:
             return {"complete": False, "reason": "missing_files"}
 
         if state_entry:
+            stored_version = state_entry.get("version")
+            job_version = job.get("version")
+            if stored_version and job_version and str(stored_version) != str(job_version):
+                return {"complete": False, "reason": "outdated"}
             desired_signature = get_desired_signature(job)
             stored_signature = state_entry.get("signature")
             if desired_signature and stored_signature and desired_signature != stored_signature:
@@ -279,61 +376,95 @@ class ServiceValidator:
     def is_asset_complete(job, state_entry=None):
         return ServiceValidator.get_asset_job_status(job, state_entry)["complete"]
 
+    @staticmethod
+    def find_newer_installed_asset(installed_assets, asset_name, version, required_files=None):
+        """Cerca una revisione piu recente dello stesso asset gia installata (evita downgrade)."""
+        if not isinstance(installed_assets, dict) or not asset_name:
+            return None, None
+        for key, entry in installed_assets.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("name") != asset_name:
+                continue
+            stored_version = entry.get("version")
+            if not is_newer_version(stored_version, version):
+                continue
+            path = entry.get("path")
+            if path and ServiceValidator.asset_files_present(path, required_files):
+                return key, entry
+        return None, None
+
+    @staticmethod
+    def build_asset_job(asset, global_target_dir):
+        """Costruisce un job asset dalla dichiarazione service_config."""
+        name = asset.get("name")
+        version = asset.get("version")
+        subfolder = asset.get("target_subfolder", name)
+        return {
+            "type": "asset",
+            "asset_type": asset.get("type"),
+            "name": name,
+            "version": version,
+            "required_files": asset.get("required_files", []) or [],
+            "target_path": os.path.normpath(os.path.join(global_target_dir, subfolder)),
+        }
+
     def is_installed(self) -> bool:
-        """
-        Checks the existence of all expected files and folders.
-        Returns True if the installation is complete, False otherwise.
-        """
+        """Verifica solo il profilo runtime e gli asset dichiarati nel service_config dell'addon corrente."""
         config = self._read_config()
         if not config:
             return False
 
-
         target_folder_name = config.get("target_folder_name", "ExaCoreAi")
-        global_target_dir = os.path.join(self.base_path, target_folder_name)
-
-        if not os.path.exists(global_target_dir):
+        global_target_dir = get_core_dir(self.base_path, target_folder_name)
+        if not os.path.isdir(global_target_dir):
             return False
 
-        # 1. Check Runtimes
-        runtimes = config.get("runtimes", {})
-        for rt_name, runtime in runtimes.items():
-            subfolder = runtime.get("target_subfolder", rt_name)
-            runtime_path = os.path.normpath(os.path.join(global_target_dir, subfolder))
+        local_config_path = get_local_config_path(self.base_path, target_folder_name)
+        try:
+            with open(local_config_path, "r", encoding="utf_8") as file:
+                local_config = json.load(file)
+        except (OSError, ValueError):
+            return False
+        if not isinstance(local_config, dict):
+            return False
 
-            if not os.path.exists(runtime_path) or not os.path.isdir(runtime_path):
+        installed_runtimes = local_config.get("runtimes", {}) or {}
+        installed_assets = local_config.get("assets", {}) or {}
+
+        for profile_id, runtime in config.get("runtimes", {}).items():
+            if not isinstance(runtime, dict):
+                continue
+            stored = installed_runtimes.get(profile_id)
+            subfolder = runtime.get("target_subfolder", f"runtimes/{profile_id}")
+            dependencies = runtime.get("dependencies", []) or []
+            job = {
+                "type": "runtime",
+                "name": profile_id,
+                "version": runtime.get("version"),
+                "dependencies": dependencies,
+                "deps_hash": compute_deps_hash(dependencies),
+                "target_path": os.path.normpath(os.path.join(global_target_dir, subfolder)),
+                "executable": stored.get("executable") if isinstance(stored, dict) else None,
+            }
+            if not self.is_runtime_complete(job, stored if isinstance(stored, dict) else None):
                 return False
 
-            if os.name == "nt":
-                executables = ["python.exe", "python"]
-            else:
-                executables = ["bin/python3", "bin/python", "python3", "python"]
-
-            executable_found = any(
-                os.path.exists(os.path.join(runtime_path, exe)) for exe in executables
+        for asset in config.get("assets", []):
+            if not isinstance(asset, dict) or not asset.get("name"):
+                continue
+            job = self.build_asset_job(asset, global_target_dir)
+            key = f"{job['name']}@{job.get('version')}"
+            stored = installed_assets.get(key)
+            if isinstance(stored, dict) and stored.get("path"):
+                job["target_path"] = stored.get("path")
+                if self.get_asset_job_status(job, stored)["complete"]:
+                    continue
+            newer_key, _newer = self.find_newer_installed_asset(
+                installed_assets, job["name"], job.get("version"), job.get("required_files")
             )
-
-            if not executable_found:
-                return False
-
-        # 2. Check Assets
-        assets = config.get("assets", [])
-        for asset in assets:
-            subfolder = asset.get("target_subfolder", asset.get("name", ""))
-            asset_path = os.path.normpath(os.path.join(global_target_dir, subfolder))
-
-            if not os.path.exists(asset_path):
-                return False
-
-            if os.path.isdir(asset_path):
-                required_files = asset.get("required_files", [])
-                if required_files:
-                    for filename in required_files:
-                        if not os.path.isfile(os.path.join(asset_path, filename)):
-                            return False
-                elif len(os.listdir(asset_path)) == 0:
-                    return False
-            elif not os.path.isfile(asset_path):
-                return False
+            if newer_key:
+                continue
+            return False
 
         return True

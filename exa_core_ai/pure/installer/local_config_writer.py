@@ -17,245 +17,287 @@
 
 import json
 import os
-import re
 
-from .installation_validator import ServiceValidator, get_desired_signature
+from .installation_validator import (
+    ServiceValidator,
+    compute_deps_hash,
+    get_desired_signature,
+)
+from ..file_lock import file_lock
+from ..paths import get_op_prefix, load_service_config
+
+
+SCHEMA_VERSION = 1
+
+
+def _atomic_write_json(path, data):
+    """Scrive JSON in modo atomico (.tmp + flush + os.replace)."""
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    tmp_path = path + '.tmp'
+    with open(tmp_path, 'w', encoding='utf_8') as file:
+        json.dump(data, file, indent=4)
+        file.flush()
+        try:
+            os.fsync(file.fileno())
+        except OSError:
+            pass
+    os.replace(tmp_path, path)
+
+
+def _read_json(path):
+    try:
+        with open(path, 'r', encoding='utf_8') as file:
+            data = json.load(file)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 class LocalConfigWriter:
     """
     Writes the final local configuration file after a successful installation.
-    Records runtime executables, their installed dependencies, and asset paths.
+    Records runtime profiles, versioned asset revisions and per-addon consumers.
     """
+
+    SCHEMA_VERSION = SCHEMA_VERSION
 
     def __init__(self, plan):
         self.plan = plan
 
     def write_config(self):
-        """
-        Build and persist the local_config.json with absolute paths
-        for runtimes (executable + dependencies) and assets.
-
-        Uses the resolved dependency names recorded by DependencyManager when available,
-        falling back to the original dependency list from the plan.
-        """
+        """Build and persist local_config.json atomically under OS lock."""
         global_target_dir = os.path.abspath(self.plan.get("global_target_dir"))
-        bridge_in_path = os.path.join(global_target_dir, "bridge_in.py")
 
-        # Resolved dependencies map populated by DependencyManager during installation
-        resolved_dependencies_map = self.plan.get("resolved_dependencies", {})
+        resolved_dependencies_map = self.plan.get("resolved_dependencies", {}) or {}
+        installed_packages_map = self.plan.get("installed_packages", {}) or {}
+        existing = _read_json(os.path.join(global_target_dir, "local_config.json"))
+        old_runtimes = existing.get("runtimes", {}) or {}
+        old_assets = existing.get("assets", {}) or {}
 
         config_data = {
+            "schema_version": SCHEMA_VERSION,
             "install_path": global_target_dir,
-            "bridge_in_path": bridge_in_path,
             "runtimes": {},
             "assets": {},
-            "asset_state": {}
+            "consumers": {},
         }
 
-        for job in self.plan.get("jobs", []):
+        for job in self.plan.get("jobs", []) or []:
             job_type = job.get("type")
             name = job.get("name")
             target_path = job.get("target_path")
-
             if not name or not target_path:
                 continue
 
             if job_type == "runtime":
+                old_entry = old_runtimes.get(name) if isinstance(old_runtimes.get(name), dict) else {}
                 executable = job.get("executable")
-                runtime_entry = {}
                 if executable:
-                    runtime_entry["executable"] = os.path.abspath(
+                    executable_abs = executable if os.path.isabs(executable) else os.path.abspath(
                         os.path.join(target_path, executable)
                     )
-                # Prefer resolved dependencies (hardware-specific) over original list;
-                # un runtime saltato (gia installato) non sovrascrive le dipendenze esistenti
-                dependencies = resolved_dependencies_map.get(name)
-                if dependencies is None and not job.get("skip_dependencies"):
-                    dependencies = job.get("dependencies", [])
-                if dependencies:
-                    runtime_entry["dependencies"] = dependencies
+                else:
+                    executable_abs = old_entry.get("executable", "")
+                if not executable_abs:
+                    continue
 
-                config_data["runtimes"][name] = runtime_entry
+                if job.get("skip_dependencies"):
+                    dependencies = old_entry.get("dependencies") or job.get("dependencies", [])
+                    installed_packages = old_entry.get("installed_packages") or installed_packages_map.get(name, {})
+                    deps_hash = old_entry.get("deps_hash") or job.get("deps_hash") or compute_deps_hash(dependencies)
+                else:
+                    dependencies = resolved_dependencies_map.get(name) or job.get("dependencies", [])
+                    installed_packages = installed_packages_map.get(name) or old_entry.get("installed_packages", {})
+                    deps_hash = job.get("deps_hash") or compute_deps_hash(job.get("dependencies", []))
+
+                config_data["runtimes"][name] = {
+                    "engine": job.get("engine", "python"),
+                    "version": job.get("version"),
+                    "executable": executable_abs,
+                    "deps_hash": deps_hash,
+                    "dependencies": list(dependencies or []),
+                    "installed_packages": dict(installed_packages or {}),
+                }
 
             elif job_type == "asset":
-                # Registra solo asset completi: la sola cartella (es. archivio non estratto) non basta
-                if not ServiceValidator.asset_files_present(target_path, job.get("required_files", [])):
+                required_files = job.get("required_files", []) or []
+                if not ServiceValidator.asset_files_present(target_path, required_files):
                     continue
-                config_data["assets"][name] = os.path.abspath(target_path)
-                state_entry = self._build_asset_state(job)
-                if state_entry:
-                    config_data["asset_state"][name] = state_entry
+                asset_key = f"{name}@{job.get('version')}"
+                old_entry = old_assets.get(asset_key) if isinstance(old_assets.get(asset_key), dict) else {}
+                signature = get_desired_signature(job) or old_entry.get("signature")
+                config_data["assets"][asset_key] = {
+                    "name": name,
+                    "version": job.get("version"),
+                    "type": job.get("asset_type") or old_entry.get("type"),
+                    "path": os.path.abspath(target_path),
+                    "signature": signature,
+                    "files": ServiceValidator.collect_required_file_sizes(target_path, required_files),
+                }
 
-        # Riconcilia con lo stato reale del disco: preserva le voci precedenti ancora valide
-        # e registra gli asset già presenti ma mai registrati (es. installazione parziale).
-        config_data = self._merge_existing_on_disk(global_target_dir, config_data)
+        config_data = self._merge_existing_on_disk(
+            global_target_dir, config_data, existing=existing
+        )
 
-        os.makedirs(global_target_dir, exist_ok=True)
+        op_prefix = self.plan.get("op_prefix") or get_op_prefix()
+        if op_prefix:
+            service_config = load_service_config()
+            declared_runtimes = list((service_config.get("runtimes") or {}).keys())
+            declared_assets = [
+                f"{asset.get('name')}@{asset.get('version')}"
+                for asset in (service_config.get("assets") or [])
+                if isinstance(asset, dict) and asset.get("name")
+            ]
+            consumers = config_data.setdefault("consumers", {})
+            consumers[op_prefix] = {
+                "runtimes": declared_runtimes,
+                "assets": declared_assets,
+            }
+
         config_path = os.path.join(global_target_dir, "local_config.json")
-
-        with open(config_path, "w", encoding="utf8") as f:
-            json.dump(config_data, f, indent=4)
-
-    @staticmethod
-    def _build_asset_state(job):
-        """Stato locale dell'asset: versione, firma remota e dimensioni dei file richiesti."""
-        state_entry = {}
-        version = job.get("version")
-        if version:
-            state_entry["version"] = version
-        signature = get_desired_signature(job)
-        if signature:
-            state_entry["signature"] = signature
-        sizes = ServiceValidator.collect_required_file_sizes(
-            job.get("target_path"), job.get("required_files", [])
-        )
-        if sizes:
-            state_entry["files"] = sizes
-        return state_entry
+        lock_path = os.path.join(global_target_dir, ".install.lock")
+        os.makedirs(global_target_dir, exist_ok=True)
+        with file_lock(lock_path):
+            _atomic_write_json(config_path, config_data)
+        return config_data
 
     @staticmethod
-    def _dependency_key(dependency):
-        base_name = re.split(r'[=<>!~\[]', str(dependency).strip())[0].strip().lower()
-        if base_name.startswith("onnxruntime"):
-            return "onnxruntime"
-        return base_name.replace("-", "_")
+    def _entry_path(entry):
+        if isinstance(entry, str):
+            return entry
+        if isinstance(entry, dict):
+            return entry.get("executable") or entry.get("path")
+        return None
 
     @staticmethod
-    def _merge_dependency_lists(old_dependencies, new_dependencies):
-        """Unione delle dipendenze: le voci del nuovo piano prevalgono su quelle vecchie omonime."""
-        merged = {}
-        for dependency in list(old_dependencies or []):
-            merged[LocalConfigWriter._dependency_key(dependency)] = dependency
-        for dependency in list(new_dependencies or []):
-            merged[LocalConfigWriter._dependency_key(dependency)] = dependency
-        return list(merged.values())
+    def _asset_entry_valid(entry, required_files):
+        if not isinstance(entry, dict):
+            return False
+        path = entry.get("path")
+        if not path or not os.path.exists(path):
+            return False
+        if required_files is not None:
+            return ServiceValidator.asset_files_present(path, required_files)
+        if os.path.isdir(path):
+            try:
+                return len(os.listdir(path)) > 0
+            except OSError:
+                return False
+        return True
 
-    def _merge_runtime_entries(self, old_entry, new_entry):
-        merged_entry = dict(new_entry)
-        if not merged_entry.get("executable") and old_entry.get("executable"):
-            merged_entry["executable"] = old_entry["executable"]
-        merged_dependencies = self._merge_dependency_lists(
-            old_entry.get("dependencies", []),
-            new_entry.get("dependencies", []),
-        )
-        if merged_dependencies:
-            merged_entry["dependencies"] = merged_dependencies
-        return merged_entry
+    def _merge_existing_on_disk(self, global_target_dir, config_data, existing=None):
+        """Idempotent reconciliation with existing local_config.json and actual disk state.
 
-    def _merge_existing_on_disk(self, global_target_dir, config_data):
-        """Idempotent reconciliation of the config with what actually exists on disk.
-
-        - keeps previously registered runtimes/assets whose path still exists and that
-          are not part of the current plan (e.g. installed by an older service_config);
-        - registers assets declared in service_config.json that exist on disk but were
-          never written (e.g. after a failed pipeline run before this writer executed);
-        - merges runtime dependencies instead of overwriting them;
-        - preserves asset_state entries for assets that are still valid on disk.
-
-        Entries pointing to missing paths are dropped: the config never advertises
-        resources that are not there. Second run over the same state = zero diff.
+        - preserves runtime profiles and asset revisions that still exist on disk and are
+          not part of the current plan (they may belong to other addons or other revisions);
+        - registers service_config assets present on disk but never written;
+        - preserves consumers of all other addons;
+        - second run over the same state = zero diff.
         """
-        try:
-            with open(os.path.join(os.path.dirname(__file__), "../../service_config.json"), "r", encoding="utf_8") as file:
-                service_assets = json.load(file).get("assets", [])
-        except (OSError, ValueError):
-            service_assets = []
+        service_config = load_service_config()
+        service_assets = service_config.get("assets", [])
         if not isinstance(service_assets, list):
             service_assets = []
+        required_by_name = {}
+        for asset in service_assets:
+            if isinstance(asset, dict) and asset.get("name"):
+                required_by_name[f"{asset.get('name')}@{asset.get('version')}"] = asset.get("required_files", [])
 
-        required_by_name = {
-            asset.get("name"): asset.get("required_files", [])
-            for asset in service_assets
-            if isinstance(asset, dict) and asset.get("name")
-        }
+        if existing is None:
+            existing = _read_json(os.path.join(global_target_dir, "local_config.json"))
 
-        existing = {}
-        try:
-            with open(os.path.join(global_target_dir, "local_config.json"), "r", encoding="utf8") as file:
-                existing = json.load(file) or {}
-        except (OSError, ValueError):
-            existing = {}
-
-        for section in ("runtimes", "assets"):
-            merged = {}
-            new_entries = config_data.get(section, {}) or {}
-            old_entries = existing.get(section, {}) or {}
-
-            for name, entry in new_entries.items():
-                path = entry if isinstance(entry, str) else (entry or {}).get("executable")
-                if not path or not os.path.exists(path):
-                    continue
-                if section == "runtimes" and isinstance(entry, dict) and isinstance(old_entries.get(name), dict):
-                    entry = self._merge_runtime_entries(old_entries[name], entry)
-                merged[name] = entry
-
-            for name, entry in old_entries.items():
-                if name in merged:
-                    continue
-                # I runtimes validi sono sempre dict {executable, dependencies}:
-                # le stringhe qui sono asset filtrati dal merge precedente e vanno scartate.
-                if section == "runtimes" and not isinstance(entry, dict):
-                    continue
-                path = entry if isinstance(entry, str) else (entry or {}).get("executable")
-                if not path or not os.path.exists(path):
-                    continue
-                if section == "assets":
-                    required_files = required_by_name.get(name)
-                    if required_files is not None and not ServiceValidator.asset_files_present(path, required_files):
-                        continue
-                merged[name] = entry
-
-            # Solo per la sezione assets: gli asset di service_config presenti su disco ma mai registrati.
-            # (Mai in "runtimes": qui le voci sono dict executable/dependencies, non path stringa.)
-            if section == "assets":
-                for asset in service_assets:
-                    name = asset.get("name")
-                    subfolder = asset.get("target_subfolder", name)
-                    if not name or not subfolder or name in merged:
-                        continue
-                    candidate = os.path.abspath(os.path.join(global_target_dir, subfolder))
-                    if ServiceValidator.asset_files_present(candidate, asset.get("required_files", [])):
-                        merged[name] = candidate
-
-            config_data[section] = merged
-
-        # Preserva lo stato registrato per gli asset ancora validi che il piano non ha riscritto
-        merged_assets = config_data.get("assets", {}) or {}
-        merged_state = {}
-        new_state = config_data.get("asset_state", {}) or {}
-        old_state = existing.get("asset_state", {}) or {}
-        for name, entry in new_state.items():
-            if name in merged_assets:
-                merged_state[name] = entry
-        for name, entry in old_state.items():
-            if name in merged_state or name not in merged_assets:
+        # Runtimes: preserva i profili esistenti ancora validi, poi sovrascrive col piano.
+        merged_runtimes = {}
+        for name, entry in (existing.get("runtimes", {}) or {}).items():
+            if not isinstance(entry, dict):
                 continue
-            merged_state[name] = entry
-        config_data["asset_state"] = merged_state
+            path = self._entry_path(entry)
+            if not path or not os.path.exists(path):
+                continue
+            merged_runtimes[name] = entry
+        for name, entry in (config_data.get("runtimes", {}) or {}).items():
+            path = self._entry_path(entry)
+            if not path or not os.path.exists(path):
+                continue
+            merged_runtimes[name] = entry
+        config_data["runtimes"] = merged_runtimes
+
+        # Assets: chiavi immutabili <name>@<version>.
+        merged_assets = {}
+        for key, entry in (existing.get("assets", {}) or {}).items():
+            required_files = required_by_name.get(key)
+            if not self._asset_entry_valid(entry, required_files):
+                continue
+            merged_assets[key] = entry
+        for key, entry in (config_data.get("assets", {}) or {}).items():
+            if not self._asset_entry_valid(entry, required_by_name.get(key)):
+                continue
+            merged_assets[key] = entry
+
+        # Asset dichiarati in service_config presenti su disco ma mai registrati.
+        for asset in service_assets:
+            if not isinstance(asset, dict) or not asset.get("name"):
+                continue
+            key = f"{asset.get('name')}@{asset.get('version')}"
+            if key in merged_assets:
+                continue
+            subfolder = asset.get("target_subfolder", asset.get("name"))
+            candidate = os.path.abspath(os.path.join(global_target_dir, subfolder))
+            if not ServiceValidator.asset_files_present(candidate, asset.get("required_files", [])):
+                continue
+            merged_assets[key] = {
+                "name": asset.get("name"),
+                "version": asset.get("version"),
+                "type": asset.get("type"),
+                "path": candidate,
+                "signature": None,
+                "files": ServiceValidator.collect_required_file_sizes(
+                    candidate, asset.get("required_files", [])
+                ),
+            }
+        config_data["assets"] = merged_assets
+
+        # Consumers: preserva quelli di altri addon.
+        merged_consumers = {}
+        for prefix, entry in (existing.get("consumers", {}) or {}).items():
+            if isinstance(entry, dict):
+                merged_consumers[prefix] = entry
+        for prefix, entry in (config_data.get("consumers", {}) or {}).items():
+            if isinstance(entry, dict):
+                merged_consumers[prefix] = entry
+        config_data["consumers"] = merged_consumers
 
         return config_data
 
     @staticmethod
-    def resync_from_disk(global_target_dir):
+    def resync_from_disk(global_target_dir, use_lock=True):
         """Rebuild local_config.json from the current state of disk without any download.
 
-        Intended as self-repair after a failed installation: same reconciliation as
-        write_config(), but starting from an empty plan (only existing + service_config
-        assets that are present on disk survive). Idempotent.
+        Intended as self-repair after a failed installation: keeps existing valid entries
+        and service_config assets present on disk. Idempotent.
         """
         global_target_dir = os.path.abspath(global_target_dir)
-        empty_config = {
-            "install_path": global_target_dir,
-            "bridge_in_path": os.path.join(global_target_dir, "bridge_in.py"),
-            "runtimes": {},
-            "assets": {},
-            "asset_state": {},
-        }
-        config_data = LocalConfigWriter({"global_target_dir": global_target_dir, "jobs": []}) \
-            ._merge_existing_on_disk(global_target_dir, empty_config)
+        config_path = os.path.join(global_target_dir, "local_config.json")
+        lock_path = os.path.join(global_target_dir, ".install.lock")
 
-        os.makedirs(global_target_dir, exist_ok=True)
-        with open(os.path.join(global_target_dir, "local_config.json"), "w", encoding="utf8") as f:
-            json.dump(config_data, f, indent=4)
-        return config_data
+        def _do():
+            existing = _read_json(config_path)
+            empty_config = {
+                "schema_version": SCHEMA_VERSION,
+                "install_path": global_target_dir,
+                "runtimes": {},
+                "assets": {},
+                "consumers": {},
+            }
+            config_data = LocalConfigWriter(
+                {"global_target_dir": global_target_dir, "jobs": []}
+            )._merge_existing_on_disk(global_target_dir, empty_config, existing=existing)
+            config_data["consumers"] = existing.get("consumers", {}) or {}
+            os.makedirs(global_target_dir, exist_ok=True)
+            _atomic_write_json(config_path, config_data)
+            return config_data
+
+        if not use_lock:
+            return _do()
+        with file_lock(lock_path):
+            return _do()

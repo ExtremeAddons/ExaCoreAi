@@ -17,8 +17,14 @@
 #
 
 
+from ..pure.file_lock import is_lock_acquired
 from ..pure.installer.installation_validator import ServiceValidator
-from ..pure.paths import get_local_config_path
+from ..pure.paths import (
+    get_core_dir,
+    get_install_lock_path,
+    get_local_config_path,
+    get_service_config_path,
+)
 import os
 import bpy
 
@@ -31,31 +37,54 @@ def invalidate_status_cache():
     _status_cache.clear()
 
 
+def _status_signature(extreme_addons_path):
+    """Impronta dello stato su disco: local_config.json (mtime/size/ino) + esistenza ExaCoreAi."""
+    try:
+        local_config_path = get_local_config_path(extreme_addons_path)
+        stat_result = os.stat(local_config_path)
+        config_signature = (stat_result.st_mtime_ns, stat_result.st_size, stat_result.st_ino)
+    except OSError:
+        config_signature = None
+    try:
+        core_exists = os.path.isdir(get_core_dir(extreme_addons_path))
+    except Exception:
+        core_exists = False
+    return (config_signature, core_exists)
+
+
 class Draw:
     # Variabile di classe per mantenere lo stato del menu a tendina aperto/chiuso finché l'addon è attivo
     show_details_state = False
 
-    def __init__(self, extreme_addons_path, op_prefix='exa'):
-        """Initialize the Draw class with the path to the service configuration and the extreme addons' path.
-        :param extreme_addons_path: The path to the extreme addons directory."""
+    def __init__(self, extreme_addons_path, op_prefix):
+        """Initialize the Draw class with the extreme addons path and the addon operator prefix.
 
-        self.op_prefix = op_prefix
+        :param extreme_addons_path: The path to the extreme addons directory.
+        :param op_prefix: The operator prefix registered by the current addon (required).
+        """
+        if not op_prefix or not str(op_prefix).strip():
+            raise ValueError("Draw richiede op_prefix (non vuoto).")
+
+        self.op_prefix = str(op_prefix).strip()
         self.local_config_path = get_local_config_path(extreme_addons_path)
-        self.service_config_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../service_config.json'))
+        self.service_config_path = get_service_config_path()
+        self.extreme_addons_path = extreme_addons_path
 
-        if extreme_addons_path in _status_cache:
-            installation_ok, r_list = _status_cache[extreme_addons_path]
+        signature = _status_signature(extreme_addons_path)
+        cached = _status_cache.get(extreme_addons_path)
+        if cached is not None and cached[0] == signature:
+            _, installation_ok, r_list = cached
         else:
             installation_ok = ServiceValidator(extreme_addons_path).is_installed()
-            if installation_ok:
-                r_list = ServiceValidator(self.local_config_path).get_resource_lists()
-            else:
-                r_list = ServiceValidator(self.service_config_path).get_resource_lists()
-            _status_cache[extreme_addons_path] = (installation_ok, r_list)
+            r_list = ServiceValidator(extreme_addons_path).get_resource_lists()
+            _status_cache[extreme_addons_path] = (signature, installation_ok, r_list)
 
         self.installation_ok = installation_ok
         self.r_list = r_list
-        self.extreme_addons_path = extreme_addons_path
+        try:
+            self.install_locked = is_lock_acquired(get_install_lock_path(extreme_addons_path))
+        except Exception:
+            self.install_locked = False
 
     def draw_requirement_files(self, layout, context=None, use_box=False):
         """Disegna le risorse richieste con un menu a tendina sicuro e indipendente."""
@@ -143,7 +172,7 @@ class Draw:
         col.separator()
         row = col.row(align=True)
         row.scale_y = 2
-        row.enabled = not is_installing
+        row.enabled = (not is_installing) and (not self.install_locked)
 
         if service_ok:
             text = "Update / Repair Exa AI Core"
@@ -162,12 +191,9 @@ class Draw:
 
 class EXAAICORE_OT_toggle_details(bpy.types.Operator):
     """Operatore leggero per gestire il click sul menu a tendina senza toccare i tipi globali"""
-    bl_idname = "exa.toggle_details"
     bl_label = "Toggle Details"
     bl_options = {'INTERNAL'}
 
     def execute(self, context):
         Draw.show_details_state = not Draw.show_details_state
         return {'FINISHED'}
-
-
