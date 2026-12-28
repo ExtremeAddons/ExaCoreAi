@@ -81,16 +81,30 @@
 
 from collections import deque
 import os
+import queue
 import re
 import stat
 import subprocess
+import threading
+import time
 
 from .graphic_scanner import ProGraphicScanner
 from .dependency_registry import DependencyRegistry
+from .http_client import NetworkTimeoutError, OperationCancelled
 from .installation_validator import ServiceValidator
+
+PIP_NETWORK_ARGS = [
+    "--timeout", "15",
+    "--retries", "5",
+    "--no-input",
+    "--disable-pip-version-check",
+    "--progress-bar", "off",
+]
+PIP_STALL_TIMEOUT = 120.0
 
 
 def _no_window_kwargs():
+    """Return platform-specific subprocess kwargs to avoid console windows."""
     if os.name == 'nt':
         creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         if creationflags:
@@ -99,37 +113,47 @@ def _no_window_kwargs():
 
 
 class DependencyManager:
-    """
-    Manages dependency installation for each runtime in the plan,
-    monitoring cancellation and reporting live progress to the UI queue.
-    """
+    """Manages pip dependency installation with cancellation, heartbeat and logging."""
 
-    def __init__(self, plan, cancel_event=None, message_queue=None):
+    def __init__(self, plan, cancel_event=None, message_queue=None, log=None):
         self.plan = plan
         self.cancel_event = cancel_event
         self.message_queue = message_queue
+        self.log = log
         self.hardware_profile = ProGraphicScanner.get_system_profile()
 
+    def _log(self, message, level="INFO"):
+        """Write a line to the shared installer log, if provided."""
+        if self.log is not None:
+            self.log.write("DependencyManager: {}".format(message), level)
+
     def _emit(self, message, progress=0.0):
-        # Progresso = dipendenze completate su totale: monotono crescente, mai indietro
+        """Publish a progress message (monotonic dependency completion ratio)."""
         if self.message_queue:
             self.message_queue.put(("RUNNING", message, progress))
 
+    @staticmethod
+    def _terminate_process(process):
+        """Terminate a subprocess gracefully, then forcefully after 5 seconds."""
+        if process is None or process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=5)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     def _check_cancel(self, process=None):
+        """Terminate the subprocess (if any) and raise OperationCancelled."""
         if self.cancel_event and self.cancel_event.is_set():
-            if process and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    try:
-                        process.wait(timeout=5)
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
-            raise RuntimeError("Operation cancelled.")
+            self._terminate_process(process)
+            raise OperationCancelled("Operation cancelled.")
 
     def _resolve_single_dependency(self, dep):
         clean_dep = dep.strip()
@@ -149,6 +173,7 @@ class DependencyManager:
         return ([clean_dep], [])
 
     def _uninstall_onnxruntime_variants(self, executable_path, env):
+        """Remove every onnxruntime variant before installing the selected one."""
         try:
             subprocess.run(
                 [executable_path, '-m', 'pip', 'uninstall', '-y',
@@ -158,12 +183,16 @@ class DependencyManager:
                 stderr=subprocess.DEVNULL,
                 env=env,
                 cwd=os.path.expanduser('~'),
+                timeout=120,
                 **_no_window_kwargs()
             )
+        except subprocess.TimeoutExpired:
+            self._log("Timeout durante la rimozione delle varianti onnxruntime preesistenti.", "WARNING")
         except Exception:
             pass
 
     def _format_pip_line(self, dep_label, line, current_idx, total_deps):
+        """Map a pip output line to a short UI status message, or None."""
         prefix = f"[{current_idx}/{total_deps}] {dep_label}"
         if line.startswith("Collecting "):
             pkg = line.replace("Collecting ", "").split()[0]
@@ -176,40 +205,103 @@ class DependencyManager:
         return None
 
     def _run_pip_install(self, executable_path, args, extra_args, packages, env, dep_label, current_step, total_deps, step_progress):
-        cmd = [executable_path] + args + extra_args + packages
+        """Run one pip install with flags, heartbeat watchdog, cancel and full logging."""
+        cmd = [executable_path] + args + PIP_NETWORK_ARGS + extra_args + packages
+        self._log("Running pip: {}".format(" ".join(str(part) for part in cmd)), "INFO")
 
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            env=env,
-            cwd=os.path.expanduser("~"),
-            **_no_window_kwargs()
-        )
+        try:
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                cwd=os.path.expanduser("~"),
+                **_no_window_kwargs()
+            )
+        except OSError as error:
+            raise RuntimeError("Impossibile avviare pip per '{}': {}".format(dep_label, error)) from error
 
-        recent_logs = deque(maxlen=25)
-        for raw_line in iter(process.stdout.readline, ""):
-            self._check_cancel(process)
-            clean_line = raw_line.strip()
-            if not clean_line:
-                continue
+        lines_queue = queue.Queue()
 
-            recent_logs.append(clean_line)
-            status_msg = self._format_pip_line(dep_label, clean_line, current_step, total_deps)
-            if status_msg:
-                self._emit(status_msg, step_progress)
+        def _read_output():
+            try:
+                for line in process.stdout:
+                    lines_queue.put(line)
+            except Exception:
+                pass
+            finally:
+                lines_queue.put(None)
 
-        process.stdout.close()
-        process.wait()
-        return process.returncode, recent_logs
+        threading.Thread(target=_read_output, daemon=True).start()
+
+        recent_logs = deque(maxlen=40)
+        current_status = "[{}/{}] {}: waiting for pip...".format(current_step, total_deps, dep_label)
+        self._emit(current_status, step_progress)
+        last_output = time.monotonic()
+        last_heartbeat = 0.0
+        try:
+            while True:
+                self._check_cancel(process)
+                try:
+                    raw_line = lines_queue.get(timeout=0.15)
+                except queue.Empty:
+                    now = time.monotonic()
+                    if (now - last_output) > PIP_STALL_TIMEOUT:
+                        self._terminate_process(process)
+                        raise NetworkTimeoutError(
+                            "L'installazione di '{}' è bloccata da {}s: pip non risponde.".format(
+                                dep_label, int(PIP_STALL_TIMEOUT)
+                            )
+                        )
+                    if (now - last_heartbeat) >= 1.0:
+                        last_heartbeat = now
+                        waiting = int(now - last_output)
+                        detail = "waiting {}s".format(waiting) if waiting >= 2 else ""
+                        if self.message_queue:
+                            self.message_queue.put((
+                                "RUNNING", current_status, step_progress, detail
+                            ))
+                    continue
+
+                if raw_line is None:
+                    break
+                last_output = time.monotonic()
+                clean_line = raw_line.strip()
+                if not clean_line:
+                    continue
+                recent_logs.append(clean_line)
+                self._log("[{}] {}".format(dep_label, clean_line), "INFO")
+                status_msg = self._format_pip_line(dep_label, clean_line, current_step, total_deps)
+                if status_msg:
+                    current_status = status_msg
+                    self._emit(status_msg, step_progress)
+
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired as error:
+                self._terminate_process(process)
+                raise NetworkTimeoutError(
+                    "pip non termina dopo la chiusura dell'output: {}".format(dep_label)
+                ) from error
+            return process.returncode, recent_logs
+        finally:
+            if process.poll() is None:
+                self._terminate_process(process)
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
 
     def execute_installations(self):
+        """Install missing pip dependencies for every runtime job in the plan."""
         jobs = self.plan.get("jobs", [])
         runtime_jobs = []
         for job in jobs:
-            if job.get("type") != "runtime" or not job.get("executable"):
+            if job.get("type") != "runtime":
                 continue
             if job.get("skip_dependencies"):
                 continue
@@ -240,9 +332,14 @@ class DependencyManager:
             dependencies = job.get("dependencies_to_install", job.get("dependencies", []))
             runtime_name = job.get("name", "default")
 
-            executable_path = os.path.join(target_path, executable)
-            if not os.path.exists(executable_path):
-                raise FileNotFoundError(f"Eseguibile non trovato in {executable_path}")
+            executable_path = os.path.join(target_path, executable) if executable else None
+            if not executable_path or not os.path.exists(executable_path):
+                # Offline manifest: the executable field may be missing, resolve it locally
+                executable_path = ServiceValidator.resolve_runtime_executable(job)
+            if not executable_path or not os.path.exists(executable_path):
+                raise FileNotFoundError(
+                    "Eseguibile non trovato in {}".format(executable_path or target_path)
+                )
 
             if os.name != "nt":
                 try:
@@ -256,6 +353,7 @@ class DependencyManager:
 
             env = os.environ.copy()
             env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
             # Il subprocess pip eredita il cwd di Blender: se il working
             # directory (o una voce di PYTHONPATH) contiene un package
             # dell'addon che shadowa un modulo stdlib (es. `socket`),
@@ -288,7 +386,11 @@ class DependencyManager:
                         and dep.strip().lower().startswith('onnxruntime')
                     )
                     if self.hardware_profile.compute_backend != 'cpu' and is_gpu_onnxruntime:
-                        # Fallback automatico: riprova con onnxruntime CPU senza extra_args
+                        # Automatic fallback: retry with CPU onnxruntime without extra args
+                        self._log(
+                            "GPU onnxruntime install failed for {}; retrying with CPU variant.".format(dep),
+                            "WARNING",
+                        )
                         self._emit(
                             f"[{current_step}/{total_deps}] Install GPU fallita, fallback onnxruntime CPU...",
                             step_progress
@@ -300,12 +402,20 @@ class DependencyManager:
                         )
                         if fb_code != 0:
                             error_tail = "\n".join(fb_logs)
+                            self._log(
+                                "CPU fallback failed for {}: {}".format(dep, error_tail),
+                                "ERROR",
+                            )
                             raise RuntimeError(
                                 f"Errore durante l'installazione di '{dep}' (anche il fallback CPU è fallito):\n{error_tail}"
                             )
                         installed_dependencies.extend(['onnxruntime'])
                     else:
                         error_tail = "\n".join(recent_logs)
+                        self._log(
+                            "pip install failed for {}: {}".format(dep, error_tail),
+                            "ERROR",
+                        )
                         raise RuntimeError(
                             f"Errore durante l'installazione di '{dep}':\n{error_tail}"
                         )
@@ -315,6 +425,7 @@ class DependencyManager:
 
                 completed_deps += 1
                 self._emit(f"[{completed_deps}/{total_deps}] Installed {dep}", completed_deps / total_deps)
+                self._log("[{}/{}] Installed {}".format(completed_deps, total_deps, dep), "INFO")
 
             # Store resolved dependencies for this runtime in the plan
             resolved_dependencies_map[runtime_name] = installed_dependencies

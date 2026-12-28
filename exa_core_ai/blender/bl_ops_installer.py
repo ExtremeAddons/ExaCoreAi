@@ -92,6 +92,7 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
             ('indeterminate', lambda: bpy.props.BoolProperty(name="Indeterminate Progress", default=False)),
             ('msg', lambda: bpy.props.StringProperty(name="Message", default="")),
             ('detail', lambda: bpy.props.StringProperty(name="Download Detail", default="")),
+            ('error', lambda: bpy.props.StringProperty(name="Install Error", default="")),
         )
         for suffix, make_prop in specs:
             prop_name = self._prop(suffix)
@@ -103,12 +104,20 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
         self.confirm = 'NO'
         return context.window_manager.invoke_props_dialog(self, width=450)
 
-    def _cleanup_wm_props(self, context):
+    def _cleanup_wm_props(self, context, keep_error=False):
+        """Reset WindowManager progress props, optionally preserving the error message."""
         wm = context.window_manager
-        for suffix, value in (('running', False), ('progress', 0.0), ('indeterminate', False), ('msg', ""), ('detail', "")):
+        error_prop = self._prop('error')
+        error_value = getattr(wm, error_prop, "") if hasattr(wm, error_prop) else ""
+        for suffix, value in (
+            ('running', False), ('progress', 0.0), ('indeterminate', False),
+            ('msg', ""), ('detail', ""), ('error', ""),
+        ):
             prop_name = self._prop(suffix)
             if hasattr(wm, prop_name):
                 setattr(wm, prop_name, value)
+        if keep_error and hasattr(wm, error_prop):
+            setattr(wm, error_prop, error_value)
 
     def _load_config(self):
         if self._cached_config is not None:
@@ -161,13 +170,14 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
             return self._uninstall(context)
         return {'FINISHED'}
 
-    def _cleanup(self, context):
+    def _cleanup(self, context, keep_error=False):
+        """Stop the modal timer, clear the orchestrator and reset progress props."""
         if self._timer:
             context.window_manager.event_timer_remove(self._timer)
         self._timer = None
         self.orchestrator = None
         type(self)._active_orchestrator = None
-        self._cleanup_wm_props(context)
+        self._cleanup_wm_props(context, keep_error=keep_error)
         if context.area:
             context.area.tag_redraw()
 
@@ -199,7 +209,11 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
         setattr(wm, self._prop('running'), True)
         setattr(wm, self._prop('progress'), 0.0)
         setattr(wm, self._prop('msg'), "Starting installation...")
+        setattr(wm, self._prop('detail'), "")
+        setattr(wm, self._prop('error'), "")
 
+        self._cancel_requested = False
+        self._install_base_path = base_path
         self.orchestrator = Orchestrator(base_path)
         type(self)._active_orchestrator = self.orchestrator
         self.orchestrator.start_installation_async()
@@ -211,51 +225,103 @@ class EXAAICORE_OT_installer(bpy.types.Operator):
         self.report({'INFO'}, f"Installation started in background at: {base_path}")
         return {'RUNNING_MODAL'}
 
+    def _drain_messages(self, context):
+        """Apply queued orchestrator messages to WM props; return terminal status tuple or None."""
+        if not self.orchestrator:
+            return None
+        terminal = None
+        try:
+            while True:
+                item = self.orchestrator.message_queue.get_nowait()
+                status, message, progress = item[0], item[1], item[2]
+                detail = item[3] if len(item) > 3 else ""
+
+                wm = context.window_manager
+                if status in ("FINISHED", "ERROR", "CANCELLED"):
+                    terminal = (status, message)
+                    continue
+
+                if getattr(self, '_cancel_requested', False):
+                    # Keep the "Cancelling..." message visible until the pipeline confirms
+                    self._indeterminate = True
+                    continue
+                # -1.0 = activity with unknown duration: indeterminate oscillating bar
+                self._indeterminate = progress < 0.0
+                setattr(wm, self._prop('msg'), message)
+                setattr(wm, self._prop('detail'), detail)
+                if not self._indeterminate:
+                    setattr(wm, self._prop('progress'), float(progress) * 100.0)
+        except queue.Empty:
+            pass
+        return terminal
+
+    def _handle_terminal(self, context, terminal):
+        """Finish the modal operator for a FINISHED/ERROR/CANCELLED terminal message."""
+        status, message = terminal
+        if status == "FINISHED":
+            invalidate_status_cache()
+            self._cleanup(context)
+            self.report({'INFO'}, message)
+            return {'FINISHED'}
+        if status == "ERROR":
+            invalidate_status_cache()
+            setattr(context.window_manager, self._prop('error'), message)
+            self._cleanup(context, keep_error=True)
+            self.report({'ERROR'}, message)
+            return {'CANCELLED'}
+        self._cleanup(context)
+        if getattr(self, '_cancel_requested', False):
+            self.report({'INFO'}, "Installation cancelled by user.")
+        else:
+            self.report({'WARNING'}, message)
+        return {'CANCELLED'}
+
+    def _handle_unexpected_stop(self, context):
+        """Persist and display an error when the pipeline thread dies without a terminal message."""
+        message = (
+            "L'installer si è interrotto inaspettatamente. "
+            "Controlla il log in ExaCoreAi/logs per i dettagli."
+        )
+        try:
+            from ..pure.installer.installer_log import InstallerLog
+            base_path = getattr(self, '_install_base_path', None)
+            if base_path:
+                InstallerLog.for_base_path(base_path).write(message, "ERROR")
+        except Exception:
+            pass
+        setattr(context.window_manager, self._prop('error'), message)
+        self._cleanup(context, keep_error=True)
+        self.report({'ERROR'}, message)
+        return {'CANCELLED'}
+
     def modal(self, context, event):
         if event.type == 'ESC' and event.value == 'PRESS':
-            if self.orchestrator:
-                self.orchestrator.request_cancel()
-            self._cleanup(context)
-            self.report({'INFO'}, "Installation cancelled by user.")
-            return {'CANCELLED'}
+            # Cooperative cancellation: keep the modal alive until the pipeline thread
+            # has observed the cancel, released the lock and emitted CANCELLED.
+            if not getattr(self, '_cancel_requested', False):
+                self._cancel_requested = True
+                if self.orchestrator:
+                    self.orchestrator.request_cancel()
+                wm = context.window_manager
+                setattr(wm, self._prop('msg'), "Cancelling...")
+                setattr(wm, self._prop('detail'), "")
+                self._indeterminate = True
+            if context.area:
+                context.area.tag_redraw()
+            return {'RUNNING_MODAL'}
 
         if event.type == 'TIMER':
-            if self.orchestrator:
-                try:
-                    while True:
-                        item = self.orchestrator.message_queue.get_nowait()
-                        status, message, progress = item[0], item[1], item[2]
-                        detail = item[3] if len(item) > 3 else ""
-
-                        wm = context.window_manager
-                        # -1.0 = attività a tempo sconosciuto: barra indeterminata (oscillante)
-                        self._indeterminate = progress < 0.0
-                        setattr(wm, self._prop('msg'), message)
-                        setattr(wm, self._prop('detail'), detail)
-                        if not self._indeterminate:
-                            setattr(wm, self._prop('progress'), float(progress) * 100.0)
-
-                        if status == "FINISHED":
-                            invalidate_status_cache()
-                            self._cleanup(context)
-                            self.report({'INFO'}, message)
-                            return {'FINISHED'}
-
-                        elif status == "ERROR":
-                            self._cleanup(context)
-                            self.report({'ERROR'}, message)
-                            return {'CANCELLED'}
-
-                        elif status == "CANCELLED":
-                            self._cleanup(context)
-                            self.report({'WARNING'}, message)
-                            return {'CANCELLED'}
-
-                except queue.Empty:
-                    pass
+            terminal = self._drain_messages(context)
+            if terminal is None and self.orchestrator and not self.orchestrator.is_alive():
+                # Re-drain once to avoid racing the terminal message with thread exit
+                terminal = self._drain_messages(context)
+                if terminal is None:
+                    return self._handle_unexpected_stop(context)
+            if terminal is not None:
+                return self._handle_terminal(context, terminal)
 
             if getattr(self, "_indeterminate", False):
-                # Animazione della barra indeterminata (il timer 0.1s pilota i redraw)
+                # Animation of the indeterminate bar (the 0.1s timer drives redraws)
                 wm = context.window_manager
                 oscillation = 50.0 + 45.0 * math.sin(time.monotonic() * 3.0)
                 setattr(wm, self._prop('progress'), oscillation)

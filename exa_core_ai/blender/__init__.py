@@ -63,6 +63,7 @@ def _register_window_manager_properties(op_prefix):
         ('msg', lambda: bpy.props.StringProperty(name="Message", default="")),
         ('indeterminate', lambda: bpy.props.BoolProperty(name="Indeterminate Progress", default=False)),
         ('detail', lambda: bpy.props.StringProperty(name="Download Detail", default="")),
+        ('error', lambda: bpy.props.StringProperty(name="Install Error", default="")),
     )
     for suffix, make_prop in specs:
         prop_name = f'{op_prefix}_exa_install_{suffix}'
@@ -160,7 +161,7 @@ def unregister_ai_exa_core():
         pass
 
     wm = bpy.types.WindowManager
-    for suffix in ('running', 'progress', 'msg', 'indeterminate', 'detail'):
+    for suffix in ('running', 'progress', 'msg', 'indeterminate', 'detail', 'error'):
         prop_name = f'{op_prefix}_exa_install_{suffix}'
         if hasattr(wm, prop_name):
             delattr(wm, prop_name)

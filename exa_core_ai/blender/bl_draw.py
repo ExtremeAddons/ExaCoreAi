@@ -26,6 +26,7 @@ from ..pure.paths import (
     get_service_config_path,
 )
 import os
+import textwrap
 import bpy
 
 
@@ -154,6 +155,20 @@ class Draw:
                     progress_text = f"{progress_text} · {detail}"
                 box_progress.prop(wm, f'{self.op_prefix}_exa_install_progress', text=progress_text, slider=True)
 
+            col.separator()
+
+        install_error = getattr(wm, f'{self.op_prefix}_exa_install_error', "")
+        if install_error and not is_installing:
+            box_error = col.box()
+            box_error.alert = True
+            box_error.label(text="Installation failed:", icon='ERROR')
+            wrapped_lines = []
+            for raw_line in str(install_error).splitlines() or [str(install_error)]:
+                wrapped_lines.extend(textwrap.wrap(raw_line, width=70) or [""])
+            for line in wrapped_lines[:8]:
+                box_error.label(text=line)
+            if len(wrapped_lines) > 8:
+                box_error.label(text="...")
             col.separator()
 
         service_ok = self.installation_ok

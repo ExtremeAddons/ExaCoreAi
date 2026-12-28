@@ -90,6 +90,11 @@ def get_install_lock_path(base_path: str = None, target_folder_name: str = 'ExaC
     return os.path.join(get_core_dir(base_path, target_folder_name), '.install.lock')
 
 
+def get_manifest_cache_path(base_path: str = None, target_folder_name: str = 'ExaCoreAi') -> str:
+    """Absolute path of the cached remote manifest (last valid copy)."""
+    return os.path.join(get_core_dir(base_path, target_folder_name), 'cache', 'manifest_cache.json')
+
+
 def get_runtimes_dir(base_path: str = None, target_folder_name: str = 'ExaCoreAi') -> str:
     return os.path.join(get_core_dir(base_path, target_folder_name), 'runtimes')
 
