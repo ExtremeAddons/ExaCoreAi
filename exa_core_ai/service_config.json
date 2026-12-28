@@ -27,6 +27,14 @@
       ]
     },
     {
+      "name": "big_lama_matmul_fft.tar",
+      "version": "Universal",
+      "target_subfolder": "models/inpainting/big_lama_matmul_fft",
+      "required_files": [
+        "big_lama_matmul_fft_fp32.onnx"
+      ]
+    },
+    {
       "name": "sam2.1-onnx",
       "version": "Universal",
       "target_subfolder": "models/segmentation/sam2.1-onnx",
