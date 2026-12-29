@@ -79,6 +79,17 @@
         "text_encoder_2_fp16.onnx",
         "text_encoder_2_fp16_w01.bin"
       ]
+    },
+    {
+      "name": "sam2.1_hiera_base_plus_onnx.tar",
+      "type": "segmentation",
+      "version": "1.0.0",
+      "manifest_version": "Universal",
+      "target_subfolder": "models/segmentation/sam2.1_hiera_base_plus_onnx/1.0.0",
+      "required_files": [
+        "vision_encoder_fp16.onnx",
+        "prompt_encoder_mask_decoder.onnx"
+      ]
     }
   ],
   "manifest_url": "https://raw.githubusercontent.com/ExtremeAddons/ExaCoreAi/master/exa_manifest.json",
