@@ -17,43 +17,6 @@
   },
   "assets": [
     {
-      "name": "osor_sdxl_inpaint_onnx",
-      "type": "inpainting",
-      "version": "1.0.0",
-      "manifest_version": "Universal",
-      "target_subfolder": "models/inpainting/osor_sdxl_inpaint_onnx/1.0.0",
-      "required_files": [
-        "unet.onnx",
-        "unet.onnx.data",
-        "vae_encoder.onnx",
-        "vae_decoder.onnx",
-        "osor-prompt.safetensors"
-      ]
-    },
-    {
-      "name": "big_lama_matmul_fft.tar",
-      "type": "inpainting",
-      "version": "1.0.0",
-      "manifest_version": "Universal",
-      "target_subfolder": "models/inpainting/big_lama_matmul_fft/1.0.0",
-      "required_files": [
-        "big_lama_matmul_fft_fp32.onnx"
-      ]
-    },
-    {
-      "name": "sam2.1-onnx",
-      "type": "segmentation",
-      "version": "1.0.0",
-      "manifest_version": "Universal",
-      "target_subfolder": "models/segmentation/sam2.1-onnx/1.0.0",
-      "required_files": [
-        "prompt_encoder_mask_decoder.onnx",
-        "prompt_encoder_mask_decoder.onnx_data",
-        "vision_encoder_fp16.onnx",
-        "vision_encoder_fp16.onnx_data"
-      ]
-    },
-    {
       "name": "RealESRGAN_x2plus.tar",
       "type": "upscaling",
       "version": "1.0.0",
@@ -71,6 +34,50 @@
       "target_subfolder": "models/upscaling/RealESRGAN_x4plus/1.0.0",
       "required_files": [
         "RealESRGAN_x4plus.onnx"
+      ]
+    },
+    {
+      "name": "sdxl_inpaint_01_unet",
+      "type": "inpainting",
+      "version": "1.0.0",
+      "manifest_version": "Universal",
+      "target_subfolder": "models/inpainting/sdxl_inpaint_01_unet/1.0.0",
+      "required_files": [
+        "unet.onnx",
+        "unet.bin"
+      ]
+    },
+    {
+      "name": "sdxl_vae_fp16",
+      "type": "inpainting",
+      "version": "1.0.0",
+      "manifest_version": "Universal",
+      "target_subfolder": "models/inpainting/sdxl_vae_fp16/1.0.0",
+      "required_files": [
+        "vae_encoder_fp16.onnx",
+        "vae_decoder_fp16.onnx"
+      ]
+    },
+    {
+      "name": "sdxl_inpaint_01_prompts",
+      "type": "inpainting",
+      "version": "1.0.0",
+      "manifest_version": "Universal",
+      "target_subfolder": "models/inpainting/sdxl_inpaint_01_prompts/1.0.0",
+      "required_files": [
+        "sdxl_inpaint_prompts.safetensors"
+      ]
+    },
+    {
+      "name": "sdxl_text_encoders_fp16",
+      "type": "inpainting",
+      "version": "1.0.0",
+      "manifest_version": "Universal",
+      "target_subfolder": "models/inpainting/sdxl_text_encoders_fp16/1.0.0",
+      "required_files": [
+        "text_encoder_1_fp16.onnx",
+        "text_encoder_2_fp16.onnx",
+        "text_encoder_2_fp16_w01.bin"
       ]
     }
   ],
