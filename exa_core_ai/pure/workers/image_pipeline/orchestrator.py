@@ -223,15 +223,26 @@ class ImageAIOrchestrator:
                 rctx.crop_coords = tuple(spec['crop_coords'])
                 rctx.crop_size = tuple(spec['crop_size'])
 
-                # T28: maschera di inference = maschera utente esatta (nessuna dilatazione di
-                # feather; T27/SDXL Inpainting 1.0 validato cosi'). Solo un dilate_px esplicito
-                # nelle opzioni espande la maschera. Sul frame tangente l'inference usa la
-                # maschera completa proiettata (spec.get('infer_mask')): nessun oggetto
-                # mascherato nel padding viene trattato come sfondo valido.
+                # Maschera di inference: con dilate_px esplicito (anche 0) vale il valore
+                # richiesto; senza override e con feather_px <= 0 resta la maschera utente
+                # esatta (isolamento binario). Con feather_px > 0 si applica una micro
+                # dilatazione anti frangia proporzionale al crop, che copre il bordino scuro
+                # delle selezioni strette (es. SAM 2) senza invadere oggetti adiacenti.
+                # Sul frame tangente l'inference usa la maschera completa proiettata
+                # (spec.get('infer_mask')): nessun oggetto mascherato nel padding viene
+                # trattato come sfondo valido.
                 infer_base = spec.get('infer_mask')
                 if infer_base is None:
                     infer_base = crop_mask
-                infer_pad = int(opts.get('dilate_px') or 0)
+                if 'dilate_px' in opts:
+                    infer_pad = int(opts.get('dilate_px') or 0)
+                elif int(feather_px or 0) > 0:
+                    crop_scale = max(1.0, max(spec['crop_size']) / 1024.0)
+                    eff_feather_est = int(round(int(feather_px) * crop_scale))
+                    infer_pad = min(max(2, int(round(2.5 * crop_scale))),
+                                    max(2, eff_feather_est // 3), 10)
+                else:
+                    infer_pad = 0
                 if infer_pad > 0:
                     infer_crop_mask = _dilate_mask_u8(infer_base, infer_pad)
                 else:
@@ -607,8 +618,11 @@ class ImageAIOrchestrator:
                                 engine_options=None):
         """Fase 3: upscale adattivo, inverse tone map, allineamento esposizione e composizione.
 
-        Quattro fasi accorpate su tutte le regioni: (A) primo upscale raggruppato per upscaler,
-        (B) HD detail unico a 1920 px (max 2x2 tasselli) su tutte le regioni HD, (C) secondo upscale x2plus sul solo
+        Quattro fasi accorpate su tutte le regioni: (A) primo upscale raggruppato per upscaler
+        (sulle regioni HD l'ONNX lavora solo sul ritaglio del bbox attivo della maschera),
+        (B) HD detail unico su tutte le regioni HD: risoluzione nativa 1:1 se la maschera attiva
+        sta entro hd_detail_max_mask_span (default 1920, max 2x2 tasselli), altrimenti scalata
+        per rientrare nel limite, (C) secondo upscale x2plus sul solo
         riquadro attivo, (D) rifinitura finale per regione a risoluzione target. Il risultato
         finale è UNA immagine; a fine loop le sessioni degli upscaler vengono rilasciate (schema
         memoria sequenziale: il picco dell'upscale non si sovrappone a quello del modello di
@@ -664,17 +678,22 @@ class ImageAIOrchestrator:
             if infer_src is None:
                 infer_src = region['crop_mask']
             infer_mask_bool = np.asarray(infer_src) > 127
-            hd_active = bool(opts.get('hd_detail', True) and target_max > 2048
+            hd_active = bool(opts.get('hd_detail', True) and target_max > 1024
                              and has_infer_tiles and bool(crop_mask_bool.any()))
-            if hd_active:
-                detail_wh = self._detail_size_for_target((tw, th), opts.get('hd_detail_max_size', 1920))
-            else:
-                detail_wh = (tw, th)
             crop_scale = max(1.0, target_max / 1024.0)
             if feather_px and int(feather_px) > 0:
                 eff_feather = int(round(int(feather_px) * crop_scale))
             else:
                 eff_feather = 0
+            if hd_active:
+                detail_wh = self._hd_detail_size(crop_mask_bool, (tw, th), eff_feather, opts)
+                detail_wh = (max(1, min(tw, int(detail_wh[0]))),
+                             max(1, min(th, int(detail_wh[1]))))
+                detail_masks = self._stage_detail_masks(
+                    crop_mask_bool, infer_mask_bool, detail_wh, eff_feather, target_max)
+            else:
+                detail_wh = (tw, th)
+                detail_masks = None
             rdatas.append({
                 'region': region,
                 'target': (tw, th),
@@ -684,6 +703,9 @@ class ImageAIOrchestrator:
                 'crop_mask_raw': crop_mask_bool,
                 'infer_mask_raw': infer_mask_bool,
                 'eff_feather': eff_feather,
+                'detail_masks': detail_masks,
+                'full_active_mask_stage': (None if detail_masks is None
+                                           else detail_masks['full_active_mask']),
                 'out_stage': None,
                 'out_detail': None,
                 'out_target': None,
@@ -695,7 +717,7 @@ class ImageAIOrchestrator:
         patches = []
         try:
             # Fase A — preparazione target e primo upscale (gruppi accorpati per upscaler).
-            self._finish_phase_a_upscale(rdatas, reporter, skip_upscaler, standard_upscaler)
+            self._finish_phase_a_upscale(rdatas, reporter, skip_upscaler, standard_upscaler, opts)
 
             # Fase B — HD detail unico su tutte le regioni HD a risoluzione detail_wh.
             hd_indices = [i for i, rd in enumerate(rdatas) if rd['hd_active']]
@@ -707,24 +729,18 @@ class ImageAIOrchestrator:
                     rd = rdatas[idx]
                     out_d = rd['out_stage']
                     dw, dh = int(out_d.shape[1]), int(out_d.shape[0])
-                    detail_max = max(dw, dh)
-                    if rd['eff_feather'] > 0 and rd['target_max'] > 0:
-                        eff_feather_detail = int(round(
-                            rd['eff_feather'] * (detail_max / float(rd['target_max']))))
-                    else:
-                        eff_feather_detail = 0
-                    crop_mask_detail = self._resize_bool_mask(rd['crop_mask_raw'], (dw, dh))
-                    infer_mask_detail = self._resize_bool_mask(rd['infer_mask_raw'], (dw, dh))
+                    dm = rd.get('detail_masks')
+                    if dm is None or dm['crop_mask'].shape != (dh, dw):
+                        dm = self._stage_detail_masks(
+                            rd['crop_mask_raw'], rd['infer_mask_raw'], (dw, dh),
+                            rd['eff_feather'], rd['target_max'])
+                        rd['detail_masks'] = dm
+                    crop_mask_detail = dm['crop_mask']
+                    infer_mask_detail = dm['infer_mask']
+                    eff_feather_detail = dm['eff_feather']
                     src_u8 = rd['region'].get('src_u8')
                     src_detail = self._lanczos_resize_u8(src_u8, (dw, dh)) if src_u8 is not None else None
-                    cover_detail = (min(int(eff_feather_detail), HD_FEATHER_COVER_MAX)
-                                    if eff_feather_detail > 0 else 0)
-                    if cover_detail > 0:
-                        feather_mask_detail = (
-                            _distance_transform_outward(crop_mask_detail) <= float(cover_detail))
-                    else:
-                        feather_mask_detail = crop_mask_detail
-                    rd['full_active_mask_detail'] = feather_mask_detail | infer_mask_detail
+                    rd['full_active_mask_detail'] = dm['full_active_mask']
                     job = _prepare_region_detail_job(
                         out_d, src_detail, crop_mask_detail,
                         feather_px=eff_feather_detail, extra_infer_mask=infer_mask_detail)
@@ -744,8 +760,8 @@ class ImageAIOrchestrator:
                     tile_seeds = [((detail_seed_base + j) % 2147483647) or 1
                                   for j in range(len(global_tiles))]
                     detail_opts = {
-                        'steps': int(opts.get('hd_detail_steps', 12)),
-                        'strength': float(opts.get('hd_detail_strength', 0.25)),
+                        'steps': int(opts.get('hd_detail_steps', 16)),
+                        'strength': float(opts.get('hd_detail_strength', 0.35)),
                         'seed': int(detail_seed_base),
                     }
                     if opts.get('guidance') is not None:
@@ -836,6 +852,75 @@ class ImageAIOrchestrator:
         return (max(1, int(round(tw * scale))), max(1, int(round(th * scale))))
 
     @staticmethod
+    def _mask_span(mask_bool):
+        """Estensione (altezza, larghezza) del bounding box dei pixel attivi della maschera."""
+        arr = np.asarray(mask_bool, dtype=bool)
+        rows = np.flatnonzero(arr.any(axis=1))
+        cols = np.flatnonzero(arr.any(axis=0))
+        if rows.size == 0 or cols.size == 0:
+            return 0, 0
+        return int(rows[-1]) - int(rows[0]) + 1, int(cols[-1]) - int(cols[0]) + 1
+
+    @classmethod
+    def _target_write_mask(cls, crop_mask_raw, target_wh, eff_feather):
+        """Maschera di scrittura a risoluzione target: maschera componente + copertura feather."""
+        tw, th = int(target_wh[0]), int(target_wh[1])
+        crop_mask_target = cls._resize_bool_mask(crop_mask_raw, (tw, th))
+        cover_px = min(int(eff_feather), HD_FEATHER_COVER_MAX) if eff_feather > 0 else 0
+        if cover_px > 0:
+            write_mask = _distance_transform_outward(crop_mask_target) <= float(cover_px)
+        else:
+            write_mask = crop_mask_target
+        return crop_mask_target, write_mask
+
+    @classmethod
+    def _hd_detail_size(cls, crop_mask_raw, target_wh, eff_feather, opts):
+        """Dimensione del buffer HD detail adattiva sulla maschera attiva a risoluzione target.
+
+        Maschere compatte (span <= hd_detail_max_mask_span, default 1920) restano alla
+        risoluzione nativa target 1:1 (al massimo 2x2 tasselli SDXL); le maschere enormi
+        vengono scalate affinche' lo span rientri nel limite (max 4 tasselli), lasciando
+        l'upscale finale x2plus al solo riquadro attivo in Fase C.
+        """
+        tw, th = int(target_wh[0]), int(target_wh[1])
+        explicit_max = opts.get('hd_detail_max_size')
+        if explicit_max is not None:
+            detail_wh = cls._detail_size_for_target((tw, th), explicit_max)
+            return (max(1, min(tw, int(detail_wh[0]))), max(1, min(th, int(detail_wh[1]))))
+        max_mask_span = int(opts.get('hd_detail_max_mask_span', 1920) or 1920)
+        _, write_mask_target = cls._target_write_mask(crop_mask_raw, (tw, th), eff_feather)
+        mask_h, mask_w = cls._mask_span(write_mask_target)
+        mask_span = max(mask_h, mask_w)
+        if mask_span <= max_mask_span:
+            return (tw, th)
+        scale = float(max_mask_span) / float(max(mask_span, 1))
+        return (max(1, int(round(tw * scale))), max(1, int(round(th * scale))))
+
+    @classmethod
+    def _stage_detail_masks(cls, crop_mask_raw, infer_mask_raw, size_wh, eff_feather, target_max):
+        """Maschere HD (crop, infer, full active) alla risoluzione stage/detail."""
+        dw, dh = int(size_wh[0]), int(size_wh[1])
+        detail_max = max(dw, dh)
+        if eff_feather > 0 and target_max > 0:
+            eff_feather_detail = int(round(eff_feather * (detail_max / float(target_max))))
+        else:
+            eff_feather_detail = 0
+        crop_mask_detail = cls._resize_bool_mask(crop_mask_raw, (dw, dh))
+        infer_mask_detail = cls._resize_bool_mask(infer_mask_raw, (dw, dh))
+        cover_detail = (min(int(eff_feather_detail), HD_FEATHER_COVER_MAX)
+                        if eff_feather_detail > 0 else 0)
+        if cover_detail > 0:
+            feather_mask_detail = _distance_transform_outward(crop_mask_detail) <= float(cover_detail)
+        else:
+            feather_mask_detail = crop_mask_detail
+        return {
+            'crop_mask': crop_mask_detail,
+            'infer_mask': infer_mask_detail,
+            'eff_feather': eff_feather_detail,
+            'full_active_mask': feather_mask_detail | infer_mask_detail,
+        }
+
+    @staticmethod
     def _detail_active_bbox(mask_bool, margin=32, align=8):
         arr = np.asarray(mask_bool, dtype=bool)
         rows = np.flatnonzero(arr.any(axis=1))
@@ -891,7 +976,42 @@ class ImageAIOrchestrator:
               f'(modello={model_name})', file=sys.stderr, flush=True)
         return list(outs)
 
-    def _finish_phase_a_upscale(self, rdatas, reporter, skip_upscaler, standard_upscaler):
+    def _phase_a_hd_active_crop(self, rd):
+        """Ritaglio del bounding box attivo (maschera proiettata in coordinate out_u8) per HD."""
+        img = rd['region']['out_u8']
+        cur_w, cur_h = int(img.shape[1]), int(img.shape[0])
+        mask_stage = rd.get('full_active_mask_stage')
+        if mask_stage is None:
+            return img, None
+        mask_out = self._resize_bool_mask(mask_stage, (cur_w, cur_h))
+        bbox = self._detail_active_bbox(mask_out, margin=32, align=8)
+        if bbox is None:
+            return img, None
+        y0, y1, x0, x1 = bbox
+        return np.ascontiguousarray(img[y0:y1, x0:x1]), bbox
+
+    def _place_phase_a_hd_crop(self, rd, up_out, bbox, opts):
+        """Inserisce il ritaglio attivo upscalato nel buffer stage_wh (base sorgente o Lanczos)."""
+        img = rd['region']['out_u8']
+        cur_w, cur_h = int(img.shape[1]), int(img.shape[0])
+        sw, sh = rd['stage_wh']
+        src_u8 = rd['region'].get('src_u8')
+        if src_u8 is not None and bool(opts.get('force_outside_src', True)):
+            base = np.array(self._lanczos_resize_u8(src_u8, (sw, sh)), copy=True)
+        else:
+            base = np.array(self._lanczos_resize_u8(img, (sw, sh)), copy=True)
+        y0, y1, x0, x1 = bbox
+        sx = float(sw) / float(cur_w)
+        sy = float(sh) / float(cur_h)
+        tx0 = max(0, min(sw - 1, int(np.floor(x0 * sx))))
+        ty0 = max(0, min(sh - 1, int(np.floor(y0 * sy))))
+        tx1 = max(tx0 + 1, min(sw, int(np.ceil(x1 * sx))))
+        ty1 = max(ty0 + 1, min(sh, int(np.ceil(y1 * sy))))
+        base[ty0:ty1, tx0:tx1] = self._lanczos_resize_u8(up_out, (tx1 - tx0, ty1 - ty0))
+        return base
+
+    def _finish_phase_a_upscale(self, rdatas, reporter, skip_upscaler, standard_upscaler, opts=None):
+        opts = opts or {}
         for rd in rdatas:
             rd['stage_wh'] = rd['detail_wh'] if rd['hd_active'] else rd['target']
         if skip_upscaler:
@@ -924,6 +1044,12 @@ class ImageAIOrchestrator:
             if chosen is None:
                 rd['out_stage'] = self._lanczos_resize_u8(img, rd['stage_wh'])
                 continue
+            # Regioni HD: l'upscaler ONNX lavora solo sul ritaglio del bbox attivo della
+            # maschera (in coordinate out_u8); il resto dello stage viene composto dopo.
+            crop_img = img
+            bbox = None
+            if rd['hd_active']:
+                crop_img, bbox = self._phase_a_hd_active_crop(rd)
             group = None
             for entry in groups:
                 if entry[0] is chosen:
@@ -932,15 +1058,19 @@ class ImageAIOrchestrator:
             if group is None:
                 group = (chosen, [])
                 groups.append(group)
-            group[1].append(rd)
+            group[1].append({'rd': rd, 'image': crop_img, 'bbox': bbox})
         groups.sort(key=lambda entry: getattr(entry[0], 'scale', 0) or 0)
         for chosen, items in groups:
-            images = [rd['region']['out_u8'] for rd in items]
+            images = [item['image'] for item in items]
             outs = self._upscale_images_batch(chosen, images, reporter)
             if len(outs) != len(items):
                 raise RuntimeError(f'upscaler batch: attese {len(items)} immagini, ricevute {len(outs)}')
-            for rd, up_out in zip(items, outs):
-                rd['out_stage'] = self._lanczos_resize_u8(up_out, rd['stage_wh'])
+            for item, up_out in zip(items, outs):
+                rd = item['rd']
+                if item['bbox'] is not None:
+                    rd['out_stage'] = self._place_phase_a_hd_crop(rd, up_out, item['bbox'], opts)
+                else:
+                    rd['out_stage'] = self._lanczos_resize_u8(up_out, rd['stage_wh'])
 
     def _finish_phase_c_second_upscale(self, rdatas, opts, reporter, skip_upscaler,
                                        standard_upscaler):

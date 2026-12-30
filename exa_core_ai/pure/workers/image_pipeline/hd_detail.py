@@ -291,7 +291,7 @@ def apply_region_detail_tiles(job, results):
     return out, stats
 
 
-def refine_tiles_with_engine(out_u8, src_t, mask_bool, engine, prompt='', strength=0.25, steps=12,
+def refine_tiles_with_engine(out_u8, src_t, mask_bool, engine, prompt='', strength=0.35, steps=16,
                              guidance=None, seed=0, reporter=None, tile=TILE, overlap=OVERLAP,
                              label='Refining HD details...', feather_px=0, extra_infer_mask=None):
     """Rifinisce i dettagli dentro mask_bool con tasselli 1024 dall'engine (una sessione per gruppo).

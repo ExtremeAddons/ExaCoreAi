@@ -1552,25 +1552,54 @@ def test_sdxl_prompt_cache_reused_between_infer_and_infer_tiles():
 
 
 def test_prepare_infer_mask_matches_user_mask():
-    """T28: prepare_local_inpainting usa la maschera utente esatta (nessuna dilatazione di feather)."""
+    """prepare_local_inpainting: feather 0 esatto, feather >0 micro-dilatazione anti frangia, dilate_px esplicito rispettato."""
     from image_pipeline.upscaler import AdaptiveUpscaler
+    from image_pipeline.mask_ops import dilate_mask_u8, distance_transform_outward
 
     img = np.full((512, 512, 3), 100, np.uint8)
     mask = np.zeros((512, 512), dtype=np.uint8)
     mask[200:300, 200:300] = 255
-    for feather in (0, 12, 64):
+
+    # feather_px == 0 e nessun dilate_px: isolamento binario esatto.
+    orch = ImageAIOrchestrator(StubEngine(size=(1024, 1024)), AdaptiveUpscaler())
+    state = orch.prepare_local_inpainting(img, mask, feather_px=0)
+    crop = np.asarray(state['crop_mask']) > 127
+    infer = np.asarray(state['infer_crop_mask']) > 127
+    assert np.array_equal(infer, crop), "feather 0: infer_crop_mask deve coincidere con crop_mask"
+
+    # feather_px > 0 senza dilate_px esplicito: micro dilatazione anti frangia (2..10 px).
+    for feather in (12, 64):
         orch = ImageAIOrchestrator(StubEngine(size=(1024, 1024)), AdaptiveUpscaler())
         state = orch.prepare_local_inpainting(img, mask, feather_px=feather)
         crop = np.asarray(state['crop_mask']) > 127
         infer = np.asarray(state['infer_crop_mask']) > 127
-        assert np.array_equal(infer, crop), f"feather {feather}: infer_crop_mask deve coincidere con crop_mask"
-    # Solo un dilate_px esplicito nelle opzioni espande la maschera di inferenza.
+        assert np.all(infer[crop]), f"feather {feather}: la dilatazione non deve erodere la maschera"
+        extra = infer & ~crop
+        assert int(np.count_nonzero(extra)) > 0, f"feather {feather}: attesa micro dilatazione anti frangia"
+        assert float(distance_transform_outward(crop)[extra].max()) <= 10.0, \
+            f"feather {feather}: dilatazione oltre il limite anti frangia (10 px)"
+        crop_scale = max(1.0, max(state['regions'][0]['ctx'].crop_size) / 1024.0)
+        eff_feather_est = int(round(int(feather) * crop_scale))
+        expected_pad = min(max(2, int(round(2.5 * crop_scale))), max(2, eff_feather_est // 3), 10)
+        assert np.array_equal(infer, dilate_mask_u8(state['crop_mask'], expected_pad) > 127), \
+            f"feather {feather}: micro dilatazione attesa {expected_pad} px"
+
+    # dilate_px == 0 esplicito: nessuna dilatazione anche con feather_px > 0.
+    orch = ImageAIOrchestrator(StubEngine(size=(1024, 1024)), AdaptiveUpscaler())
+    state = orch.prepare_local_inpainting(img, mask, feather_px=12, engine_options={'dilate_px': 0})
+    crop = np.asarray(state['crop_mask']) > 127
+    infer = np.asarray(state['infer_crop_mask']) > 127
+    assert np.array_equal(infer, crop), "dilate_px=0 esplicito: infer_crop_mask deve coincidere con crop_mask"
+
+    # dilate_px == 5 esplicito: dilatazione esatta richiesta.
     orch = ImageAIOrchestrator(StubEngine(size=(1024, 1024)), AdaptiveUpscaler())
     state = orch.prepare_local_inpainting(img, mask, feather_px=12, engine_options={'dilate_px': 5})
     crop = np.asarray(state['crop_mask']) > 127
     infer = np.asarray(state['infer_crop_mask']) > 127
+    expected = dilate_mask_u8(state['crop_mask'], 5) > 127
+    assert np.array_equal(infer, expected), "dilate_px=5 esplicito: dilatazione esatta attesa"
     assert np.all(infer[crop]) and int(np.count_nonzero(infer & ~crop)) > 0, "dilate_px esplicito atteso attivo"
-    print("[OK] prepare_local_inpainting: infer_crop_mask == crop_mask (solo dilate_px esplicito dilata)")
+    print("[OK] prepare_local_inpainting: feather 0 esatto, feather >0 micro-dilatazione anti frangia, dilate_px esplicito rispettato")
 
 
 def test_ort_large_model_detects_bin_external_data():
@@ -1687,7 +1716,7 @@ def test_adaptive_max_tangent_size_12k_16k():
 
 
 def test_hd_detail_tile_refinement_grid_and_mask_only():
-    """Rifinitura HD: griglia compatta 1024+overlap 128, default 12 step / strength 0.25, solo write_mask."""
+    """Rifinitura HD: griglia compatta 1024+overlap 128, default 16 step / strength 0.35, solo write_mask."""
     from image_pipeline.hd_detail import (OVERLAP, HD_FEATHER_COVER_MAX, compact_tile_starts,
                                           compact_tile_grid, active_tile_boxes,
                                           refine_tiles_with_engine)
@@ -1734,7 +1763,7 @@ def test_hd_detail_tile_refinement_grid_and_mask_only():
     call = eng.calls[0]
     assert call['tiles'].shape[1:] == (64, 64, 3) and call['masks'].shape[1:] == (64, 64)
     assert call['prompt'] == 'detail p'
-    assert call['opts'] == {'steps': 12, 'strength': 0.25, 'seed': 77, 'guidance': 5.5}
+    assert call['opts'] == {'steps': 16, 'strength': 0.35, 'seed': 77, 'guidance': 5.5}
     sub_mask = mask[y0:y1, x0:x1]
     tile_in = call['tiles'][0][:y1 - y0, :x1 - x0]
     assert np.array_equal(tile_in[~sub_mask], src[y0:y1, x0:x1][~sub_mask]), \
@@ -1743,7 +1772,7 @@ def test_hd_detail_tile_refinement_grid_and_mask_only():
     assert set(np.unique(call['masks'][0])) <= {0, 255}
     assert np.array_equal(result[~mask], out[~mask]), "fuori maschera l'output resta intatto"
     assert bool(np.all(result[mask] == 180)), "dentro maschera ricomposizione pesata dei tasselli"
-    print("[OK] hd_detail: griglia compatta (overlap 128), default 12 step / strength 0.25, solo write_mask")
+    print("[OK] hd_detail: griglia compatta (overlap 128), default 16 step / strength 0.35, solo write_mask")
 
 
 def test_hd_detail_feather_continuity_and_extra_infer_mask():
@@ -1813,7 +1842,7 @@ def test_hd_detail_feather_continuity_and_extra_infer_mask():
 
 
 def test_finish_hd_detail_activates_above_2048_and_saves_prompt():
-    """finish_local_inpainting: hd_detail sopra 2048 con prompt salvato in state['last_prompt']."""
+    """finish_local_inpainting: hd_detail sopra 1024 (default 16 step / 0.35) con prompt salvato."""
     from image_pipeline.orchestrator import ImageAIOrchestrator
     from image_pipeline.upscaler import AdaptiveUpscaler
 
@@ -1859,27 +1888,28 @@ def test_finish_hd_detail_activates_above_2048_and_saves_prompt():
         state, feather_px=0, reporter=reporter,
         engine_options={'skip_upscaler': True, 'edge_color_blend': False, 'grain_match': False})
     assert out.shape == (2100, 2100, 4)
-    assert len(eng.detail_calls) == 1, "hd_detail deve attivarsi oltre 2048 px"
+    assert len(eng.detail_calls) == 1, "hd_detail deve attivarsi oltre 1024 px"
     call = eng.detail_calls[0]
     assert call['prompt'] == 'sharp details'
     assert all(s == (1024, 1024, 3) for s in call['shapes'])
     assert all(s == (1024, 1024) for s in call['mask_shapes'])
-    assert call['opts']['strength'] == 0.25 and call['opts']['steps'] == 12
+    assert call['opts']['strength'] == 0.35 and call['opts']['steps'] == 16
     assert call['opts']['guidance'] == 5.7 and call['opts']['seed'] != 65
+    assert 1 <= len(call['shapes']) <= 4, f"maschera compatta: al massimo 4 tasselli, ottenuti {len(call['shapes'])}"
     assert any(u.get('label') == 'Refining HD details...' for u in reporter.updates)
 
-    # Sotto soglia (target <= 2048): hd_detail NON parte.
+    # Sotto soglia (target <= 1024): hd_detail NON parte.
     eng.detail_calls.clear()
     small_img = np.full((1024, 1024, 3), 90, np.uint8)
     small_mask = np.zeros((1024, 1024), dtype=np.uint8)
     small_mask[400:600, 400:600] = 255
-    state2 = orch.prepare_local_inpainting(small_img, small_mask)
+    state2 = orch.prepare_local_inpainting(small_img, small_mask, feather_px=0)
     orch.infer_local_inpainting(state2, prompt='p', engine_options={'seed': 65})
     orch.finish_local_inpainting(state2, feather_px=0,
                                  engine_options={'skip_upscaler': True, 'edge_color_blend': False,
                                                  'grain_match': False})
-    assert not eng.detail_calls, "hd_detail non deve attivarsi fino a 2048 px"
-    print("[OK] hd_detail: attivo solo oltre 2048 px, prompt riusato, tasselli forzati 1024x1024")
+    assert not eng.detail_calls, "hd_detail non deve attivarsi fino a 1024 px"
+    print("[OK] hd_detail: attivo sopra 1024 px (default 16 step / 0.35), prompt riusato, tasselli 1024x1024")
 
 
 def test_infer_local_inpainting_batches_regions_via_infer_tiles():
@@ -1933,7 +1963,7 @@ def test_infer_local_inpainting_batches_regions_via_infer_tiles():
 
 
 def test_finish_multi_region_hd_2048_batched_and_second_upscale():
-    """finish multi-regione >2048: HD a 1920 (max 2x2, meno tasselli), 1 batch infer_tiles, secondo upscale esatto."""
+    """finish multi-regione: maschere enormi scalate a <=1920 (max 4 tasselli/regione), 1 batch infer_tiles, secondo x2plus sul bbox attivo."""
     from PIL import Image
     from image_pipeline.orchestrator import ImageAIOrchestrator
     from image_pipeline.upscaler import AdaptiveUpscaler, BaseUpscaler
@@ -1978,11 +2008,11 @@ def test_finish_multi_region_hd_2048_batched_and_second_upscale():
             return [np.repeat(np.repeat(im, self.scale, axis=0), self.scale, axis=1).astype(np.uint8)
                     for im in images]
 
-    h = w = 2600
+    h = w = 4200
     img = np.full((h, w, 3), 80, dtype=np.uint8)
     mask = np.zeros((h, w), dtype=np.uint8)
-    mask[100:1300, 100:1300] = 255
-    mask[1400:2600, 1400:2600] = 255
+    mask[0:2000, 0:2000] = 255
+    mask[2200:4200, 2200:4200] = 255
     eng = BatchDetailEngine()
     up2, up4 = BatchStubUp(2), BatchStubUp(4)
     orch = ImageAIOrchestrator(eng, AdaptiveUpscaler(upscaler_2x=up2, upscaler_4x=up4))
@@ -1998,49 +2028,47 @@ def test_finish_multi_region_hd_2048_batched_and_second_upscale():
     hd_calls = [c for c in eng.tile_calls if c['phase'] == 'finishing']
     assert len(hd_calls) == 1, f"attesa 1 sola chiamata hd_detail batch, ottenute {len(hd_calls)}"
     hd_call = hd_calls[0]
-    assert hd_call['opts']['steps'] == 12 and hd_call['opts']['strength'] == 0.25
+    assert hd_call['opts']['steps'] == 16 and hd_call['opts']['strength'] == 0.35
     assert hd_call['tile_label'] == 'Refining HD details'
     assert all(s == (1024, 1024, 3) for s in hd_call['shapes'])
     assert hd_call['seeds'] is not None and len(hd_call['seeds']) == hd_call['n']
 
-    expected_2048 = 0
-    expected_4096 = 0
+    expected_tiles = 0
     for r in state['regions']:
         cm = np.asarray(r['crop_mask']) > 127
+        cm_infer = np.asarray(r['infer_crop_mask']) > 127
         tw, th = r['ctx'].crop_size
         target_max = max(int(tw), int(th))
         eff_feather = int(round(24 * max(1.0, target_max / 1024.0)))
-        detail_wh = ImageAIOrchestrator._detail_size_for_target((int(tw), int(th)), 1920)
-        detail_max = max(detail_wh)
-        eff_detail = (int(round(eff_feather * (detail_max / float(target_max))))
-                      if eff_feather > 0 and target_max > 0 else 0)
-        cover = min(eff_detail, 96) if eff_detail > 0 else 0
-        m2048 = ImageAIOrchestrator._resize_bool_mask(cm, detail_wh)
-        write2048 = (distance_transform_outward(m2048) <= float(cover)) if cover > 0 else m2048
-        expected_2048 += len(active_tile_boxes(write2048))
-        m4096 = ImageAIOrchestrator._resize_bool_mask(cm, (4096, 4096))
-        expected_4096 += len(active_tile_boxes(m4096))
-    assert hd_call['n'] == expected_2048, \
-        f"tasselli attesi a 1920: {expected_2048}, ricevuti {hd_call['n']}"
-    assert expected_2048 < expected_4096, \
-        f"hd_detail a 1920 deve usare meno tasselli di 4096 ({expected_2048} vs {expected_4096})"
+        detail_wh = ImageAIOrchestrator._hd_detail_size(cm, (int(tw), int(th)), eff_feather, {})
+        assert max(detail_wh) < target_max, f"maschera enorme: detail_wh scalato atteso, {detail_wh} vs target"
+        dm = ImageAIOrchestrator._stage_detail_masks(cm, cm_infer, detail_wh, eff_feather, target_max)
+        region_tiles = len(active_tile_boxes(dm['full_active_mask']))
+        assert region_tiles <= 4, f"maschera enorme: max 4 tasselli HD per regione, {region_tiles}"
+        expected_tiles += region_tiles
+    assert hd_call['n'] == expected_tiles, \
+        f"tasselli attesi {expected_tiles}, ricevuti {hd_call['n']}"
 
-    assert len(up2.batch_calls) == 2, \
-        f"attese 2 chiamate batch x2plus (primo + secondo stadio), ottenute {len(up2.batch_calls)}"
-    assert not up4.batch_calls, "x4plus non deve essere usato nel percorso HD"
-    first_call, second_call = up2.batch_calls
-    assert len(first_call) == 2 and all(s[:2] == (1024, 1024) for s in first_call)
+    # Phase A: detail > 2048 => x4plus sul solo bbox attivo (mai la 1024x1024 intera).
+    assert len(up4.batch_calls) == 1, f"attesa 1 chiamata batch x4plus in Phase A, ottenute {len(up4.batch_calls)}"
+    first_call = up4.batch_calls[0]
+    assert len(first_call) == 2
+    assert all(s[0] < 1024 and s[1] < 1024 for s in first_call), \
+        f"Phase A x4plus deve lavorare sul bbox attivo, non sull'intera 1024x1024: {first_call}"
+    # Phase C: x2plus sul solo bbox attivo, poi Lanczos al target.
+    assert len(up2.batch_calls) == 1, f"attesa 1 chiamata batch x2plus in Phase C, ottenute {len(up2.batch_calls)}"
+    second_call = up2.batch_calls[0]
     assert len(second_call) == 2
     assert all(s[0] < 2048 and s[1] < 2048 for s in second_call), \
-        "secondo upscale sul solo riquadro attivo, non sull'intera tela"
+        f"secondo upscale sul solo riquadro attivo, non sull'intera tela: {second_call}"
 
     # Continuita' sul feather: dentro la fascia esterna il contenuto HD e' continuo, oltre resta sorgente.
-    near = int(out[700, 1320, 0])
+    near = int(out[1000, 2020, 0])
     assert abs(near - 150) <= 2, f"dentro la fascia feather atteso contenuto HD (~150), ottenuto {near}"
-    far = int(out[700, 1350, 0])
+    far = int(out[1000, 2150, 0])
     assert far == 80, f"oltre eff_feather attesa la sorgente (80), ottenuto {far}"
-    print(f"[OK] finish multi-regione HD: {hd_call['n']} tasselli a 1920 (< {expected_4096} a 4096), "
-          f"1 batch infer_tiles, secondo x2plus esatto, feather near={near} far={far}")
+    print(f"[OK] finish multi-regione HD: {hd_call['n']} tasselli HD batched (<=4/regione), "
+          f"x4plus Phase A su bbox attivo, x2plus Phase C su bbox attivo, feather near={near} far={far}")
 
 
 def test_finish_hd_detail_false_single_x4plus_unchanged():
@@ -2095,9 +2123,202 @@ def test_finish_hd_detail_false_single_x4plus_unchanged():
     assert not up2.batch_calls, "sopra 2048 il percorso standard usa x4plus"
     assert len(up4.batch_calls) == 1 and len(up4.batch_calls[0]) == 1, \
         "atteso un solo upscale x4plus sul singolo crop"
+    assert up4.batch_calls[0][0][:2] == (1024, 1024), \
+        f"hd_detail=False: x4plus sull'intera immagine, non sul bbox attivo: {up4.batch_calls[0]}"
     assert int(out[700, 700, 0]) == 200 and int(out[700, 700, 3]) == 255, \
         f"dentro la maschera resta l'output del modello: {out[700, 700]}"
-    print("[OK] finish hd_detail=False: singolo upscale x4plus, nessun tassello HD")
+    print("[OK] finish hd_detail=False: singolo upscale x4plus sull'intera immagine, nessun tassello HD")
+
+
+def test_hd_detail_size_selection_span_rules():
+    """_hd_detail_size: maschera compatta -> nativa 1:1, gigante -> scalata a <=1920 (<=4 tasselli), override max_size."""
+    from image_pipeline.orchestrator import ImageAIOrchestrator as Orch
+
+    compact_1920 = np.zeros((1920, 1920), dtype=bool)
+    compact_1920[900:1020, 900:1020] = True
+    assert Orch._hd_detail_size(compact_1920, (1920, 1920), 0, {}) == (1920, 1920)
+
+    compact_3072 = np.zeros((3072, 3072), dtype=bool)
+    compact_3072[1400:1700, 1400:1700] = True
+    assert Orch._hd_detail_size(compact_3072, (3072, 3072), 0, {}) == (3072, 3072)
+
+    giant = np.zeros((4096, 4096), dtype=bool)
+    giant[0:3200, 0:3200] = True
+    expected = (int(round(4096 * 1920.0 / 3200.0)), int(round(4096 * 1920.0 / 3200.0)))
+    assert expected == (2458, 2458)
+    assert Orch._hd_detail_size(giant, (4096, 4096), 0, {}) == expected
+
+    # hd_detail_max_size esplicito rispettato e mai oltre il target.
+    assert Orch._hd_detail_size(compact_3072, (3072, 3072), 0, {'hd_detail_max_size': 1920}) == (1920, 1920)
+    assert Orch._hd_detail_size(compact_1920, (1920, 1920), 0, {'hd_detail_max_size': 4096}) == (1920, 1920)
+    print("[OK] hd_detail size: compatta nativa 1:1, gigante scalata a 1920 (2458), override max_size")
+
+
+def test_finish_hd_detail_native_1to1_compact_1920_and_3072():
+    """Crop 1920 e 3072 con maschera compatta: hd_detail attivo a risoluzione nativa 1:1 (<=4 tasselli, Phase C saltata, Phase A sul solo bbox attivo)."""
+    from image_pipeline.orchestrator import ImageAIOrchestrator
+    from image_pipeline.upscaler import AdaptiveUpscaler, BaseUpscaler
+    from image_pipeline.hd_detail import active_tile_boxes
+
+    class DetailEngine(StubEngine):
+        def __init__(self):
+            super().__init__(size=(1024, 1024))
+            self.detail_calls = []
+            self.last_used_seed = None
+
+        def infer(self, image_u8=None, mask_u8=None, prompt='', **kwargs):
+            self.last_used_seed = 3
+            return super().infer(image_u8=image_u8, mask_u8=mask_u8, prompt=prompt, **kwargs)
+
+        def infer_tiles(self, tiles, masks, prompt='', engine_options=None, reporter=None,
+                        phase='finishing', tile_label='Refining HD details', seeds=None,
+                        update_last_seed=False, **kwargs):
+            self.detail_calls.append({'n': len(tiles), 'opts': dict(engine_options or {}),
+                                      'shapes': [t.shape for t in tiles]})
+            if update_last_seed:
+                self.last_used_seed = int((engine_options or {}).get('seed') or 0)
+            return [np.full((t.shape[0], t.shape[1], 3), 150, np.uint8) for t in tiles]
+
+    class StubUp(BaseUpscaler):
+        def __init__(self, scale):
+            self.scale = scale
+            self.model_path = f'stub_{scale}x.onnx'
+            self.batch_calls = []
+
+        def run(self, img_u8):
+            return np.repeat(np.repeat(img_u8, self.scale, axis=0), self.scale, axis=1).astype(np.uint8)
+
+        def run_tiled_batch(self, images_u8):
+            images = list(images_u8)
+            self.batch_calls.append([im.shape for im in images])
+            return [np.repeat(np.repeat(im, self.scale, axis=0), self.scale, axis=1).astype(np.uint8)
+                    for im in images]
+
+    configs = [
+        # (image side, mask side, feather_px, target atteso 1920)
+        (2048, 1030, 0, 1920),
+        # (image side, mask side, feather_px, target atteso 3072; feather grande gonfia il crop a 3072)
+        (3072, 1700, 700, 3072),
+    ]
+    for side, mask_side, feather, target in configs:
+        img = np.full((side, side, 3), 80, dtype=np.uint8)
+        mask = np.zeros((side, side), dtype=np.uint8)
+        start = (side - mask_side) // 2
+        mask[start:start + mask_side, start:start + mask_side] = 255
+        eng = DetailEngine()
+        up2, up4 = StubUp(2), StubUp(4)
+        orch = ImageAIOrchestrator(eng, AdaptiveUpscaler(upscaler_2x=up2, upscaler_4x=up4))
+        state = orch.prepare_local_inpainting(img, mask, feather_px=feather)
+        region = state['regions'][0]
+        assert region['ctx'].crop_size == (target, target), \
+            f"geometria test: atteso crop {target}, ottenuto {region['ctx'].crop_size}"
+        orch.infer_local_inpainting(state, engine_options={'seed': 3})
+        patch, placement = orch.finish_local_inpainting(
+            state, feather_px=feather, return_cropped=True,
+            engine_options={'edge_color_blend': False, 'grain_match': False, 'force_outside_src': False})
+        assert patch.shape == (target, target, 4), f"target {target}: patch {patch.shape}"
+        assert len(eng.detail_calls) == 1, f"target {target}: attesa 1 chiamata HD"
+        hd = eng.detail_calls[0]
+        assert hd['opts']['steps'] == 16 and hd['opts']['strength'] == 0.35
+        cm = np.asarray(region['crop_mask']) > 127
+        eff_feather = int(round(feather * max(1.0, target / 1024.0)))
+        assert ImageAIOrchestrator._hd_detail_size(cm, (target, target), eff_feather, {}) == (target, target), \
+            f"target {target}: maschera compatta attesa a risoluzione nativa 1:1"
+        _, write_mask = ImageAIOrchestrator._target_write_mask(cm, (target, target), eff_feather)
+        expected_tiles = len(active_tile_boxes(write_mask))
+        assert 1 <= hd['n'] == expected_tiles <= 4, \
+            f"target {target}: attesi {expected_tiles} tasselli (max 4), ricevuti {hd['n']}"
+        # Phase C saltata (detail_wh == target): unico upscale ONNX quello di Phase A.
+        if target <= 2048:
+            assert len(up2.batch_calls) == 1 and not up4.batch_calls, \
+                f"target {target}: attesa solo Phase A x2plus, up2={len(up2.batch_calls)} up4={len(up4.batch_calls)}"
+            phase_a = up2.batch_calls[0]
+        else:
+            assert len(up4.batch_calls) == 1 and not up2.batch_calls, \
+                f"target {target}: attesa solo Phase A x4plus, up2={len(up2.batch_calls)} up4={len(up4.batch_calls)}"
+            phase_a = up4.batch_calls[0]
+        assert len(phase_a) == 1
+        assert phase_a[0][0] < 1024 and phase_a[0][1] < 1024, \
+            f"target {target}: Phase A deve lavorare sul solo bbox attivo, non sull'intera 1024x1024: {phase_a}"
+    print("[OK] hd_detail nativo 1:1 (1920/3072 compatte): detail_wh == target, <=4 tasselli, Phase C saltata, Phase A su bbox attivo")
+
+
+def test_finish_hd_detail_giant_mask_scales_and_phase_c_x2plus_4096():
+    """Crop 4096 con maschera gigante (span 3200): detail_wh scalato a 2458 (<=4 tasselli HD), Phase C x2plus sul bbox attivo."""
+    from image_pipeline.orchestrator import ImageAIOrchestrator
+    from image_pipeline.upscaler import AdaptiveUpscaler, BaseUpscaler
+    from image_pipeline.hd_detail import active_tile_boxes
+
+    class DetailEngine(StubEngine):
+        def __init__(self):
+            super().__init__(size=(1024, 1024))
+            self.detail_calls = []
+            self.last_used_seed = None
+
+        def infer(self, image_u8=None, mask_u8=None, prompt='', **kwargs):
+            self.last_used_seed = 3
+            return super().infer(image_u8=image_u8, mask_u8=mask_u8, prompt=prompt, **kwargs)
+
+        def infer_tiles(self, tiles, masks, prompt='', engine_options=None, reporter=None,
+                        phase='finishing', tile_label='Refining HD details', seeds=None,
+                        update_last_seed=False, **kwargs):
+            self.detail_calls.append({'n': len(tiles), 'opts': dict(engine_options or {})})
+            if update_last_seed:
+                self.last_used_seed = int((engine_options or {}).get('seed') or 0)
+            return [np.full((t.shape[0], t.shape[1], 3), 150, np.uint8) for t in tiles]
+
+    class StubUp(BaseUpscaler):
+        def __init__(self, scale):
+            self.scale = scale
+            self.model_path = f'stub_{scale}x.onnx'
+            self.batch_calls = []
+
+        def run(self, img_u8):
+            return np.repeat(np.repeat(img_u8, self.scale, axis=0), self.scale, axis=1).astype(np.uint8)
+
+        def run_tiled_batch(self, images_u8):
+            images = list(images_u8)
+            self.batch_calls.append([im.shape for im in images])
+            return [np.repeat(np.repeat(im, self.scale, axis=0), self.scale, axis=1).astype(np.uint8)
+                    for im in images]
+
+    side = 4096
+    img = np.full((side, side, 3), 80, dtype=np.uint8)
+    mask = np.zeros((side, side), dtype=np.uint8)
+    mask[448:3648, 448:3648] = 255  # span 3200 px
+    eng = DetailEngine()
+    up2, up4 = StubUp(2), StubUp(4)
+    orch = ImageAIOrchestrator(eng, AdaptiveUpscaler(upscaler_2x=up2, upscaler_4x=up4))
+    state = orch.prepare_local_inpainting(img, mask, feather_px=0)
+    region = state['regions'][0]
+    assert region['ctx'].crop_size == (4096, 4096)
+    orch.infer_local_inpainting(state, engine_options={'seed': 3})
+    patch, placement = orch.finish_local_inpainting(
+        state, feather_px=0, return_cropped=True,
+        engine_options={'edge_color_blend': False, 'grain_match': False, 'force_outside_src': False})
+    assert patch.shape == (4096, 4096, 4), f"patch attesa 4096x4096, ottenuta {patch.shape}"
+
+    assert len(eng.detail_calls) == 1, "attesa 1 chiamata HD"
+    hd = eng.detail_calls[0]
+    assert hd['opts']['steps'] == 16 and hd['opts']['strength'] == 0.35
+    cm = np.asarray(region['crop_mask']) > 127
+    detail_wh = ImageAIOrchestrator._hd_detail_size(cm, (4096, 4096), 0, {})
+    assert detail_wh == (2458, 2458), f"detail_wh atteso (2458, 2458), ottenuto {detail_wh}"
+    dm = ImageAIOrchestrator._stage_detail_masks(cm, cm, detail_wh, 0, 4096)
+    expected_tiles = len(active_tile_boxes(dm['full_active_mask']))
+    assert 1 <= hd['n'] == expected_tiles <= 4, \
+        f"maschera gigante: attesi {expected_tiles} tasselli HD (max 4), ricevuti {hd['n']}"
+
+    assert len(up4.batch_calls) == 1, f"attesa 1 chiamata Phase A x4plus, ottenute {len(up4.batch_calls)}"
+    phase_a = up4.batch_calls[0]
+    assert len(phase_a) == 1 and phase_a[0][0] < 1024 and phase_a[0][1] < 1024, \
+        f"Phase A x4plus deve lavorare sul solo riquadro attivo: {phase_a}"
+    assert len(up2.batch_calls) == 1, f"attesa 1 chiamata Phase C x2plus, ottenute {len(up2.batch_calls)}"
+    second_call = up2.batch_calls[0]
+    assert len(second_call) == 1 and second_call[0][0] < 2048 and second_call[0][1] < 2048, \
+        f"Phase C x2plus sul solo bbox attivo (non l'intera 2458): {second_call}"
+    print(f"[OK] hd_detail maschera gigante 4096: detail_wh={detail_wh}, {hd['n']} tasselli HD, "
+          f"Phase A x4 {phase_a[0][:2]}, Phase C x2plus {second_call[0][:2]}")
 
 
 def test_grain_match_feather_exclusion_and_binary_isolation():
@@ -2190,7 +2411,7 @@ def test_finish_respects_engine_options():
         img = rng.integers(0, 256, (512, 512, 3), dtype=np.uint8)
         mask = np.zeros((512, 512), dtype=np.uint8)
         mask[200:320, 200:320] = 255
-        state = orch.prepare_local_inpainting(img, mask)
+        state = orch.prepare_local_inpainting(img, mask, feather_px=0)
         orch.infer_local_inpainting(state)
         return orch, state, img, mask
 
@@ -2837,6 +3058,9 @@ def main():
         test_infer_local_inpainting_batches_regions_via_infer_tiles,
         test_finish_multi_region_hd_2048_batched_and_second_upscale,
         test_finish_hd_detail_false_single_x4plus_unchanged,
+        test_hd_detail_size_selection_span_rules,
+        test_finish_hd_detail_native_1to1_compact_1920_and_3072,
+        test_finish_hd_detail_giant_mask_scales_and_phase_c_x2plus_4096,
         test_grain_match_feather_exclusion_and_binary_isolation,
         test_grain_match_clamp_determinism_and_mask_isolation,
         test_finish_respects_engine_options,
