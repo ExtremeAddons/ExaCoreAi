@@ -150,7 +150,7 @@ class SegmentationClient:
         return self._prepare_future
 
     def predict_point(self, u, v, view_uv=None, dilate_px=1, min_verts=4,
-                      target_max_verts=18, hard_max_verts=24):
+                      target_max_verts=18, hard_max_verts=64):
         """Segmenta il punto (u, v) normalizzato sull'immagine già preparata (sincrono).
 
         `view_uv` ((u_min, v_min, u_max, v_max) dell'inquadratura utente) attiva il
@@ -174,7 +174,7 @@ class SegmentationClient:
         )
 
     def predict_points(self, points_uv, labels, view_uv=None, dilate_px=1, min_verts=4,
-                       target_max_verts=18, hard_max_verts=24):
+                       target_max_verts=18, hard_max_verts=64):
         """Segmenta N punti etichettati (label 1 = aggiungi, 0 = escludi) sull'immagine preparata.
 
         Inoltra la chiamata sincrona `predict_points` al worker isolato; `view_uv`

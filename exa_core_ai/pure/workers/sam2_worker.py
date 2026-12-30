@@ -227,7 +227,7 @@ class Sam2Worker:
         )
 
     def _mask_to_candidate(self, mask_bool, mask_logits, points_uv_local, labels, u_shift,
-                           dilate_px=0, min_verts=4, target_max_verts=18, hard_max_verts=24):
+                           dilate_px=0, min_verts=4, target_max_verts=18, hard_max_verts=64):
         """Componente cliccata -> contorno -> poligono semplificato -> poligono UV (o None).
 
         `points_uv_local` sono coordinate 0..1 sulla griglia della maschera: il centro
@@ -328,7 +328,7 @@ class Sam2Worker:
 
     # ----------------------------------------------------------------- predict
 
-    def predict_point(self, u, v, view_uv=None, dilate_px=1, min_verts=4, target_max_verts=18, hard_max_verts=24):
+    def predict_point(self, u, v, view_uv=None, dilate_px=1, min_verts=4, target_max_verts=18, hard_max_verts=64):
         """Segmenta il punto (u, v) normalizzato e restituisce i candidati ordinati per area.
 
         `dilate_px` default 1: margine di sicurezza esterno di ~1 px che compensa
@@ -344,7 +344,7 @@ class Sam2Worker:
         )
 
     def predict_points(self, points_uv, labels, view_uv=None, dilate_px=1, min_verts=4,
-                       target_max_verts=18, hard_max_verts=24):
+                       target_max_verts=18, hard_max_verts=64):
         """Segmenta N punti etichettati (label 1 = aggiungi, 0 = escludi) e restituisce i candidati.
 
         `dilate_px` default 1: margine di sicurezza esterno di ~1 px (vedi predict_point).

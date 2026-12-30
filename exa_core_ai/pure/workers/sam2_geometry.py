@@ -16,8 +16,8 @@
 #   Copyright 2019-2026(C) Andrea Donati
 
 _TREE_DESC = ('sam2_geometry: preprocessing HDR->sRGB e vettorizzazione pulita delle maschere SAM 2.1 '
-              '(tone map logaritmico, marching squares subpixel, RDP adattivo su anello chiuso). '
-              'Zero bpy, zero cv2/scipy: solo numpy, math e PIL.')
+              '(tone map logaritmico, marching squares subpixel, RDP adattivo con raffinamento '
+              'anti-taglio interno su anello chiuso). Zero bpy, zero cv2/scipy: solo numpy, math e PIL.')
 
 import math
 
@@ -599,25 +599,27 @@ def _farthest_pair(pts):
     return bi, bj
 
 
-def simplify_closed_polygon(points_px, min_verts=4, target_max_verts=18, hard_max_verts=24):
-    """Semplifica un anello chiuso con RDP adattivo dentro la fascia di vertici richiesta.
+def simplify_closed_polygon(points_px, min_verts=4, target_max_verts=18, hard_max_verts=64):
+    """Semplifica un anello chiuso con RDP adattivo + raffinamento anti-taglio interno.
 
     * Rimuove punti duplicati e collineari consecutivi.
-    * Divide il loop ai due vertici più distanti (estremi del diametro, ricerca
-      lineare su hull + rotating calipers) e semplifica i due archi separatamente,
-      ricomponendo l'anello senza duplicare gli estremi.
-    * eps_base = max(0.35, 0.006 * diag): se `len(simplify_at(eps_base)) <= target_max_verts`
-      lo si usa subito; altrimenti ricerca binaria in [eps_base, 6.0 * eps_base]
-      dell'epsilon minimo con vertici <= target_max_verts. L'epsilon basso fa
-      seguire le curve convesse (testa, spalle) usando i vertici disponibili nel
-      budget invece di collassare a pentagoni.
-    * Guardia hard_max_verts: eps *= 1.35 finché il conteggio non rientra.
-    * Pulizia robusta stile Visvalingam-Whyatt degli spigoli corti
-      < min_edge = max(2.2, 0.032 * diag): rimuove il vertice dei due vicini che
-      contribuisce meno all'area della silhouette; se la semplicità fallisce prova
-      la fusione al punto medio e, se fallisce anche quella, salta la coppia e
-      prosegue sugli altri spigoli (zero nidi di vertici, mai break totale);
-      mai sotto max(3, min_verts) vertici.
+    * Base adattiva: RDP ai due vertici più distanti (estremi del diametro, ricerca
+      lineare su hull + rotating calipers) con `eps_base = max(0.35, 0.006 * diag)` e
+      ricerca binaria in [eps_base, 6.0 * eps_base] finché i vertici <= target_max_verts.
+    * Pulizia robusta stile Visvalingam-Whyatt degli spigoli corti < min_edge =
+      max(1.6, 0.008 * diag): rimuove i nidi di vertici senza bloccare il
+      raffinamento delle curve, mai sotto max(3, min_verts).
+    * Raffinamento anti-taglio interno (fino a hard_max_verts = 64): quando la corda
+      retta tra due vertici taglia DENTRO il contorno tracciato oltre `inward_tol`
+      (= 0.25 px di griglia, subpixel anche nel ramo globale dove 1 px di griglia
+      copre più px dell'immagine), inserisce il punto di contorno di massima deviazione
+      interna su quello spigolo e riequilibra i vertici con smoothing locale (ogni
+      vertice viene spostato sul punto dell'arco tra i due vicini che riduce l'errore
+      massimo dei due sotto-archi). Le curve convesse marcate (cupole, palloni) e le
+      maschere grandi non vengono più tagliate all'interno: i vertici extra seguono
+      la curva, mentre le parti rette restano con pochi vertici.
+    * Il poligono risultante è sempre semplice, senza duplicati né nidi di vertici
+      (spigoli >= min_edge, vertici <= hard_max_verts).
     """
     pts = [(float(x), float(y)) for (x, y) in points_px]
     if len(pts) < 3:
@@ -626,13 +628,24 @@ def simplify_closed_polygon(points_px, min_verts=4, target_max_verts=18, hard_ma
     if len(pts) <= max(int(min_verts), 4):
         return pts
 
+    n = len(pts)
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
     diag = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
-    eps_base = max(0.35, 0.006 * diag)
+    if diag <= 1e-9:
+        return pts
 
-    # Estremi del diametro (coppia più distante, ricerca lineare).
-    n = len(pts)
+    eps_base = max(0.35, 0.006 * diag)
+    inward_tol = 0.25
+    min_edge = max(1.6, 0.008 * diag)
+    floor_verts = max(3, int(min_verts))
+    target_max_verts = max(3, min(int(target_max_verts), int(hard_max_verts)))
+    hard_max_verts = max(3, int(hard_max_verts))
+    orient = 1.0 if _signed_area2(pts) > 0 else -1.0
+
+    idx_of = {p: i for i, p in enumerate(pts)}
+
+    # --- base adattiva: RDP al diametro (stessa suddivisione in due archi di prima)
     i0, i1 = _farthest_pair(pts)
     if i1 <= i0:
         i1 = min(i0 + 1, n - 1)
@@ -643,9 +656,6 @@ def simplify_closed_polygon(points_px, min_verts=4, target_max_verts=18, hard_ma
     def simplify_at(eps):
         a = _rdp_open_arc(arc_a, eps)
         b = _rdp_open_arc(arc_b, eps)
-        # arc_a termina in i1 (estremo condiviso), arc_b termina in i0.
-        # a[:-1] rimuove il duplicato di i1; b[:-1] rimuove il duplicato di i0
-        # -> anello chiuso senza vertice ripetuto (primo != ultimo).
         return a[:-1] + b[:-1]
 
     def count_at(eps):
@@ -653,7 +663,6 @@ def simplify_closed_polygon(points_px, min_verts=4, target_max_verts=18, hard_ma
 
     best_eps = eps_base
     if count_at(eps_base) > target_max_verts:
-        # Ricerca binaria dell'epsilon minimo con vertici <= target_max_verts.
         lo = eps_base
         hi = 6.0 * eps_base
         for _ in range(8):
@@ -664,73 +673,200 @@ def simplify_closed_polygon(points_px, min_verts=4, target_max_verts=18, hard_ma
             else:
                 lo = mid
 
-    result = simplify_at(best_eps)
-
-    # Mai oltre hard_max_verts: alza eps finché non rientra (o il poligono collassa).
+    result_pts = simplify_at(best_eps)
     guard = 0
-    while len(result) > hard_max_verts and guard < 8:
+    while len(result_pts) > hard_max_verts and guard < 8:
         best_eps *= 1.35
-        result = simplify_at(best_eps)
+        result_pts = simplify_at(best_eps)
         guard += 1
 
-    # Spigoli degeneri più corti di min_edge: pulizia robusta stile
-    # Visvalingam-Whyatt. Rimuove il vertice dei due vicini che contribuisce meno
-    # all'area della silhouette (mai fusione cieca al punto medio, che smussa gli
-    # angoli veri); se la rimozione viola la semplicità prova la fusione al punto
-    # medio e, se fallisce anche quella, marca la coppia come saltata e prosegue
-    # sugli altri spigoli corti (mai break totale: tutti i nidi vanno puliti).
-    # Gestisce il wrap ultimo/primo vertice; mai sotto max(3, min_verts) vertici.
-    min_edge = max(2.2, 0.032 * diag)
-    floor_verts = max(3, int(min_verts))
-    skipped = set()
+    sel = []
+    for p in result_pts:
+        k = idx_of.get(p)
+        if k is None:
+            continue
+        if not sel or sel[-1] != k:
+            sel.append(k)
+    if len(sel) > 1 and sel[0] == sel[-1]:
+        sel.pop()
+    if len(sel) < 3:
+        return pts
 
+    def arc_dev_extremes(ia, ib):
+        """(max_sym, indice_sym, max_in, indice_in) sull'arco di contorno ia -> ib.
+
+        `max_in` è la massima distanza verso l'esterno del contorno rispetto alla corda
+        diretta ia -> ib: quando è > 0 la corda taglia dentro la maschera.
+        """
+        a = pts[ia]
+        b = pts[ib]
+        ex = b[0] - a[0]
+        ey = b[1] - a[1]
+        l2 = ex * ex + ey * ey
+        if l2 < 1e-12:
+            return (0.0, None, 0.0, None)
+        length = math.sqrt(l2)
+        worst_sym = 0.0
+        sym_k = None
+        worst_in = 0.0
+        in_k = None
+        k = (ia + 1) % n
+        while k != ib:
+            p = pts[k]
+            cross = ex * (p[1] - a[1]) - ey * (p[0] - a[0])
+            signed_out = (-cross * orient) / length
+            sym = abs(signed_out)
+            if sym > worst_sym:
+                worst_sym = sym
+                sym_k = k
+            if signed_out > worst_in:
+                worst_in = signed_out
+                in_k = k
+            k = (k + 1) % n
+        return (worst_sym, sym_k, worst_in, in_k)
+
+    def arc_sym_error(ia, ib):
+        """Errore simmetrico massimo (deviazione perpendicolare assoluta) sull'arco ia -> ib."""
+        a = pts[ia]
+        b = pts[ib]
+        ex = b[0] - a[0]
+        ey = b[1] - a[1]
+        l2 = ex * ex + ey * ey
+        if l2 < 1e-12:
+            return 0.0
+        length = math.sqrt(l2)
+        worst = 0.0
+        k = (ia + 1) % n
+        while k != ib:
+            p = pts[k]
+            cross = ex * (p[1] - a[1]) - ey * (p[0] - a[0])
+            dev = abs(cross) / length
+            if dev > worst:
+                worst = dev
+            k = (k + 1) % n
+        return worst
+
+    # --- pulizia spigoli corti (VW) sugli indici del contorno
     def tri_area(p, q, r):
         return abs((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])) * 0.5
 
+    skipped = set()
     guard = 0
-    while len(result) > floor_verts and guard < 128:
-        m = len(result)
+    while len(sel) > floor_verts and guard < 128:
+        m = len(sel)
         idx = None
         for i in range(m):
-            a = result[i]
-            b = result[(i + 1) % m]
-            if math.hypot(b[0] - a[0], b[1] - a[1]) < min_edge and (a, b) not in skipped:
+            a = pts[sel[i]]
+            b = pts[sel[(i + 1) % m]]
+            if math.hypot(b[0] - a[0], b[1] - a[1]) < min_edge and \
+                    (sel[i], sel[(i + 1) % m]) not in skipped:
                 idx = i
                 break
         if idx is None:
             break
-        a = result[idx]
-        b = result[(idx + 1) % m]
-        prev = result[(idx - 1) % m]
-        nxt = result[(idx + 2) % m]
-        # VW: il vertice con area triangolare minore contribuisce meno alla silhouette.
-        remove_idx = idx if tri_area(prev, a, b) <= tri_area(a, b, nxt) else (idx + 1) % m
-        before = list(result)
-        candidate = [p for (k, p) in enumerate(result) if k != remove_idx]
-        if not _is_simple_local(candidate):
-            # Fallback: fusione al punto medio.
-            mid = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
-            candidate = [p for (k, p) in enumerate(result) if k not in (idx, (idx + 1) % m)]
-            candidate.insert(min(idx, len(candidate)), mid)
-        if not _is_simple_local(candidate):
-            # Coppia non pulibile senza autointersezione: salta e procedi sugli altri.
-            skipped.add((a, b))
-            result = before
+        ia = sel[idx]
+        ib = sel[(idx + 1) % m]
+        ip = sel[(idx - 1) % m]
+        inx = sel[(idx + 2) % m]
+        a = pts[ia]
+        b = pts[ib]
+        prev = pts[ip]
+        nxt = pts[inx]
+        if tri_area(prev, a, b) <= tri_area(a, b, nxt):
+            remove_idx = idx
+        else:
+            remove_idx = (idx + 1) % m
+        candidate = [sel[k] for k in range(m) if k != remove_idx]
+        if not _is_simple_local([pts[k] for k in candidate]):
+            skipped.add((ia, ib))
             continue
-        result = candidate
+        sel = candidate
         guard += 1
 
-    # Verifica semplicità; in caso di autointersezione residua ritenta con eps inferiore.
-    attempt = 0
-    while len(result) >= 3 and not _is_simple_local(result) and attempt < 4:
-        best_eps *= 0.85
-        candidate = simplify_at(best_eps)
-        if len(candidate) >= 3 and _is_simple_local(candidate):
-            result = candidate
-            break
-        attempt += 1
+    def smooth_once(sel_list):
+        """Riposiziona ogni vertice sul punto dell'arco tra i vicini che riduce l'errore."""
+        moved = False
+        m = len(sel_list)
+        for i in range(m):
+            ia = sel_list[(i - 1) % m]
+            ib = sel_list[(i + 1) % m]
+            cur = sel_list[i]
+            a = pts[ia]
+            b = pts[ib]
+            ex = b[0] - a[0]
+            ey = b[1] - a[1]
+            l2 = ex * ex + ey * ey
+            if l2 < 1e-12:
+                continue
+            length = math.sqrt(l2)
+            best_k = cur
+            best_dev = -1.0
+            k = (ia + 1) % n
+            while k != ib:
+                p = pts[k]
+                dev = abs(ex * (p[1] - a[1]) - ey * (p[0] - a[0])) / length
+                if dev > best_dev + 1e-6:
+                    best_dev = dev
+                    best_k = k
+                k = (k + 1) % n
+            if best_k == cur:
+                continue
+            p = pts[best_k]
+            pa = pts[ia]
+            pb = pts[ib]
+            if (math.hypot(p[0] - pa[0], p[1] - pa[1]) < min_edge or
+                    math.hypot(pb[0] - p[0], pb[1] - p[1]) < min_edge):
+                continue
+            cur_err = max(arc_sym_error(ia, cur), arc_sym_error(cur, ib))
+            new_err = max(arc_sym_error(ia, best_k), arc_sym_error(best_k, ib))
+            if new_err < cur_err - 0.01:
+                sel_list[i] = best_k
+                moved = True
+        return moved
 
-    return result if len(result) >= 3 else pts
+    # --- smoothing iniziale: ripartisce meglio i vertici della base RDP
+    for _ in range(3):
+        if not smooth_once(sel):
+            break
+
+    # --- raffinamento anti-taglio interno + smoothing iterativo
+    blocked = set()
+    guard = 0
+    while guard < 256:
+        guard += 1
+        m = len(sel)
+        worst = None
+        for i in range(m):
+            ia = sel[i]
+            ib = sel[(i + 1) % m]
+            _sym, _sk, win, ik = arc_dev_extremes(ia, ib)
+            if ik is not None and win > inward_tol and (ia, ib, ik) not in blocked:
+                if worst is None or win > worst[0]:
+                    worst = (win, ia, ib, ik)
+        if worst is None:
+            break
+        if len(sel) >= hard_max_verts:
+            # budget vertici esaurito: lo smoothing può ancora ridurre i tagli
+            if not smooth_once(sel):
+                break
+            continue
+        _win, ia, ib, ik = worst
+        p = pts[ik]
+        a = pts[ia]
+        b = pts[ib]
+        if math.hypot(p[0] - a[0], p[1] - a[1]) < min_edge or \
+                math.hypot(b[0] - p[0], b[1] - p[1]) < min_edge:
+            blocked.add((ia, ib, ik))
+            continue
+        candidate = sorted(sel + [ik])
+        if not _is_simple_local([pts[k] for k in candidate]):
+            blocked.add((ia, ib, ik))
+            continue
+        sel = candidate
+        smooth_once(sel)
+
+    result = [pts[i] for i in sel]
+    return result if len(result) >= 3 and _is_simple_local(result) else pts
 
 
 def mask_px_to_uv_polygon(points_px, grid_w, grid_h, u_shift=0.0):
