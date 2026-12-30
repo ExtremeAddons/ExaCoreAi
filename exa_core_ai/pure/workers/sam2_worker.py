@@ -17,8 +17,8 @@
 
 _TREE_DESC = ('Sam2Worker: segmentazione interattiva SAM 2.1 ONNX nel runtime isolato (encoder FP16 '
               'in cache GPU, decoder precaricato, fallback OOM CPU sticky, cucitura 360 gradi lazy, '
-              'crop di vista 1:1 guidato da view_uv, multipunto positivo/negativo). '
-              'Zero bpy: solo numpy + onnxruntime.')
+              'crop tight-first 320/640/1280 px + refine bbox del ramo globale, multipunto '
+              'positivo/negativo). Zero bpy: solo numpy + onnxruntime.')
 
 import gc
 import math
@@ -349,9 +349,11 @@ class Sam2Worker:
 
         `dilate_px` default 1: margine di sicurezza esterno di ~1 px (vedi predict_point).
 
-        Con `view_uv` valido ((u_min, v_min, u_max, v_max) dell'inquadratura utente) e
-        GPU disponibile usa il ramo crop 1:1 guidato dalla vista; altrimenti ricade sul
-        ramo globale con cucitura 360 gradi se necessaria.
+        Con GPU disponibile prova i crop tight-first 320 -> 640 -> 1280 px attorno ai
+        punti (accetta il crop se l'oggetto non tocca i bordi interni); se l'oggetto è
+        più grande ricade sul ramo globale con cucitura 360 gradi se necessaria e poi
+        raffina con un crop 1:1 sul bounding box dell'oggetto (`_refine_global_with_bbox_crop`).
+        `view_uv` è mantenuto solo per retrocompatibilità (non guida più il crop).
         """
         if self._embeddings is None or self._decoder_sess is None:
             raise RuntimeError('encode_image() non ancora eseguito')
@@ -393,6 +395,12 @@ class Sam2Worker:
             outcome = self._predict_points_global(
                 pts_unwrapped, labs, dilate_px, min_verts, target_max_verts, hard_max_verts
             )
+            refined = self._refine_global_with_bbox_crop(
+                outcome['candidates'], pts_unwrapped, labs, h_src, w_src,
+                dilate_px, min_verts, target_max_verts, hard_max_verts,
+            )
+            if refined is not None:
+                outcome = refined
 
         candidates = outcome['candidates']
         grid_area = float(outcome['grid_w'] * outcome['grid_h'])
@@ -492,22 +500,14 @@ class Sam2Worker:
             return True
         return False
 
-    def _predict_crop_square(self, pts_unwrapped, labs, side, h_src, w_src,
-                             dilate_px, min_verts, target_max_verts, hard_max_verts):
-        """Esegue encode+decode su un crop quadrato 1:1 di lato `side` centrato sui punti."""
-        pxs = [float(u) * w_src for (u, _) in pts_unwrapped]
-        pys = [(1.0 - float(v)) * h_src for (_, v) in pts_unwrapped]
-        cx = (min(pxs) + max(pxs)) * 0.5
-        cy = (min(pys) + max(pys)) * 0.5
+    def _decode_crop_window(self, cx0, cy0, side, pts_unwrapped, labs, h_src, w_src,
+                            dilate_px, min_verts, target_max_verts, hard_max_verts):
+        """Encode+decode su un crop quadrato 1:1 di lato `side` con origine richiesta (cx0, cy0).
 
-        cx0 = cx - side * 0.5
-        if not self._wrap_x:
-            cx0 = min(max(cx0, 0.0), float(w_src - side))
-        cy0 = min(max(cy - side * 0.5, 0.0), float(h_src - side))
-
-        if not self._points_fit_crop(pts_unwrapped, cx0, cy0, side, w_src, h_src, wrap_x=self._wrap_x):
-            return None
-
+        Riutilizza gli embedding dell'ultimo crop se il punto ci sta dentro; altrimenti
+        estrae il crop, lo ricodifica con l'encoder e decodifica. Restituisce
+        {'candidates', 'grid_w', 'grid_h', 'ox', 'oy', 'side'} oppure None.
+        """
         cache = self._view_cache
         cache_margin = 0.15 if len(pts_unwrapped) == 1 else 0.02
         if (cache is not None
@@ -583,9 +583,108 @@ class Sam2Worker:
             'side': side,
         }
 
+    def _predict_crop_square(self, pts_unwrapped, labs, side, h_src, w_src,
+                             dilate_px, min_verts, target_max_verts, hard_max_verts):
+        """Esegue encode+decode su un crop quadrato 1:1 di lato `side` centrato sui punti."""
+        pxs = [float(u) * w_src for (u, _) in pts_unwrapped]
+        pys = [(1.0 - float(v)) * h_src for (_, v) in pts_unwrapped]
+        cx = (min(pxs) + max(pxs)) * 0.5
+        cy = (min(pys) + max(pys)) * 0.5
+
+        cx0 = cx - side * 0.5
+        if not self._wrap_x:
+            cx0 = min(max(cx0, 0.0), float(w_src - side))
+        cy0 = min(max(cy - side * 0.5, 0.0), float(h_src - side))
+
+        if not self._points_fit_crop(pts_unwrapped, cx0, cy0, side, w_src, h_src, wrap_x=self._wrap_x):
+            return None
+
+        return self._decode_crop_window(
+            cx0, cy0, side, pts_unwrapped, labs, h_src, w_src,
+            dilate_px, min_verts, target_max_verts, hard_max_verts,
+        )
+
+    def _refine_global_with_bbox_crop(self, candidates, pts_unwrapped, labs, h_src, w_src,
+                                      dilate_px, min_verts, target_max_verts, hard_max_verts):
+        """Raffina la maschera del ramo globale con un crop 1:1 sul bounding box dell'oggetto.
+
+        Il ramo globale decodifica sulla griglia 256x256 che copre l'immagine intera
+        (per una equirettangolare 2:1: ~8x4 px sorgente per cella) e l'encoder
+        comprime l'immagine a 1024x1024 distorcendo l'aspetto: i dettagli sottili
+        (dita, punte, curve marcate) vengono tagliati dagli edge del poligono.
+        Qui si ri-encoda un crop quadrato centrato sul bounding box della maschera
+        migliore (fino al lato corto dell'immagine, senza distorsione di aspetto),
+        con una seconda passata se il bbox si contrae molto (oggetto più piccolo
+        del crop). Ritorna lo stesso contratto di un outcome ('candidates',
+        'grid_w', 'grid_h') oppure None se il raffinamento non è possibile/utile.
+        """
+        if self._is_cpu_fallback or not candidates or h_src <= 0 or w_src <= 0:
+            return None
+        short_side = min(h_src, w_src)
+        # Punti normalizzati nel tile [0,1): il crop si costruisce solo senza cucitura.
+        pts_tile = [(float(u) % 1.0, float(v)) for (u, v) in pts_unwrapped]
+        if max(u for u, _ in pts_tile) - min(u for u, _ in pts_tile) > 0.5:
+            return None
+        result = None
+        cands = list(candidates)
+        scores = [float(c.get('score', 0.0)) for c in cands]
+        for _ in range(2):
+            if not cands:
+                break
+            best = cands[self._pick_default_index(cands, scores)]
+            us = [float(u) for (u, _v) in best['polygon_uv']]
+            vs = [float(v) for (_u, v) in best['polygon_uv']]
+            if not us or not vs:
+                break
+            # Poligono fuori dal tile [0,1] (cucitura/tile srotolato): niente refine.
+            if min(us) < 0.0 or max(us) > 1.0 or min(vs) < 0.0 or max(vs) > 1.0:
+                break
+            x0 = min(us) * w_src
+            x1 = max(us) * w_src
+            y0 = (1.0 - max(vs)) * h_src
+            y1 = (1.0 - min(vs)) * h_src
+            bw = max(1.0, x1 - x0)
+            bh = max(1.0, y1 - y0)
+            need = max(bw, bh) * 1.15 + 8.0
+            if need > float(short_side):
+                break  # l'oggetto non entra in un crop quadrato: il crop lo taglierebbe
+            side = int(min(max(math.ceil(need), 48), short_side))
+            if side >= int(0.98 * short_side) and w_src == h_src:
+                break  # immagine quadrata: nessun guadagno rispetto al globale
+            cx = (x0 + x1) * 0.5
+            cy = (y0 + y1) * 0.5
+            cx0 = min(max(cx - side * 0.5, 0.0), float(w_src - side))
+            cy0 = min(max(cy - side * 0.5, 0.0), float(h_src - side))
+            if not self._points_fit_crop(pts_tile, cx0, cy0, side, w_src, h_src, margin=0.02):
+                break
+            res = self._decode_crop_window(
+                cx0, cy0, side, pts_tile, labs, h_src, w_src,
+                dilate_px, min_verts, target_max_verts, hard_max_verts,
+            )
+            if res is None or not res['candidates']:
+                break
+            result = {
+                'candidates': res['candidates'],
+                'grid_w': res['grid_w'],
+                'grid_h': res['grid_h'],
+            }
+            # Seconda passata solo se la maschera raffinata è molto più piccola del crop.
+            cands = res['candidates']
+            scores = [float(c.get('score', 0.0)) for c in cands]
+            new_best = cands[self._pick_default_index(cands, scores)]
+            nus = [float(u) for (u, _v) in new_best['polygon_uv']]
+            nvs = [float(v) for (_u, v) in new_best['polygon_uv']]
+            if not nus or not nvs:
+                break
+            nx_span = (max(nus) - min(nus)) * w_src
+            ny_span = (max(nvs) - min(nvs)) * h_src
+            if max(nx_span, ny_span) >= 0.75 * side:
+                break
+        return result
+
     def _predict_points_tight_first(self, pts_unwrapped, labs, h_src, w_src,
                                     dilate_px, min_verts, target_max_verts, hard_max_verts):
-        """Zoom massimo virtuale indipendente da view_uv: prova 320px -> 640px -> None (globale)."""
+        """Zoom massimo virtuale indipendente da view_uv: prova 320 -> 640 -> 1280 px (poi globale)."""
         if self._is_cpu_fallback or h_src <= 0 or w_src <= 0:
             return None
         short_side = min(h_src, w_src)
@@ -598,9 +697,11 @@ class Sam2Worker:
         pys = [(1.0 - float(v)) * h_src for (_, v) in pts_unwrapped]
         min_span = int(math.ceil(max(max(pxs) - min(pxs), max(pys) - min(pys)) / 0.85))
 
-        # Livelli progressivi 1:1: 320px (zoom massimo) -> 640px (oggetti grandi).
+        # Livelli progressivi 1:1: 320px (zoom massimo) -> 640px -> 1280px (oggetti grandi,
+        # su equirettangolari 2:1 si ferma al lato corto: 1024px = 4 px/cella invece di 8x4
+        # del ramo globale, senza distorsione di aspetto).
         sides = []
-        for target in (320, 640):
+        for target in (320, 640, 1280):
             s = min(max(target, min_span), short_side)
             if s < int(0.85 * long_side) and s not in sides:
                 sides.append(s)
