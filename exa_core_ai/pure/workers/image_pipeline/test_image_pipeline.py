@@ -1906,6 +1906,89 @@ def test_return_cropped_compact_multi_region_and_wrap():
     print("[OK] return_cropped compatto multi-regione: bbox minimo alpha>0, shift_x=w//2 sul wrap, ricostruzione esatta")
 
 
+def test_resolve_projection_contract():
+    """resolve_projection: esplicito, fallback legacy su wrap_x, ValueError su proiezione ignota."""
+    from projection import resolve_projection
+
+    assert resolve_projection('flat', wrap_x=True) == ('flat', False)
+    assert resolve_projection('equirectangular', wrap_x=False) == ('equirectangular', True)
+    assert resolve_projection(None, wrap_x=False) == ('flat', False)
+    assert resolve_projection(None, wrap_x=True) == ('equirectangular', True)
+    try:
+        resolve_projection('box', wrap_x=False)
+    except ValueError as err:
+        msg = str(err)
+        assert 'flat' in msg and 'equirectangular' in msg, (
+            f"ValueError senza elenco dei valori supportati: {msg}")
+    else:
+        raise AssertionError("projection sconosciuta: atteso ValueError")
+    print("[OK] resolve_projection: flat/equirectangular, fallback wrap_x, ValueError con valori supportati")
+
+
+def test_flat_projection_disables_spherical_even_with_wrap_x_true():
+    """projection='flat' forza wrap_x=False e spegne il ramo sferico anche con wrap_x=True."""
+    engine = StubEngine(size=(512, 512))
+    h, w = 1024, 2048
+    img = np.random.default_rng(13).integers(0, 255, (h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[400:600, 950:1150] = 255
+
+    orch = ImageAIOrchestrator(engine)
+    state = orch.prepare_local_inpainting(img, mask, wrap_x=True, projection='flat', feather_px=8)
+    assert state['projection'] == 'flat'
+    assert state['wrap_x'] is False
+    assert state['shift_x'] == 0
+    assert state['engine_options']['spherical_normalize'] is False
+    assert state['engine_options']['spherical_tiling'] is False
+    assert state['regions'], "projection flat: attesa almeno una regione"
+    assert all(r.get('tangent_frame') is None for r in state['regions']), (
+        "projection flat non deve usare il frame tangente sferico")
+    assert all(r.get('group_id') is None for r in state['regions']), (
+        "projection flat non deve usare il tiling sferico")
+
+    # projection letta da engine_options quando non passata esplicitamente.
+    state_opts = orch.prepare_local_inpainting(img, mask, wrap_x=True,
+                                               engine_options={'projection': 'flat'}, feather_px=8)
+    assert state_opts['projection'] == 'flat' and state_opts['wrap_x'] is False
+
+    # Legacy invariato: wrap_x=True senza projection resta equirectangular.
+    state_legacy = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8)
+    assert state_legacy['projection'] == 'equirectangular' and state_legacy['wrap_x'] is True
+    print("[OK] projection='flat': wrap_x forzato a False, ramo sferico spento anche con wrap_x=True")
+
+
+def test_return_cropped_flat_projection_border_masks_no_wrap():
+    """return_cropped con projection='flat': maschere sui due bordi opposti restano lineari (shift_x=0)."""
+    engine = StubEngine(size=(1024, 1024))
+    h, w = 1024, 2048
+    img = np.random.default_rng(19).integers(0, 255, (h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[300:420, 0:40] = 255
+    mask[600:720, w - 40:w] = 255
+
+    orch = ImageAIOrchestrator(engine)
+    st_full = orch.prepare_local_inpainting(img, mask, projection='flat', feather_px=8)
+    assert st_full['wrap_x'] is False
+    orch.infer_local_inpainting(st_full)
+    full = orch.finish_local_inpainting(st_full, feather_px=8, return_cropped=False)
+
+    st_crop = orch.prepare_local_inpainting(img, mask, projection='flat', feather_px=8)
+    orch.infer_local_inpainting(st_crop)
+    patch, placement = orch.finish_local_inpainting(st_crop, feather_px=8, return_cropped=True)
+
+    assert placement['shift_x'] == 0, f"flat non deve ruotare la tela: shift_x={placement['shift_x']}"
+    x0, y0, x1, y1 = placement['crop_coords']
+    assert x0 == 0 and x1 == w, f"bbox atteso da bordo a bordo senza wrap: {(x0, x1)}"
+    assert patch.shape == (y1 - y0, x1 - x0, 4), f"forma patch inattesa: {patch.shape}"
+
+    rec = np.zeros((h, w, 4), dtype=full.dtype)
+    rec[y0:y1, x0:x1] = patch
+    assert np.array_equal(rec[..., 3], full[..., 3]), "alpha ricostruito diverso (flat)"
+    sel = full[..., 3] > 0
+    assert np.array_equal(rec[sel], full[sel]), "patch flat ricostruita != canvas pieno (alpha>0)"
+    print("[OK] return_cropped flat ai bordi opposti: shift_x=0, nessun roll, ricostruzione esatta")
+
+
 def main():
     tests = [
         test_tone_mapper_hdr_max_rgb_preserves_chroma,
@@ -1966,6 +2049,9 @@ def main():
         test_spherical_tiling_shared_exposure_hdr,
         test_mask_downscale_box_preserves_thin_mask,
         test_return_cropped_compact_multi_region_and_wrap,
+        test_resolve_projection_contract,
+        test_flat_projection_disables_spherical_even_with_wrap_x_true,
+        test_return_cropped_flat_projection_border_masks_no_wrap,
         test_sdxl_engine_flow_and_options,
         test_prepare_infer_mask_matches_user_mask,
         test_ort_large_model_detects_bin_external_data,

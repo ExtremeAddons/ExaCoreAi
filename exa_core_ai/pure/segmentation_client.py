@@ -24,6 +24,7 @@ import os
 from .local_config_reader import LocalConfigReader
 from .paths import get_core_dir
 from .py_bridge import bridge
+from .workers.projection import resolve_projection
 
 _SEG_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix='sam2_chain')
 
@@ -86,7 +87,7 @@ def discover_segmentation_model():
     return None
 
 
-def _worker_prepare(client, model_dir, image_shm, shape, dtype, wrap_x):
+def _worker_prepare(client, model_dir, image_shm, shape, dtype, wrap_x, projection=None):
     """Sequenza sincrona nel thread dell'executor: istanzia (o riusa) il worker e codifica."""
     if (client._cached_instance_id is not None and client._cached_model_path == model_dir):
         instance_id = client._cached_instance_id
@@ -113,6 +114,7 @@ def _worker_prepare(client, model_dir, image_shm, shape, dtype, wrap_x):
             'shape': shape,
             'image_dtype': dtype,
             'wrap_x': bool(wrap_x),
+            'projection': projection,
         },
         sync=True,
     )
@@ -135,17 +137,20 @@ class SegmentationClient:
         except Exception:
             return False
 
-    def prepare_image_async(self, image_shm, shape, dtype='float32', wrap_x=False):
+    def prepare_image_async(self, image_shm, shape, dtype='float32', wrap_x=False, projection=None):
         """Codifica l'immagine in background (encoder una volta sola). Restituisce un Future.
 
         image_shm: descrittore SharedMemory {'name','shape','dtype'} (trasporto primario in RAM);
         shape/dtype servono al worker per ricostruire l'array. Il modello viene risolto al volo.
+        projection: proiezione esplicita ('flat' | 'equirectangular'); quando None viene
+        dedotta dal legacy wrap_x.
         """
+        projection, wrap_x = resolve_projection(projection, wrap_x=wrap_x)
         model_dir = discover_segmentation_model()
         if model_dir is None:
             raise RuntimeError('Modello SAM 2.1 non trovato (encoder + decoder assenti).')
         self._prepare_future = _SEG_EXECUTOR.submit(
-            _worker_prepare, self, model_dir, image_shm, shape, dtype, wrap_x
+            _worker_prepare, self, model_dir, image_shm, shape, dtype, wrap_x, projection
         )
         return self._prepare_future
 

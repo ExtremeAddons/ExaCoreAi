@@ -28,6 +28,7 @@ import time
 import numpy as np
 
 from ort_session import create_ort_session, resolve_ort_cache_dir, run_oom_safe
+from projection import resolve_projection
 from shm_utils import read_shm_array
 from sam2_geometry import (
     LOGIT_THRESHOLD,
@@ -92,16 +93,21 @@ class Sam2Worker:
         self._embeddings_rolled = None
         self._decoder_sess = None
         self._wrap_x = False
+        self._projection = 'flat'
 
     # ------------------------------------------------------------------ encode
 
-    def encode_image(self, image_shm=None, image_bytes=b'', shape=None, image_dtype='uint8', wrap_x=False):
+    def encode_image(self, image_shm=None, image_bytes=b'', shape=None, image_dtype='uint8', wrap_x=False,
+                     projection=None):
         """Carica l'immagine (SHM o byte), la prepara per l'encoder e salva gli embedding.
 
         La sessione encoder resta in cache su GPU (riusata dai crop di vista e dalla
         cucitura 360 gradi) ed è rilasciata subito solo in fallback CPU; il decoder
         viene precaricato così il primo click è istantaneo.
+        projection: proiezione esplicita ('flat' | 'equirectangular'); quando None viene
+        dedotta dal legacy wrap_x. 'flat' disattiva sempre la cucitura 360 gradi.
         """
+        projection, wrap_x = resolve_projection(projection, wrap_x=wrap_x)
         t0 = time.monotonic()
         if image_shm:
             image_arr = read_shm_array(image_shm)
@@ -145,6 +151,7 @@ class Sam2Worker:
         )
 
         self._wrap_x = bool(wrap_x)
+        self._projection = projection
         self._embeddings_rolled = None
         self._view_cache = None
         return {

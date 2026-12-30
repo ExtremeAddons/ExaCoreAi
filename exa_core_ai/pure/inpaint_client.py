@@ -27,6 +27,7 @@ import uuid
 from .local_config_reader import LocalConfigReader
 from .paths import get_bridge_log_path, get_default_runtime, make_progress_file_path
 from .py_bridge import bridge, close_bridge, get_open_bridge
+from .workers.projection import resolve_projection
 
 
 _CHAIN_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='inpaint-chain')
@@ -258,7 +259,7 @@ class InpaintClient:
     def inpaint(self, model_name, image_bytes, mask_bytes, shape,
                 dtype="uint8", wrap_x=False, prompt="", feather_px=16,
                 target_size=None, model_path=None, release_after: bool = True,
-                engine_options=None):
+                engine_options=None, projection=None):
         """Esegue la pipeline sul worker in cache (istanza riusata finché il modello non cambia).
 
         Args:
@@ -266,10 +267,15 @@ class InpaintClient:
             model_path (str | None): percorso esplicito del modello (prende il posto della lookup by name).
             release_after (bool): se True, libera l'istanza al termine dell'inferenza
                 restituingendo subito RAM/VRAM a Blender (default True).
+            projection (str | None): proiezione esplicita ('flat' | 'equirectangular');
+                quando None viene letta da engine_options oppure dedotta da wrap_x.
 
         Returns:
             tuple: (result_bytes, result_dtype_str, result_shape).
         """
+        if projection is None and engine_options is not None:
+            projection = engine_options.get('projection')
+        projection, wrap_x = resolve_projection(projection, wrap_x=wrap_x)
         model_path = self._resolve_model_path(model_name, model_path)
         instance_id = self._get_or_create_worker(model_path)
         kwargs = {
@@ -278,6 +284,7 @@ class InpaintClient:
             'prompt': prompt,
             'target_size': target_size,
             'wrap_x': wrap_x,
+            'projection': projection,
             'feather_px': feather_px,
         }
         if engine_options is not None:
@@ -304,11 +311,13 @@ class InpaintClient:
 
     def inpaint_prepare(self, model_name, image_bytes, mask_bytes, shape,
                         dtype='uint8', wrap_x=False, feather_px=0, model_path=None,
-                        engine_options=None, image_shm=None, mask_shm=None):
+                        engine_options=None, image_shm=None, mask_shm=None, projection=None):
         """Fase 1 (preprocess) in background. Restituisce un Future.
 
         feather_px: raggio esterno della sfumatura inoltrato a prepare_step
         (pad minimo del crop + dilatazione della maschera di inference).
+        projection: proiezione esplicita ('flat' | 'equirectangular'); quando None
+        viene letta da engine_options oppure dedotta da wrap_x.
 
         image_shm/mask_shm (dict {name, shape, dtype}) sono il trasporto primario in RAM;
         image_bytes/mask_bytes restano il trasporto di fallback (byte grezzi).
@@ -316,8 +325,12 @@ class InpaintClient:
         Se l'istanza worker non è già calda, l'instantiation (caricamento modello)
         resta asincrona e la catena si risolve con il risultato di prepare_step.
         """
+        if projection is None and engine_options is not None:
+            projection = engine_options.get('projection')
+        projection, wrap_x = resolve_projection(projection, wrap_x=wrap_x)
         model_path = self._resolve_model_path(model_name, model_path)
-        kwargs = {'image_dtype': dtype, 'shape': shape, 'wrap_x': wrap_x, 'feather_px': feather_px}
+        kwargs = {'image_dtype': dtype, 'shape': shape, 'wrap_x': wrap_x,
+                  'projection': projection, 'feather_px': feather_px}
         if engine_options is not None:
             kwargs['engine_options'] = engine_options
         if image_shm is not None:

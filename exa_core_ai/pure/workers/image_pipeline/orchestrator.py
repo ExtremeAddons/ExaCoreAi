@@ -32,6 +32,12 @@ from .mask_ops import (dilate_mask_u8 as _dilate_mask_u8,
 from .upscaler import AdaptiveUpscaler
 from .edge_band import apply_edge_band as _apply_edge_band
 from .spherical_projection import EquirectangularProjection, SphericalImageNormalizer
+try:
+    # Worker daemon mode: workers/ is a flat sys.path entry.
+    from projection import resolve_projection, resolve_spherical_options
+except ImportError:
+    # Package mode (exa_core_ai.pure.workers.image_pipeline.*).
+    from ..projection import resolve_projection, resolve_spherical_options
 
 
 class ImageAIOrchestrator:
@@ -49,7 +55,7 @@ class ImageAIOrchestrator:
         self.upscaler = upscaler if upscaler is not None else AdaptiveUpscaler()
 
     def run(self, image_arr=None, mask_arr=None, prompt="", target_size=None, wrap_x=False, feather_px=16,
-            engine_options=None, **kwargs):
+            engine_options=None, projection=None, **kwargs):
         """Punto d'ingresso unico della pipeline.
 
         Args:
@@ -57,8 +63,10 @@ class ImageAIOrchestrator:
             mask_arr (np.ndarray | None): maschera HxW uint8, 255 = area da processare; None per generazione intera.
             prompt (str): prompt testuale per i motori di generazione.
             target_size (tuple | None): dimensione (w, h) del risultato; default = native_size del modello.
-            wrap_x (bool): gestione wrap-around 360 per HDRI equirettangolari.
+            wrap_x (bool): gestione wrap-around 360 per HDRI equirettangolari (legacy, usato se projection=None).
             feather_px (int): raggio del blur di fusione nel stitch.
+            projection (str | None): proiezione esplicita ('flat' | 'equirectangular'); quando None
+                viene letta da engine_options oppure dedotta da wrap_x.
             **kwargs: parametri aggiuntivi passati a engine.infer().
 
         Returns:
@@ -67,7 +75,7 @@ class ImageAIOrchestrator:
         if image_arr is None or mask_arr is None:
             return self._run_full_generation(image_arr, prompt, target_size, **kwargs)
         return self._run_local_inpainting(image_arr, mask_arr, prompt, target_size, wrap_x, feather_px,
-                                          engine_options=engine_options, **kwargs)
+                                          engine_options=engine_options, projection=projection, **kwargs)
 
     # ------------------------------------------------------------------
     # Flusso A — Generazione intera (senza maschera)
@@ -99,14 +107,15 @@ class ImageAIOrchestrator:
     # le 3 fasi sono chiamabili una alla volta (client async) o in sequenza via run().
     # ------------------------------------------------------------------
     def _run_local_inpainting(self, image_arr, mask_arr, prompt, target_size, wrap_x, feather_px,
-                              engine_options=None, **kwargs):
+                              engine_options=None, projection=None, **kwargs):
         state = self.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px,
-                                              engine_options=engine_options)
+                                              engine_options=engine_options, projection=projection)
         self.infer_local_inpainting(state, prompt=prompt, engine_options=engine_options, **kwargs)
         return self.finish_local_inpainting(state, target_size=target_size, feather_px=feather_px,
                                             engine_options=engine_options)
 
-    def prepare_local_inpainting(self, image_arr, mask_arr, wrap_x=False, feather_px=16, engine_options=None):
+    def prepare_local_inpainting(self, image_arr, mask_arr, wrap_x=False, feather_px=16, engine_options=None,
+                                 projection=None):
         """Fase 1: raggruppa le maschere, crop/tone map/downscale per ciascuna componente.
 
         La maschera viene divisa in componenti connesse 4 (`split_mask_components`, puro) e poi
@@ -119,12 +128,20 @@ class ImageAIOrchestrator:
 
         Args:
             feather_px (int): raggio esterno della sfumatura; usato per il pad minimo del crop.
+            projection (str | None): proiezione esplicita ('flat' | 'equirectangular'); quando
+                None viene letta da `engine_options` oppure dedotta dal legacy `wrap_x`.
+                'flat' forza wrap_x=False e spegne normalizzazione/tiling sferici.
 
         Returns:
             dict: stato del job con 'regions' (una voce per regione o fetta) + chiavi legacy
             di reporting ('ctx', 'in_img', 'crop_mask', 'infer_crop_mask' = regione 0).
         """
         opts = dict(engine_options or {})
+        if projection is None:
+            projection = opts.get('projection')
+        projection, wrap_x = resolve_projection(projection, wrap_x=wrap_x)
+        opts = resolve_spherical_options(projection, opts)
+        opts['projection'] = projection
         ctx = PipelineContext()
         ctx.original_shape = image_arr.shape
 
@@ -136,6 +153,8 @@ class ImageAIOrchestrator:
             'src_dtype': image_arr.dtype,
             'engine_options': opts,
             'shift_x': 0,
+            'projection': projection,
+            'wrap_x': bool(wrap_x),
             'in_img': None,
             'crop_mask': None,
             'infer_crop_mask': None,
@@ -545,7 +564,8 @@ class ImageAIOrchestrator:
                 come tupla `(patch_rgba, placement)` invece della tela piena; il
                 posizionamento (crop_coords/shift_x/full_shape) è in `placement`.
                 Con più regioni o fette la pezza è la tela composta ritagliata sul bbox
-                minimo dei pixel con alpha > 0 (shift_x = w // 2 se attraversa il bordo 0/360).
+                minimo dei pixel con alpha > 0 (shift_x = w // 2 solo con wrap 0/360 attivo
+                e bbox che attraversa il bordo).
 
         Returns:
             np.ndarray: pezza RGBA finale (float32 lineare se la sorgente era float32, altrimenti uint8).
@@ -663,9 +683,9 @@ class ImageAIOrchestrator:
                 }
                 return (patches[0], placement)
             # Multi-regione o fette: pezza unica = tela composta ritagliata sul bbox minimo dei
-            # pixel con alpha > 0 (con shift_x = w // 2 se attraversa il bordo 0/360).
+            # pixel con alpha > 0 (con shift_x = w // 2 solo se la proiezione prevede il wrap 0/360).
             canvas = self._compose_canvas(work_img, regions, patches, shift_x)
-            return self._compact_cropped_canvas(canvas)
+            return self._compact_cropped_canvas(canvas, wrap_x=bool(state.get('wrap_x', False)))
 
         return self._compose_canvas(work_img, regions, patches, shift_x)
 
@@ -724,11 +744,13 @@ class ImageAIOrchestrator:
         return patch
 
     @staticmethod
-    def _compact_cropped_canvas(canvas):
+    def _compact_cropped_canvas(canvas, wrap_x=False):
         """Ritaglia il canvas composto sul bbox minimo dei pixel con alpha > 0.
 
-        Se il bbox dei pixel attraversa il bordo 0/360 la tela viene ruotata di w // 2 e il
-        placement restituisce shift_x = w // 2 (stessa convenzione di `_alpha_over_place`).
+        Con `wrap_x=True`, se il bbox dei pixel attraversa il bordo 0/360 la tela viene ruotata
+        di w // 2 e il placement restituisce shift_x = w // 2 (stessa convenzione di
+        `_alpha_over_place`). Con `wrap_x=False` (proiezione flat) non c'è mai roll circolare:
+        shift_x resta 0 e il bbox va dalla prima all'ultima colonna attiva.
         """
         canvas = np.asarray(canvas)
         h, w = canvas.shape[:2]
@@ -741,7 +763,7 @@ class ImageAIOrchestrator:
         cols = np.flatnonzero((alpha[y0:y1] > 0).any(axis=0))
         shift = 0
         work = canvas
-        if cols.size > 1:
+        if wrap_x and cols.size > 1:
             gaps = np.diff(cols)
             wrap_gap = int(cols[0]) + w - int(cols[-1])
             if int(gaps.max()) > wrap_gap:

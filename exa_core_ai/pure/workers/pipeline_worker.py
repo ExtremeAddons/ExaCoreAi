@@ -181,12 +181,14 @@ class ImagePipelineWorker:
 
     def prepare_step(self, image_bytes, mask_bytes, image_dtype="uint8", shape=None, wrap_x=False,
                      feather_px=16, input_info='', progress_file=None, log_path='', engine_options=None,
-                     image_shm=None, mask_shm=None):
+                     image_shm=None, mask_shm=None, projection=None):
         """Fase 1 (preprocess): crop/tone map/downscale. Salva lo stato del job sull'istanza.
 
         feather_px: raggio esterno della sfumatura (pad minimo del crop + dilatazione
         della maschera di inference). progress_file/log_path: per istanze worker riusate
         (già costruite), aggiorna i path del ProgressReporter prima di pubblicare lo stato live.
+        projection: proiezione esplicita ('flat' | 'equirectangular'); quando None viene
+        letta da engine_options oppure dedotta dal legacy wrap_x.
         image_shm/mask_shm (dict {name, shape, dtype}: trasferimento primario in RAM) oppure
         image_bytes/mask_bytes (byte grezzi, solo per unit test / immagini piccole).
         """
@@ -209,7 +211,7 @@ class ImagePipelineWorker:
 
         t0 = time.monotonic()
         state = self.orchestrator.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px,
-                                                           engine_options=engine_options)
+                                                           engine_options=engine_options, projection=projection)
         # crop_mask può essere una vista su mask_arr (RegionCropper.extract): si rende
         # indipendente prima di chiudere qualsiasi SharedMemory (evita BufferError).
         if state.get('crop_mask') is not None:
@@ -317,7 +319,8 @@ class ImagePipelineWorker:
         return result.tobytes(), result_dtype_str, tuple(result.shape)
 
     def run(self, image_bytes, mask_bytes, image_dtype="uint8", shape=None,
-            prompt="", target_size=None, wrap_x=False, feather_px=16, engine_options=None, **kwargs):
+            prompt="", target_size=None, wrap_x=False, feather_px=16, engine_options=None,
+            projection=None, **kwargs):
         """Esegue la pipeline e restituisce i byte del risultato con dtype e shape.
 
         Args:
@@ -327,7 +330,9 @@ class ImagePipelineWorker:
             shape (tuple): dimensioni (h, w, c) dell'immagine sorgente.
             prompt (str): prompt testuale per i motori di generazione.
             target_size (tuple | None): dimensione (w, h) del risultato; default = crop o native_size.
-            wrap_x (bool): gestione wrap-around 360 per HDRI equirettangolari.
+            wrap_x (bool): gestione wrap-around 360 per HDRI equirettangolari (legacy, usato se projection=None).
+            projection (str | None): proiezione esplicita ('flat' | 'equirectangular'); quando None
+                viene letta da engine_options oppure dedotta da wrap_x.
             feather_px (int): raggio del blur di fusione nel stitch.
             **kwargs: parametri aggiuntivi passati a engine.infer().
 
@@ -344,6 +349,7 @@ class ImagePipelineWorker:
             wrap_x=wrap_x,
             feather_px=feather_px,
             engine_options=engine_options,
+            projection=projection,
             **kwargs
         )
 
