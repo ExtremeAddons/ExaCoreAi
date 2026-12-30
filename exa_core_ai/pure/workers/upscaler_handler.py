@@ -36,7 +36,7 @@ class OnnxUpscaler(BaseUpscaler):
         model_path (str): percorso del modello .onnx.
         scale (int | None): fattore dichiarato (2 o 4); usato per i default di tiling.
         provider (str | None): provider ONNX Runtime richiesto; None = scelta automatica.
-        default_tile_size (int): lato nominale dei tile (256 per 4x, 384 altrimenti).
+        default_tile_size (int): lato nominale dei tile (default 384 per 2x e 4x).
         default_overlap (int): zona di blending tra tile adiacenti.
     """
 
@@ -47,10 +47,7 @@ class OnnxUpscaler(BaseUpscaler):
         self.provider = provider
         self.sdxl_tuned = bool(sdxl_tuned)
         self._active_session = None
-        if scale == 4:
-            self.default_tile_size = int(tile_size or 256)
-        else:
-            self.default_tile_size = int(tile_size or 384)
+        self.default_tile_size = int(tile_size or 384)
         self.default_overlap = int(overlap or 32)
 
     def _cache_dir(self):

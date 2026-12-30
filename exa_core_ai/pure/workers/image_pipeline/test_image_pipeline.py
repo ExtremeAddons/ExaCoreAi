@@ -1300,6 +1300,8 @@ def test_sdxl_engine_flow_and_options():
         assert opts['steps'] == 35 and opts['guidance'] == 10.0
         assert opts['strength'] == 0.99, f"strength deve essere limitato a 0.99, ottenuto {opts['strength']}"
         assert opts['seed'] == 65
+        low = engine._resolve_options('', {'strength': 0.05, 'seed': 65})
+        assert low['strength'] == 0.20, f"MIN_STRENGTH deve essere 0.20, ottenuto {low['strength']}"
 
         class FakeRunner:
             def __init__(self):
@@ -1342,7 +1344,130 @@ def test_sdxl_engine_flow_and_options():
         engine._encode_prompt_embeddings = _fake_encode
         out2 = engine.infer(img, mask, prompt='bright floor', engine_options={'seed': 0})
         assert calls['enc'] == 1 and engine.last_used_seed not in (0, None) and out2.shape == (1024, 1024, 3)
-        print("[OK] SdxlInpaintingEngine: clamp T27, 3 stadi isolati, mask_lat fp16, ramo prompt/seed random")
+
+        # infer_tiles: piu' tasselli in 3 stadi isolati, batch 1 per tassello, seed per tassello.
+        class FakeTileRunner:
+            def __init__(self):
+                self.calls = []
+
+            def run(self, stage, inputs=None, params=None):
+                self.calls.append((stage, dict(inputs or {}), dict(params or {})))
+                if stage == 'sdxl_vae_encoder':
+                    n = inputs['image'].shape[0]
+                    assert inputs['image'].shape[1:] == (1024, 1024, 3)
+                    return {'outputs': {'image_latent': np.zeros((n, 4, 128, 128), np.float32),
+                                        'masked_image_latent': np.zeros((n, 4, 128, 128), np.float32)},
+                            'ort_info': {}}
+                if stage == 'sdxl_unet':
+                    n = inputs['image_latent'].shape[0]
+                    assert inputs['mask_lat'].shape == (n, 1, 128, 128)
+                    return {'outputs': {'latent': np.zeros((n, 4, 128, 128), np.float32)}, 'ort_info': {}}
+                if stage == 'sdxl_vae_decoder':
+                    n = inputs['latent'].shape[0]
+                    assert params.get('batch_tiles') is True
+                    return {'outputs': {'image': np.full((n, 1024, 1024, 3), 120, np.uint8)}, 'ort_info': {}}
+                raise AssertionError(stage)
+
+        eng_tiles = SdxlInpaintingEngine(bundle)
+        eng_tiles._stage_runner = FakeTileRunner()
+        tiles = [np.zeros((1024, 1024, 3), np.uint8), np.full((1024, 1024, 3), 50, np.uint8)]
+        masks = [np.full((1024, 1024), 255, np.uint8), np.zeros((1024, 1024), np.uint8)]
+        outs = eng_tiles.infer_tiles(tiles, masks, prompt='', engine_options={
+            'seed': 65, 'strength': 0.3, 'steps': 20})
+        assert len(outs) == 2 and all(o.shape == (1024, 1024, 3) and o.dtype == np.uint8 for o in outs)
+        assert [c[0] for c in eng_tiles._stage_runner.calls] == [
+            'sdxl_vae_encoder', 'sdxl_unet', 'sdxl_vae_decoder']
+        unet_params = eng_tiles._stage_runner.calls[1][2]
+        assert unet_params['seeds'] == [65, 66] and unet_params['tile_count'] == 2
+        assert unet_params['strength'] == 0.3 and unet_params['steps'] == 20
+        print("[OK] SdxlInpaintingEngine: clamp T27, 3 stadi isolati, mask_lat fp16, ramo prompt/seed random, "
+              "infer_tiles batch-1 con seed per tassello")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_sdxl_prompt_cache_reused_between_infer_and_infer_tiles():
+    """SdxlInpaintingEngine: cache dell'ultimo prompt codificato condivisa tra infer e infer_tiles."""
+    import json as _json
+    import shutil
+    import tempfile
+    from sdxl_inpainting_handler import SdxlInpaintingEngine
+
+    def _write_safetensors(path, tensors):
+        header = {}
+        data = bytearray()
+        for key, arr in tensors.items():
+            arr = np.ascontiguousarray(arr, dtype=np.float16)
+            raw = arr.tobytes()
+            start = len(data)
+            data += raw
+            header[key] = {'dtype': 'F16', 'shape': list(arr.shape), 'data_offsets': [start, len(data)]}
+        hb = _json.dumps(header).encode('utf-8')
+        with open(path, 'wb') as fp:
+            fp.write(len(hb).to_bytes(8, 'little'))
+            fp.write(hb)
+            fp.write(bytes(data))
+
+    tmp = tempfile.mkdtemp()
+    try:
+        d_unet = os.path.join(tmp, 'unet')
+        d_vae = os.path.join(tmp, 'vae')
+        d_prompts = os.path.join(tmp, 'prompts')
+        d_te = os.path.join(tmp, 'te')
+        for d in (d_unet, d_vae, d_prompts, os.path.join(d_te, 'tokenizer'), os.path.join(d_te, 'tokenizer_2')):
+            os.makedirs(d)
+        for f in ('unet.onnx', 'unet.bin'):
+            open(os.path.join(d_unet, f), 'w').close()
+        for f in ('vae_encoder_fp16.onnx', 'vae_decoder_fp16.onnx'):
+            open(os.path.join(d_vae, f), 'w').close()
+        for f in ('text_encoder_1_fp16.onnx', 'text_encoder_2_fp16.onnx', 'text_encoder_2_fp16_w01.bin'):
+            open(os.path.join(d_te, f), 'w').close()
+        for td in ('tokenizer', 'tokenizer_2'):
+            for f in ('vocab.json', 'merges.txt'):
+                open(os.path.join(d_te, td, f), 'w').close()
+        rng = np.random.default_rng(2)
+        _write_safetensors(os.path.join(d_prompts, 'sdxl_inpaint_prompts.safetensors'), {
+            'prompt_embeds': rng.standard_normal((1, 77, 2048)),
+            'pooled_prompt_embeds': rng.standard_normal((1, 1280)),
+            'negative_prompt_embeds': rng.standard_normal((1, 77, 2048)),
+            'negative_pooled_prompt_embeds': rng.standard_normal((1, 1280)),
+        })
+        bundle = {'unet': d_unet, 'vae': d_vae, 'prompts': d_prompts, 'text_encoders': d_te}
+        engine = SdxlInpaintingEngine(bundle)
+
+        class FakeRunner:
+            def run(self, stage, inputs=None, params=None):
+                if stage == 'sdxl_vae_encoder':
+                    n = inputs['image'].shape[0]
+                    return {'outputs': {'image_latent': np.zeros((n, 4, 128, 128), np.float32),
+                                        'masked_image_latent': np.zeros((n, 4, 128, 128), np.float32)},
+                            'ort_info': {}}
+                if stage == 'sdxl_unet':
+                    n = inputs['image_latent'].shape[0]
+                    return {'outputs': {'latent': np.zeros((n, 4, 128, 128), np.float32)}, 'ort_info': {}}
+                if stage == 'sdxl_vae_decoder':
+                    n = inputs['latent'].shape[0]
+                    return {'outputs': {'image': np.full((n, 1024, 1024, 3), 110, np.uint8)}, 'ort_info': {}}
+                raise AssertionError(stage)
+
+        engine._stage_runner = FakeRunner()
+        calls = {'enc': 0}
+
+        def _fake_encode(prompt_text, reporter):
+            calls['enc'] += 1
+            return engine._load_prompt_embeddings()
+
+        engine._encode_prompt_embeddings = _fake_encode
+        img = np.zeros((1024, 1024, 3), np.uint8)
+        mask = np.zeros((1024, 1024), np.uint8)
+        mask[100:200, 100:200] = 255
+        engine.infer(img, mask, prompt='sunny sky', engine_options={'seed': 11})
+        assert calls['enc'] == 1
+        engine.infer_tiles([img, img], [mask, mask], prompt='sunny sky', engine_options={'seed': 11})
+        assert calls['enc'] == 1, "il prompt gia' codificato deve essere riusato da infer_tiles"
+        engine.infer(img, mask, prompt='cloudy sky', engine_options={'seed': 11})
+        assert calls['enc'] == 2, "un prompt diverso deve ricalcolare i text encoder"
+        print("[OK] SdxlInpaintingEngine: cache prompt riusata tra infer e infer_tiles")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1421,7 +1546,7 @@ def test_tone_mapper_forward_mask_excludes_dark_object():
 
 
 def test_adaptive_upscaler_t27_thresholds():
-    """T28 validato: fino a 1024 nessun upscaler, 1025..4096 x2plus, oltre 4096 x4plus, poi Lanczos esatto."""
+    """Soglie: <=1024 nessun upscaler, 1025..2048 x2plus, >2048 x4plus (Lanczos in riduzione), poi Lanczos esatto."""
     from image_pipeline.upscaler import BaseUpscaler, AdaptiveUpscaler
 
     class StubUp(BaseUpscaler):
@@ -1434,17 +1559,6 @@ def test_adaptive_upscaler_t27_thresholds():
             self.calls += 1
             return np.repeat(np.repeat(img_u8, self.scale, axis=0), self.scale, axis=1).astype(np.uint8)
 
-    class FakeReporter:
-        def __init__(self):
-            self.updates = []
-            self.timings = {}
-
-        def update(self, **fields):
-            self.updates.append(fields)
-
-        def record_timing(self, key, seconds):
-            self.timings[key] = seconds
-
     rng = np.random.default_rng(3)
     img = rng.integers(0, 256, (100, 100, 3), dtype=np.uint8)
 
@@ -1454,16 +1568,21 @@ def test_adaptive_upscaler_t27_thresholds():
     assert out.shape == (1024, 1024, 3)
 
     out = AdaptiveUpscaler(upscaler_2x=up2, upscaler_4x=up4).resize_to_target(img, (1600, 1600))
-    assert up2.calls >= 1 and up4.calls == 0, "1025..4096 deve usare x2plus"
+    assert up2.calls >= 1 and up4.calls == 0, "1025..2048 deve usare x2plus"
     assert out.shape == (1600, 1600, 3)
 
+    out = AdaptiveUpscaler(upscaler_2x=up2, upscaler_4x=up4).resize_to_target(img, (2048, 2048))
+    assert up2.calls >= 2 and up4.calls == 0, "fino a 2048 deve usare x2plus"
+    assert out.shape == (2048, 2048, 3)
+
     out = AdaptiveUpscaler(upscaler_2x=up2, upscaler_4x=up4).resize_to_target(img, (4096, 4096))
-    assert up2.calls >= 2 and up4.calls == 0, "T28: fino a 4096 deve usare x2plus (non x4plus)"
+    assert up4.calls >= 1, "oltre 2048 deve usare x4plus (Lanczos in riduzione, non 2x stirato)"
     assert out.shape == (4096, 4096, 3)
 
-    out = AdaptiveUpscaler(upscaler_2x=up2, upscaler_4x=up4).resize_to_target(img, (4608, 4608))
-    assert up4.calls >= 1, "oltre 4096 deve usare x4plus"
-    assert out.shape == (4608, 4608, 3)
+    prev4 = up4.calls
+    out = AdaptiveUpscaler(upscaler_2x=up2, upscaler_4x=up4).resize_to_target(img, (3000, 3000))
+    assert up4.calls > prev4, "oltre 2048 usa x4plus poi Lanczos in riduzione al target"
+    assert out.shape == (3000, 3000, 3)
 
     # Fallback incrociato quando manca il modello preferito + Lanczos esatto al target.
     only4 = StubUp(4)
@@ -1473,8 +1592,285 @@ def test_adaptive_upscaler_t27_thresholds():
     assert only4.calls >= 1 and out.shape == (1980, 1980, 3)
     only2 = StubUp(2)
     out = AdaptiveUpscaler(upscaler_2x=only2, upscaler_4x=None).resize_to_target(img, (4608, 4608))
-    assert only2.calls >= 1 and out.shape == (4608, 4608, 3), "oltre 4096 senza x4 fa fallback a x2plus"
-    print("[OK] AdaptiveUpscaler: soglie T28 1024 / 4096 / >4096 + Lanczos esatto")
+    assert only2.calls >= 1 and out.shape == (4608, 4608, 3), "oltre 2048 senza x4 fa fallback a x2plus"
+    print("[OK] AdaptiveUpscaler: soglie 1024 / 2048 / >2048 + Lanczos esatto")
+
+
+def test_adaptive_max_tangent_size_12k_16k():
+    """Tetto max_tangent_size: default 4096 per tutte le risoluzioni, override esplicito rispettato."""
+    from image_pipeline.orchestrator import ImageAIOrchestrator
+
+    for height in (2048, 4096, 6144, 8192, 12288, 16384):
+        assert ImageAIOrchestrator._adaptive_max_tangent_size({}, height) == 4096
+    assert ImageAIOrchestrator._adaptive_max_tangent_size({'max_tangent_size': 3072}, 8192) == 3072
+    assert ImageAIOrchestrator._adaptive_max_tangent_size({'max_tangent_size': 8192}, 16384) == 8192
+    print("[OK] max_tangent_size: default 4096 a ogni risoluzione (override esplicito rispettato)")
+
+
+def test_hd_detail_tile_refinement_grid_and_mask_only():
+    """Rifinitura HD: griglia compatta 1024+overlap 192, default 20 step / strength 0.28, solo write_mask."""
+    from image_pipeline.hd_detail import (OVERLAP, HD_FEATHER_COVER_MAX, compact_tile_starts,
+                                          compact_tile_grid, active_tile_boxes,
+                                          refine_tiles_with_engine)
+
+    assert OVERLAP == 192 and HD_FEATHER_COVER_MAX == 96
+    assert compact_tile_starts(1024, 0, 1024) == [0]
+    assert compact_tile_starts(2048, 0, 2048) == [0, 512, 1024]
+    # bbox piccolo: un solo tassello centrato sul bbox e clampato dentro l'immagine
+    assert compact_tile_starts(4096, 2000, 2100, tile=1024, overlap=192) == [1538]
+    assert compact_tile_starts(4096, 0, 100, tile=1024, overlap=192) == [0]
+    assert compact_tile_starts(4096, 4000, 4096, tile=1024, overlap=192) == [3072]
+
+    rng = np.random.default_rng(5)
+    h, w = 150, 130
+    src = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    out = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=bool)
+    mask[50:80, 40:90] = True
+    grid = compact_tile_grid(mask, tile=64, overlap=16)
+    assert len(grid) == 1, "griglia compatta: un solo tassello centrato sul bbox"
+    y0, y1, x0, x1 = grid[0]
+    assert (y1 - y0, x1 - x0) == (64, 64)
+    assert (y0, x0) == (33, 33)
+    boxes = active_tile_boxes(mask, tile=64, overlap=16)
+    assert boxes == grid
+
+    class TileEngine:
+        def __init__(self):
+            self.calls = []
+
+        def infer_tiles(self, tiles, masks, prompt='', engine_options=None, reporter=None):
+            self.calls.append({
+                'tiles': np.stack(tiles), 'masks': np.stack(masks), 'prompt': prompt,
+                'opts': dict(engine_options or {}),
+            })
+            return [np.full((t.shape[0], t.shape[1], 3), 180, np.uint8) for t in tiles]
+
+    eng = TileEngine()
+    result, stats = refine_tiles_with_engine(
+        out, src, mask, eng, prompt='detail p', guidance=5.5, seed=77, tile=64, overlap=16)
+    assert stats['tiles_active'] == len(boxes) and stats['tiles_total'] == len(grid)
+    assert len(eng.calls) == 1
+    call = eng.calls[0]
+    assert call['tiles'].shape[1:] == (64, 64, 3) and call['masks'].shape[1:] == (64, 64)
+    assert call['prompt'] == 'detail p'
+    assert call['opts'] == {'steps': 20, 'strength': 0.28, 'seed': 77, 'guidance': 5.5}
+    sub_mask = mask[y0:y1, x0:x1]
+    tile_in = call['tiles'][0][:y1 - y0, :x1 - x0]
+    assert np.array_equal(tile_in[~sub_mask], src[y0:y1, x0:x1][~sub_mask]), \
+        "fuori maschera il tassello deve vedere la sorgente nitida"
+    assert np.array_equal(tile_in[sub_mask], out[y0:y1, x0:x1][sub_mask])
+    assert set(np.unique(call['masks'][0])) <= {0, 255}
+    assert np.array_equal(result[~mask], out[~mask]), "fuori maschera l'output resta intatto"
+    assert bool(np.all(result[mask] == 180)), "dentro maschera ricomposizione pesata dei tasselli"
+    print("[OK] hd_detail: griglia compatta (overlap 192), default 20 step / strength 0.28, solo write_mask")
+
+
+def test_hd_detail_feather_continuity_and_extra_infer_mask():
+    """hd_detail: write_mask copre il feather (<=96), extra_infer_mask maschera i tasselli senza tasselli extra."""
+    from image_pipeline.hd_detail import refine_tiles_with_engine, active_tile_boxes
+    from image_pipeline.mask_ops import distance_transform_outward
+
+    class TileEngine:
+        def __init__(self):
+            self.calls = []
+
+        def infer_tiles(self, tiles, masks, prompt='', engine_options=None, reporter=None):
+            self.calls.append({'masks': [np.asarray(m).copy() for m in masks]})
+            return [np.full((t.shape[0], t.shape[1], 3), 180, np.uint8) for t in tiles]
+
+    h = w = 512
+    mask = np.zeros((h, w), dtype=bool)
+    mask[150:190, 150:190] = True
+    out = np.full((h, w, 3), 40, np.uint8)
+    src = np.full((h, w, 3), 90, np.uint8)
+
+    # feather 0: write_mask == mask (binaria), nessuna modifica fuori mask.
+    eng0 = TileEngine()
+    res0, st0 = refine_tiles_with_engine(out, src, mask, eng0, tile=512, overlap=64, feather_px=0)
+    assert st0['tiles_active'] == 1 and st0['tiles_total'] == 1
+    assert np.array_equal(res0[~mask], out[~mask])
+    assert bool(np.all(res0[mask] == 180))
+    mask0 = eng0.calls[0]['masks'][0]
+    assert int(mask0[100, 100]) == 0 and int(mask0[170, 170]) == 255
+
+    # feather 48 (<= 96): copertura esterna continua fino a 48 px, nulla oltre write_mask.
+    eng48 = TileEngine()
+    res48, st48 = refine_tiles_with_engine(out, src, mask, eng48, tile=512, overlap=64, feather_px=48)
+    dist48 = distance_transform_outward(mask)
+    write48 = dist48 <= 48.0
+    assert st48['tiles_active'] == len(active_tile_boxes(write48, tile=512, overlap=64))
+    assert int(res48[200, 170, 0]) == 180, "la fascia di feather deve essere rifinita in modo continuo"
+    assert int(res48[250, 170, 0]) == 40, "oltre write_mask l'output resta intatto"
+    mask48 = eng48.calls[0]['masks'][0]
+    assert int(mask48[200, 170]) == 255, "la maschera SDXL copre il feather fino a 48 px"
+    assert int(mask48[250, 170]) == 0
+
+    # feather 150 (> 96): cover = 96, rampa verso src tra 0.65*96 e 96, src oltre 96.
+    eng150 = TileEngine()
+    res150, _ = refine_tiles_with_engine(out, src, mask, eng150, tile=512, overlap=64, feather_px=150)
+    assert int(res150[200, 170, 0]) == 180, "dentro il cover (96 px) rifinitura piena"
+    mid = int(res150[270, 170, 0])
+    assert 90 < mid < 180, f"rampa coseno attesa tra 0.65*96 e 96 px: {mid}"
+    assert int(res150[310, 170, 0]) == 90, "oltre cover_px (96) copia src"
+
+    # extra_infer_mask: entra nella maschera SDXL dei tasselli ma non genera tasselli extra fuori write_mask.
+    extra = np.zeros((h, w), dtype=bool)
+    extra[240:255, 240:255] = True
+    eng_extra = TileEngine()
+    res_e, st_e = refine_tiles_with_engine(out, src, mask, eng_extra, tile=256, overlap=32,
+                                           feather_px=32, extra_infer_mask=extra)
+    write32 = distance_transform_outward(mask) <= 32.0
+    boxes32 = active_tile_boxes(write32, tile=256, overlap=32)
+    assert st_e['tiles_active'] == len(boxes32) == 1 and st_e['tiles_total'] == 1
+    by0, by1, bx0, bx1 = boxes32[0]
+    assert by0 <= 240 and by1 >= 255 and bx0 <= 240 and bx1 >= 255, "il tassello atteso contiene l'extra"
+    assert np.array_equal(res_e[extra], out[extra]), "extra_infer_mask non allarga write_mask"
+    tile_mask = eng_extra.calls[0]['masks'][0]
+    local = tile_mask[240 - by0:255 - by0, 240 - bx0:255 - bx0]
+    assert bool(np.all(local == 255)), "extra_infer_mask deve mascherare i pixel nei tasselli"
+    print("[OK] hd_detail feather: 0 / <=96 / >96 continui, extra_infer_mask senza tasselli extra")
+
+
+def test_finish_hd_detail_activates_above_2048_and_saves_prompt():
+    """finish_local_inpainting: hd_detail sopra 2048 con prompt salvato in state['last_prompt']."""
+    from image_pipeline.orchestrator import ImageAIOrchestrator
+    from image_pipeline.upscaler import AdaptiveUpscaler
+
+    class DetailEngine(StubEngine):
+        def __init__(self):
+            super().__init__(size=(1024, 1024))
+            self.detail_calls = []
+
+        def infer(self, image_u8=None, mask_u8=None, prompt='', **kwargs):
+            self.last_used_seed = int((kwargs.get('engine_options') or {}).get('seed') or 42)
+            return super().infer(image_u8=image_u8, mask_u8=mask_u8, prompt=prompt, **kwargs)
+
+        def infer_tiles(self, tiles, masks, prompt='', engine_options=None, reporter=None):
+            self.detail_calls.append({
+                'shapes': [t.shape for t in tiles], 'mask_shapes': [m.shape for m in masks],
+                'prompt': prompt, 'opts': dict(engine_options or {}),
+            })
+            return [np.full((t.shape[0], t.shape[1], 3), 120, np.uint8) for t in tiles]
+
+    class FakeReporter:
+        def __init__(self):
+            self.updates = []
+
+        def update(self, **fields):
+            self.updates.append(fields)
+
+        def record_timing(self, key, seconds):
+            pass
+
+    img = np.full((2100, 2100, 3), 90, np.uint8)
+    mask = np.zeros((2100, 2100), dtype=np.uint8)
+    mask[100:2000, 100:2000] = 255
+    eng = DetailEngine()
+    orch = ImageAIOrchestrator(eng, AdaptiveUpscaler())
+    state = orch.prepare_local_inpainting(img, mask, engine_options={'guidance': 5.7})
+    orch.infer_local_inpainting(state, prompt='sharp details', engine_options={'seed': 65})
+    assert state.get('last_prompt') == 'sharp details'
+    reporter = FakeReporter()
+    out = orch.finish_local_inpainting(
+        state, feather_px=0, reporter=reporter,
+        engine_options={'skip_upscaler': True, 'edge_color_blend': False, 'grain_match': False})
+    assert out.shape == (2100, 2100, 4)
+    assert len(eng.detail_calls) == 1, "hd_detail deve attivarsi oltre 2048 px"
+    call = eng.detail_calls[0]
+    assert call['prompt'] == 'sharp details'
+    assert all(s == (1024, 1024, 3) for s in call['shapes'])
+    assert all(s == (1024, 1024) for s in call['mask_shapes'])
+    assert call['opts']['strength'] == 0.28 and call['opts']['steps'] == 20
+    assert call['opts']['guidance'] == 5.7 and call['opts']['seed'] != 65
+    assert any(u.get('label') == 'Refining HD details...' for u in reporter.updates)
+
+    # Sotto soglia (target <= 2048): hd_detail NON parte.
+    eng.detail_calls.clear()
+    small_img = np.full((1024, 1024, 3), 90, np.uint8)
+    small_mask = np.zeros((1024, 1024), dtype=np.uint8)
+    small_mask[400:600, 400:600] = 255
+    state2 = orch.prepare_local_inpainting(small_img, small_mask)
+    orch.infer_local_inpainting(state2, prompt='p', engine_options={'seed': 65})
+    orch.finish_local_inpainting(state2, feather_px=0,
+                                 engine_options={'skip_upscaler': True, 'edge_color_blend': False,
+                                                 'grain_match': False})
+    assert not eng.detail_calls, "hd_detail non deve attivarsi fino a 2048 px"
+    print("[OK] hd_detail: attivo solo oltre 2048 px, prompt riusato, tasselli forzati 1024x1024")
+
+
+def test_grain_match_feather_exclusion_and_binary_isolation():
+    """grain_match: feather esterno pesato, exclude_mask fuori dalla corona, binario con feather 0."""
+    from image_pipeline.hd_detail import match_grain
+    from image_pipeline.mask_ops import build_outward_alpha
+
+    rng = np.random.default_rng(11)
+    h = w = 128
+    mask = np.zeros((h, w), dtype=bool)
+    mask[40:90, 40:90] = True
+    out = np.full((h, w, 3), 128, np.uint8)
+    src = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+
+    res_f0, _ = match_grain(out, src, mask, seed=123, max_levels=8.0, feather_px=0)
+    res_def, _ = match_grain(out, src, mask, seed=123, max_levels=8.0)
+    assert np.array_equal(res_f0, res_def), "feather_px=0 deve restare binario identico al default"
+    assert np.array_equal(res_f0[~mask], out[~mask]), "feather 0: nessun pixel fuori mask"
+    assert not np.array_equal(res_f0[mask], out[mask])
+
+    res_f12, _ = match_grain(out, src, mask, seed=123, max_levels=8.0, feather_px=12)
+    alpha12 = build_outward_alpha(mask.astype(np.uint8) * 255, 12)
+    outside_alpha = alpha12 <= 0.0
+    assert np.array_equal(res_f12[outside_alpha], out[outside_alpha]), "oltre feather_px l'output resta intatto"
+    ring = (alpha12 > 0.0) & (~mask) & (alpha12 < 1.0)
+    assert bool(ring.any()) and bool(np.any(res_f12[ring] != out[ring])), "la sfumatura esterna deve ricevere grana"
+    active = alpha12 > 0.0
+    delta = res_f12[active].astype(np.int16) - out[active].astype(np.int16)
+    assert int(np.abs(delta).max()) <= 8, "clamp massimo 8 livelli anche lungo la sfumatura"
+
+    # exclude_mask: l'oggetto rumoroso adiacente non deve entrare nella stima std_out della corona.
+    rng2 = np.random.default_rng(13)
+    noisy_src = np.full((h, w, 3), 128, np.uint8)
+    noisy_src[42:88, 102:118] = rng2.integers(0, 256, (46, 16, 3), dtype=np.uint8)
+    exclude = np.zeros((h, w), dtype=bool)
+    exclude[40:90, 100:120] = True
+    res_no_excl, st_no_excl = match_grain(out, noisy_src, mask, seed=7, feather_px=0)
+    res_excl, st_excl = match_grain(out, noisy_src, mask, seed=7, feather_px=0, exclude_mask=exclude)
+    assert st_no_excl['std_out'] > st_excl['std_out'] + 1e-3, \
+        "exclude_mask deve escludere l'oggetto rumoroso dalla stima della corona"
+    assert st_no_excl['applied_std'] > 0.0 and st_excl['applied_std'] == 0.0
+    assert np.array_equal(res_excl, out), "senza grana esterna (tutta esclusa) nessuna modifica"
+    print("[OK] grain_match: feather esterno pesato, exclude_mask attivo, binario con feather_px=0")
+
+
+def test_grain_match_clamp_determinism_and_mask_isolation():
+    """grain_match: rumore monocromatico passa-alto deterministico, clamp <= 8 livelli, fuori intatto."""
+    from image_pipeline.hd_detail import match_grain
+
+    rng = np.random.default_rng(9)
+    h = w = 128
+    src = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=bool)
+    mask[40:90, 40:90] = True
+    out = np.full((h, w, 3), 128, np.uint8)
+
+    res1, stats1 = match_grain(out, src, mask, seed=123, max_levels=8.0)
+    res2, _ = match_grain(out, src, mask, seed=123, max_levels=8.0)
+    assert np.array_equal(res1, res2), "deterministico a parita' di seed"
+    assert np.array_equal(res1[~mask], out[~mask]), "fuori maschera intatto"
+    assert np.array_equal(res1[mask, 0], res1[mask, 1]) and np.array_equal(res1[mask, 0], res1[mask, 2]), \
+        "rumore monocromatico (stesso delta sui 3 canali)"
+    assert stats1['std_out'] > stats1['std_in'] and stats1['applied_std'] > 0
+    delta = res1[mask].astype(np.int16) - out[mask].astype(np.int16)
+    assert int(np.abs(delta).max()) <= 8, "clamp prudente massimo 8 livelli sRGB"
+    assert not np.array_equal(res1[mask], out[mask]), "grana aggiunta dove interno liscio"
+
+    # Output con grana interna gia' superiore alla sorgente esterna: nessuna modifica.
+    smooth_src = np.full((h, w, 3), 128, np.uint8)
+    noisy = np.full((h, w, 3), 128, np.uint8)
+    noisy[mask] = rng.integers(100, 156, (int(mask.sum()), 3), dtype=np.uint8)
+    res3, stats3 = match_grain(noisy, smooth_src, mask, seed=123)
+    assert stats3['applied_std'] == 0.0 and np.array_equal(res3, noisy)
+    print("[OK] grain_match: deterministico, monocromatico, clamp<=8, fuori maschera intatto")
 
 
 def test_finish_respects_engine_options():
@@ -1544,8 +1940,8 @@ def test_finish_feather_px_real_transition():
         f"feather 0 deve restare binario: {out0[row, 318:322, 3]}"
     assert int(out0[row, 320, 0]) == 80, "outside forzato alla sorgente"
 
-    # feather 12: interno opaco (alpha=255) e rampa coseno solo verso l'esterno; il RGB
-    # fuori maschera e' sempre la sorgente (force_outside_src su tutto ~mask_bool, T27).
+    # feather 12: interno opaco (alpha=255) e rampa coseno solo verso l'esterno; nella
+    # corona il RGB e' l'output del modello (l'alpha sfuma), oltre feather_px e' sorgente.
     a_in = int(out12[row, 319, 3])
     a_out1 = int(out12[row, 320, 3])
     assert a_in == 255, f"bordo interno feather atteso opaco: {a_in}"
@@ -1553,7 +1949,7 @@ def test_finish_feather_px_real_transition():
     assert int(out12[row, 325, 3]) < a_out1, "alpha deve decrescere verso l'esterno"
     assert int(out12[row, 332, 3]) == 0, f"alpha atteso 0 a feather_px: {out12[row, 332, 3]}"
     assert int(out12[row, 319, 0]) == 200, "dentro la maschera resta l'output del modello"
-    assert int(out12[row, 320, 0]) == 80, "fuori maschera il RGB e' forzato alla sorgente"
+    assert int(out12[row, 320, 0]) == 200, "nella corona di feather il RGB resta l'output del modello"
     assert int(out12[row, 340, 0]) == 80, "oltre feather_px la sorgente viene forzata"
     assert not np.array_equal(out0, out12), "feather 12 deve differire visibilmente da feather 0"
     print(f"[OK] finish feather: 0 netto (255/0) vs 12 rampa (in={a_in}, out1={a_out1}, 0 a 12px)")
@@ -1606,8 +2002,7 @@ def test_sdxl_tokenizer_clip_bpe():
 
 
 def test_edge_band_t28_band_only_no_interior():
-    """Edge band T27 fedele: low_out non mascherato, banda <=24 px, clamp 8, decay coseno sul raggio,
-    nessuna compensazione del centro interno."""
+    """Edge band: correzione armonica continua su tutta la maschera, clamp 32, nessuna modifica fuori mask."""
     from image_pipeline.edge_band import apply_edge_band
 
     h = w = 200
@@ -1620,17 +2015,15 @@ def test_edge_band_t28_band_only_no_interior():
     corr, stats = apply_edge_band(out, src, mask, radius=32)
     assert corr.shape == out.shape and corr.dtype == np.uint8
     assert np.array_equal(corr[~mask], out[~mask]), "fuori maschera non deve essere modificato"
-    assert stats['clamp'] == 8.0 and stats['luma_tol'] == 12.0 and stats['tint_tol'] == 8.0
+    assert stats['clamp'] == 32.0 and stats['luma_tol'] == 45.0 and stats['tint_tol'] == 25.0
     assert 'interior_floor_weight' not in stats and 'interior_compensation_strength' not in stats
     assert 'gate_frac_boundary' in stats
 
-    # Bordo perimetrale corretto verso l'esterno, offset mai oltre il clamp T27 (+-8 livelli).
     d1 = int(corr[40, 100, 0])
     assert d1 > 50, f"banda perimetrale non corretta: {d1}"
-    assert int(np.max(np.abs(corr[mask].astype(int) - out[mask].astype(int)))) <= 8, \
-        "offset oltre il clamp T27 di 8 livelli"
-    # Centro oltre il raggio: nessuna correzione (niente compensazione interna).
-    assert int(corr[100, 100, 0]) == 50, f"oltre radius il centro deve restare invariato: {corr[100,100]}"
+    assert int(corr[100, 100, 0]) > 50, "l'errore e' interpolato in modo continuo su tutta la maschera"
+    assert int(np.max(np.abs(corr[mask].astype(int) - out[mask].astype(int)))) <= 32, \
+        "offset oltre il clamp di 32 livelli"
 
     # Sfondo incoerente (rosso fuori, blu dentro): gate ~0, nulla cambia.
     src_m = np.zeros((h, w, 3), dtype=np.uint8)
@@ -1639,7 +2032,26 @@ def test_edge_band_t28_band_only_no_interior():
     out_m[mask] = (40, 40, 180)
     corr_m, _ = apply_edge_band(out_m, src_m, mask, radius=32)
     assert np.array_equal(corr_m, out_m), "sfondo incoerente: nessuna alterazione attesa"
-    print(f"[OK] edge_band T27: bordo corretto (d1={d1}), clamp<=8, centro invariato, misto invariato")
+    print(f"[OK] edge_band: bordo corretto (d1={d1}), continuita' interna, clamp<=32, sfondo incoerente invariato")
+
+
+def test_edge_band_never_touches_outside_mask():
+    """edge_band: l'offset non esce mai dalla maschera (zero aloni luminosi esterni in HDR)."""
+    from image_pipeline.edge_band import apply_edge_band
+
+    h = w = 256
+    src = np.full((h, w, 3), (60, 59, 58), np.uint8)
+    mask = np.zeros((h, w), dtype=bool)
+    mask[60:200, 60:200] = True
+    out = np.full((h, w, 3), (30, 30, 30), np.uint8)
+    out[mask] = (50, 50, 50)
+
+    corr, stats = apply_edge_band(out, src, mask, radius=64)
+    assert np.array_equal(corr[~mask], out[~mask]), "nessun pixel fuori mask puo' essere modificato"
+    assert stats['offset_absmax_levels'] > 0.0
+    assert int(corr[60, 120, 0]) > 50
+    assert int(np.max(np.abs(corr[mask].astype(int) - out[mask].astype(int)))) <= 32
+    print("[OK] edge_band: zero modifiche fuori dalla maschera (nessun alone esterno)")
 
 
 def test_merge_nearby_components_islands_and_wrap():
@@ -1684,6 +2096,29 @@ def test_merge_nearby_components_islands_and_wrap():
     assert len(merged_w) == 1, "con wrap_x i blob a cavallo 0/360 devono fondersi"
     assert len(merged_w[0]['runs']) == len(comps_w[0]['runs']) + len(comps_w[1]['runs'])
     print("[OK] merge_nearby_components: isole vicine/angolo assorbite, wrap_x su 0/360, split puro invariato")
+
+
+def test_sliced_tangent_specs_infer_mask_covers_adjacent_slices():
+    """_sliced_tangent_specs: infer_mask copre le fette adiacenti nel padding, crop_mask la sola fetta."""
+    h, w = 512, 1024
+    img = np.full((h, w, 3), 90, np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    u0, u1 = int(0.28 * w), int(0.83 * w)
+    mask[250:262, u0:u1] = 255
+    orch = ImageAIOrchestrator(StubEngine(size=(256, 256)))
+    state = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8)
+    regions = state['regions']
+    assert len(regions) >= 3, f"attese piu' fette, ottenute {len(regions)}"
+    any_extra = False
+    for r in regions:
+        crop = np.asarray(r['crop_mask']) > 127
+        infer = np.asarray(r['infer_crop_mask']) > 127
+        assert crop.shape == infer.shape
+        assert bool(crop.any()), "ogni fetta deve avere la propria crop_mask locale"
+        assert bool(np.all(infer[crop])), "crop_mask deve essere un sottoinsieme di infer_crop_mask"
+        any_extra = any_extra or bool(np.any(infer & ~crop))
+    assert any_extra, "infer_crop_mask deve coprire le fette adiacenti visibili nel padding"
+    print("[OK] sliced tangent specs: infer_crop_mask copre le fette adiacenti, crop_mask resta locale")
 
 
 def test_spherical_tiling_wide_mask_no_cuts_no_steps():
@@ -2038,12 +2473,20 @@ def main():
         test_spherical_tangent_frame_never_cuts_mask,
         test_blend_into_porter_duff_alpha,
         test_adaptive_upscaler_t27_thresholds,
+        test_adaptive_max_tangent_size_12k_16k,
+        test_hd_detail_tile_refinement_grid_and_mask_only,
+        test_hd_detail_feather_continuity_and_extra_infer_mask,
+        test_finish_hd_detail_activates_above_2048_and_saves_prompt,
+        test_grain_match_feather_exclusion_and_binary_isolation,
+        test_grain_match_clamp_determinism_and_mask_isolation,
         test_finish_respects_engine_options,
         test_finish_feather_px_real_transition,
         test_sdxl_scheduler_t27_timesteps,
         test_sdxl_tokenizer_clip_bpe,
         test_edge_band_t28_band_only_no_interior,
+        test_edge_band_never_touches_outside_mask,
         test_merge_nearby_components_islands_and_wrap,
+        test_sliced_tangent_specs_infer_mask_covers_adjacent_slices,
         test_spherical_tiling_wide_mask_no_cuts_no_steps,
         test_spherical_polar_mask_single_frame,
         test_spherical_tiling_shared_exposure_hdr,
@@ -2053,6 +2496,7 @@ def main():
         test_flat_projection_disables_spherical_even_with_wrap_x_true,
         test_return_cropped_flat_projection_border_masks_no_wrap,
         test_sdxl_engine_flow_and_options,
+        test_sdxl_prompt_cache_reused_between_infer_and_infer_tiles,
         test_prepare_infer_mask_matches_user_mask,
         test_ort_large_model_detects_bin_external_data,
         test_tone_mapper_forward_mask_excludes_dark_object,

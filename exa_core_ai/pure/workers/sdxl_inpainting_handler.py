@@ -54,7 +54,7 @@ DEFAULT_GUIDANCE = 5.5
 MIN_GUIDANCE = 1.0
 MAX_GUIDANCE = 10.0
 DEFAULT_STRENGTH = 0.98
-MIN_STRENGTH = 0.50
+MIN_STRENGTH = 0.20
 MAX_STRENGTH = 0.99
 DEFAULT_SEED = 65
 DEFAULT_FEATHER_PX = 12
@@ -236,6 +236,7 @@ class SdxlInpaintingEngine(BaseAIEngine):
         self._stage_runner = StageRunner()
         self._ort_info = None
         self._prompt_cache = None
+        self._encoded_prompt_cache = None
         self._tokenizer_cache = {}
         self.last_used_seed = None
 
@@ -459,6 +460,17 @@ class SdxlInpaintingEngine(BaseAIEngine):
             'neg_pooled': prompt_cache['neg_pooled'],
         }
 
+    def _get_prompt_embeddings(self, prompt_text, reporter):
+        """Embedding del prompt: T27 precalcolati se vuoto, cache dell'ultimo prompt codificato."""
+        if not prompt_text.strip():
+            return self._load_prompt_embeddings()
+        cache = self._encoded_prompt_cache
+        if cache is not None and cache[0] == prompt_text:
+            return cache[1]
+        embeddings = self._encode_prompt_embeddings(prompt_text, reporter)
+        self._encoded_prompt_cache = (prompt_text, embeddings)
+        return embeddings
+
     # ------------------------------------------------------------------ infer
     def infer(self, image_u8=None, mask_u8=None, prompt='', **kwargs):
         """Inpainting T27 1024x1024: VAE enc -> UNet 9ch multi-step CFG -> VAE dec (stadi isolati)."""
@@ -497,10 +509,7 @@ class SdxlInpaintingEngine(BaseAIEngine):
         t0 = time.monotonic()
         self._report(reporter, phase='inference', stage='sdxl_text_emb', label='Preparing prompt embeddings...',
                      step=1, total_steps=TOTAL_STEPS_UI)
-        if prompt_text.strip():
-            embeddings = self._encode_prompt_embeddings(prompt_text, reporter)
-        else:
-            embeddings = self._load_prompt_embeddings()
+        embeddings = self._get_prompt_embeddings(prompt_text, reporter)
         self._record_timing(reporter, 'sdxl_text_emb', time.monotonic() - t0)
 
         # Stadio VAE encoder (processo figlio dedicato): z_img (sorgente) + z_masked (GRAY_FILL 0.5).
@@ -566,3 +575,151 @@ class SdxlInpaintingEngine(BaseAIEngine):
               f'guidance={guidance:.2f} strength={strength:.3f} seed={seed} prompt={prompt_label}',
               file=sys.stderr, flush=True)
         return out_u8
+
+    def infer_tiles(self, tiles_u8, masks_u8=None, prompt='', **kwargs):
+        """Rifinitura a tasselli 1024x1024 con UNA sessione ONNX per stadio (batch 1 per tassello).
+
+        Tutti i tasselli sono forzati a 1024x1024 e processati uno alla volta dentro lo stesso
+        processo figlio di stadio: il picco VRAM resta quello del caso singolo e i pesi vengono
+        caricati una sola volta per tutto il gruppo. Gli embedding del prompt sono calcolati o
+        caricati una sola volta e il seed di ogni tassello deriva deterministicamente da quello
+        del job (seed base + indice tassello).
+
+        Args:
+            tiles_u8: sequenza (lista o array N,H,W,C) di tasselli uint8.
+            masks_u8: sequenza di maschere uint8 N,H,W (None = tassello intero).
+            prompt (str): prompt testuale (riusato per tutti i tasselli).
+            **kwargs: reporter e engine_options (steps, strength, guidance, seed, ...).
+
+        Returns:
+            list[np.ndarray]: tasselli uint8 HxWx3 nell'ordine di ingresso.
+        """
+        from PIL import Image
+
+        reporter = kwargs.get('reporter')
+        resolved = self._resolve_options(prompt, kwargs.get('engine_options'))
+        prompt_text = resolved['prompt']
+        steps = resolved['steps']
+        guidance = resolved['guidance']
+        strength = resolved['strength']
+        seed = resolved['seed']
+
+        if isinstance(tiles_u8, np.ndarray) and tiles_u8.ndim == 4:
+            tile_list = [tiles_u8[i] for i in range(tiles_u8.shape[0])]
+        else:
+            tile_list = list(tiles_u8)
+        if not tile_list:
+            return []
+        if masks_u8 is None:
+            mask_list = [None] * len(tile_list)
+        elif isinstance(masks_u8, np.ndarray) and masks_u8.ndim == 3:
+            mask_list = [masks_u8[i] for i in range(masks_u8.shape[0])]
+        else:
+            mask_list = list(masks_u8)
+        if len(mask_list) != len(tile_list):
+            raise ValueError(f'tiles_u8 ({len(tile_list)}) e masks_u8 ({len(mask_list)}) hanno lunghezze diverse')
+
+        imgs = []
+        masks = []
+        for tile, mask in zip(tile_list, mask_list):
+            img = np.asarray(tile)
+            if img.ndim == 2:
+                img = np.repeat(img[..., None], 3, axis=2)
+            if img.ndim == 3 and img.shape[2] > 3:
+                img = img[..., :3]
+            if img.dtype != np.uint8:
+                img = np.clip(np.rint(img.astype(np.float32)), 0, 255).astype(np.uint8)
+            if (img.shape[1], img.shape[0]) != NATIVE_SIZE:
+                img = np.array(Image.fromarray(img).resize(NATIVE_SIZE, Image.LANCZOS))
+            if mask is None:
+                m = np.full(NATIVE_SIZE[::-1], 255, dtype=np.uint8)
+            else:
+                m = np.asarray(mask)
+                if m.ndim == 3:
+                    m = m[..., 0]
+                if m.dtype != np.uint8:
+                    m = np.clip(np.rint(m.astype(np.float32)), 0, 255).astype(np.uint8)
+                if (m.shape[1], m.shape[0]) != NATIVE_SIZE:
+                    m = np.array(Image.fromarray(m).resize(NATIVE_SIZE, Image.NEAREST))
+            imgs.append(np.ascontiguousarray(img))
+            masks.append(np.ascontiguousarray(m))
+        n = len(imgs)
+        tiles_np = np.ascontiguousarray(np.stack(imgs, axis=0))
+        masks_np = np.ascontiguousarray(np.stack(masks, axis=0))
+
+        t0 = time.monotonic()
+        self._report(reporter, phase='finishing', stage='sdxl_text_emb', label='Preparing prompt embeddings...',
+                     step=1, total_steps=TOTAL_STEPS_UI)
+        embeddings = self._get_prompt_embeddings(prompt_text, reporter)
+        self._record_timing(reporter, 'sdxl_text_emb', time.monotonic() - t0)
+
+        t0 = time.monotonic()
+        self._report(reporter, phase='finishing', stage='sdxl_vae_enc',
+                     label=f'Encoding detail tiles (VAE, {n})...',
+                     step=2, total_steps=TOTAL_STEPS_UI)
+        vae_res = self._stage_runner.run(
+            'sdxl_vae_encoder',
+            inputs={'image': tiles_np, 'mask': masks_np},
+            params={'model_path': self._vae_encoder_path, **self._stage_params(reporter)},
+        )
+        self._apply_stage_ort_info(reporter, vae_res)
+        image_latent = vae_res['outputs']['image_latent']
+        masked_latent = vae_res['outputs']['masked_image_latent']
+        self._record_timing(reporter, 'sdxl_vae_enc', time.monotonic() - t0)
+
+        mask_lats = []
+        for mask in masks:
+            mask_lat_u8 = np.array(Image.fromarray(mask).resize(LATENT_SIZE, Image.BOX))
+            mask_lats.append((mask_lat_u8 > 0).astype(np.float16)[None, :, :])
+        mask_lat = np.ascontiguousarray(np.stack(mask_lats, axis=0))
+        seeds = [((int(seed) + i) % 2147483647) or 1 for i in range(n)]
+
+        t0 = time.monotonic()
+        self._report(reporter, phase='finishing', stage='sdxl_unet',
+                     label=f'Refining HD details ({n} tiles, {steps} steps, CFG {guidance:.1f})...',
+                     step=UNET_STEP_INDEX_UI, total_steps=TOTAL_STEPS_UI)
+        unet_res = self._stage_runner.run(
+            'sdxl_unet',
+            inputs={
+                'image_latent': image_latent.astype(np.float32),
+                'masked_image_latent': masked_latent.astype(np.float32),
+                'mask_lat': mask_lat,
+                'pos_hidden': embeddings['pos_hidden'],
+                'pos_pooled': embeddings['pos_pooled'],
+                'neg_hidden': embeddings['neg_hidden'],
+                'neg_pooled': embeddings['neg_pooled'],
+            },
+            params={'model_path': self._unet_path, 'steps': steps, 'guidance': guidance,
+                    'strength': strength, 'seed': seed, 'seeds': seeds, 'tile_count': n,
+                    'tile_label': 'Refining HD details', 'phase': 'finishing',
+                    **self._stage_params(reporter)},
+        )
+        self._apply_stage_ort_info(reporter, unet_res)
+        final_latent = unet_res['outputs']['latent']
+        self._record_timing(reporter, 'sdxl_unet', time.monotonic() - t0)
+
+        t0 = time.monotonic()
+        self._report(reporter, phase='finishing', stage='sdxl_vae_dec',
+                     label=f'Decoding detail tiles (VAE, {n})...',
+                     step=6, total_steps=TOTAL_STEPS_UI)
+        dec_res = self._stage_runner.run(
+            'sdxl_vae_decoder',
+            inputs={'latent': final_latent.astype(np.float32)},
+            params={'model_path': self._vae_decoder_path, 'batch_tiles': True, 'tile_count': n,
+                    **self._stage_params(reporter)},
+        )
+        self._apply_stage_ort_info(reporter, dec_res)
+        out = dec_res['outputs']['image']
+        self._record_timing(reporter, 'sdxl_vae_dec', time.monotonic() - t0)
+        out_tiles = [out] if out.ndim == 3 else [out[i] for i in range(out.shape[0])]
+        if len(out_tiles) != n:
+            raise RuntimeError(f'Output VAE decoder tasselli inatteso: {len(out_tiles)} invece di {n}')
+        result = []
+        for tile in out_tiles:
+            if tile.ndim != 3 or tile.shape[2] < 3:
+                raise RuntimeError(f'Output VAE decoder inatteso: shape {tile.shape}')
+            result.append(np.ascontiguousarray(tile[..., :3].astype(np.uint8)))
+        prompt_label = '<default T27>' if not prompt_text.strip() else repr(prompt_text[:120])
+        print(f'[SDXL] detail tiles={n} steps={steps} guidance={guidance:.2f} strength={strength:.3f} '
+              f'seed={seed} prompt={prompt_label}', file=sys.stderr, flush=True)
+        return result

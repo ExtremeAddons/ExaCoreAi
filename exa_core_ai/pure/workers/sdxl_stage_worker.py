@@ -257,14 +257,8 @@ def _extract_encoder_mean(outputs, output_metas):
     return np.ascontiguousarray(np.asarray(outputs[idx], dtype=np.float32))
 
 
-def run_vae_encoder(request):
-    """Stadio: VAE encoder fp16 su immagine 1024 (z_img) e su immagine GRAY_FILL 0.5 (z_masked)."""
-    params = request.get('params') or {}
-    model_path = params['model_path']
-    image_u8 = np.load(request['inputs']['image'])
-    mask_u8 = np.load(request['inputs']['mask'])
-    if mask_u8.ndim == 3:
-        mask_u8 = mask_u8[..., 0]
+def _vae_encode_tile(session, model_path, image_u8, mask_u8, info_out):
+    """VAE encoder su un singolo tassello (z_img + z_masked GRAY_FILL 0.5); ritorna latenti e sessione."""
     img_f = image_u8[..., :3].astype(np.float32) / 255.0
     mask_bool = np.asarray(mask_u8) > 127
     masked_f = img_f.copy()
@@ -274,20 +268,51 @@ def run_vae_encoder(request):
     image_nchw = _nchw_normalized(img_f)
     masked_nchw = _nchw_normalized(masked_f)
 
+    inp = session.get_inputs()[0]
+    outs_image, session = _run_session(model_path, session,
+                                       {inp.name: _cast_input(image_nchw, inp)}, info_out)
+    image_latent = _extract_encoder_mean(outs_image, session.get_outputs())
+    inp = session.get_inputs()[0]
+    outs_masked, session = _run_session(model_path, session,
+                                        {inp.name: _cast_input(masked_nchw, inp)}, info_out)
+    masked_latent = _extract_encoder_mean(outs_masked, session.get_outputs())
+    return image_latent, masked_latent, session
+
+
+def run_vae_encoder(request):
+    """Stadio: VAE encoder fp16 su immagine 1024 (z_img) e su immagine GRAY_FILL 0.5 (z_masked).
+
+    Con input immagine (N,H,W,3) e maschera (N,H,W) esegue i tasselli uno alla volta sulla
+    stessa sessione ONNX (batch 1) e restituisce i latenti impilati (N,4,128,128).
+    """
+    params = request.get('params') or {}
+    model_path = params['model_path']
+    image_u8 = np.load(request['inputs']['image'])
+    mask_u8 = np.load(request['inputs']['mask'])
+    if mask_u8.ndim == 4:
+        mask_u8 = mask_u8[..., 0]
+    elif mask_u8.ndim == 3 and image_u8.ndim == 3:
+        mask_u8 = mask_u8[..., 0]
+    batched = image_u8.ndim == 4
     info_out = {}
     session = _create_session(model_path, info_out, provider=_stage_provider(params))
     reporter = _make_progress_reporter(params)
     _publish_ort_info(info_out, params, reporter)
     try:
-        inp = session.get_inputs()[0]
-        outs_image, session = _run_session(model_path, session,
-                                           {inp.name: _cast_input(image_nchw, inp)}, info_out)
-        image_latent = _extract_encoder_mean(outs_image, session.get_outputs())
-        inp = session.get_inputs()[0]
-        outs_masked, session = _run_session(model_path, session,
-                                            {inp.name: _cast_input(masked_nchw, inp)}, info_out)
-        masked_latent = _extract_encoder_mean(outs_masked, session.get_outputs())
-        return ({'image_latent': image_latent, 'masked_image_latent': masked_latent}, info_out)
+        if not batched:
+            image_latent, masked_latent, session = _vae_encode_tile(
+                session, model_path, image_u8, mask_u8, info_out)
+            return ({'image_latent': image_latent, 'masked_image_latent': masked_latent}, info_out)
+        image_latents = []
+        masked_latents = []
+        for idx in range(image_u8.shape[0]):
+            tile_mask = mask_u8[idx] if mask_u8.ndim == 3 else mask_u8
+            image_latent, masked_latent, session = _vae_encode_tile(
+                session, model_path, image_u8[idx], tile_mask, info_out)
+            image_latents.append(image_latent)
+            masked_latents.append(masked_latent)
+        return ({'image_latent': np.ascontiguousarray(np.concatenate(image_latents, axis=0)),
+                 'masked_image_latent': np.ascontiguousarray(np.concatenate(masked_latents, axis=0))}, info_out)
     finally:
         del session
         gc.collect()
@@ -324,7 +349,12 @@ def _unet_input_map(session):
 
 
 def run_sdxl_unet(request):
-    """Stadio: loop denoise CFG reale (2 chiamate batch 1 per step) DPM++ 2M Karras T27."""
+    """Stadio: loop denoise CFG reale (2 chiamate batch 1 per step) DPM++ 2M Karras T27.
+
+    Accetta piu' tasselli impilati (N,4,128,128 / N,1,128,128): li elabora uno alla volta
+    sulla stessa sessione ONNX (batch 1, stesso picco VRAM del caso singolo) con seed
+    per-tassello (`seeds`) ed embedding del prompt condivisi.
+    """
     params = request.get('params') or {}
     model_path = params['model_path']
     steps = int(params.get('steps', 20))
@@ -341,14 +371,21 @@ def run_sdxl_unet(request):
     neg_hidden = np.load(inputs['neg_hidden']).astype(np.float16)
     neg_pooled = np.load(inputs['neg_pooled']).astype(np.float16)
 
+    tile_count = int(params.get('tile_count') or image_latent.shape[0] or 1)
+    tile_count = max(1, tile_count)
+    raw_seeds = params.get('seeds')
+    if isinstance(raw_seeds, (list, tuple)) and len(raw_seeds) >= tile_count:
+        tile_seeds = [int(s) for s in raw_seeds[:tile_count]]
+    else:
+        tile_seeds = [int(seed)] * tile_count
+    tile_label = str(params.get('tile_label') or 'Running SDXL UNet')
+    has_tile_label = bool(params.get('tile_label'))
+    phase = str(params.get('phase') or ('inference' if tile_count == 1 else 'finishing'))
+
     scheduler = DPMpp2MKarrasScheduler()
     plan = scheduler.make_plan(steps, strength)
     sigmas = plan['sigmas']
     timesteps = plan['timesteps']
-    solver = DPMSolverState(sigmas, lower_order_final=True)
-    rng = np.random.default_rng(max(int(seed), 0))
-    noise = rng.standard_normal(image_latent.shape).astype(np.float16)
-    latents = scheduler.add_noise(image_latent, noise, plan['start_sigma'])
 
     time_ids = np.array([[1024, 1024, 0, 0, 1024, 1024]], dtype=np.float16)
 
@@ -370,70 +407,111 @@ def run_sdxl_unet(request):
         embeds_inp = input_by_name[in_map['text_embeds']]
         time_ids_inp = input_by_name[in_map['time_ids']]
 
-        for i, t_val in enumerate(timesteps):
-            sample9 = np.concatenate([latents, mask_lat, masked_latent], axis=1)
-            feed_base = {
-                sample_inp.name: _cast_input(sample9, sample_inp),
-                timestep_inp.name: _cast_input(np.array([int(t_val)], dtype=np.int64), timestep_inp),
-                time_ids_inp.name: _cast_input(time_ids, time_ids_inp),
-            }
-            feeds_u = dict(feed_base)
-            feeds_u[hidden_inp.name] = _cast_input(neg_hidden, hidden_inp)
-            feeds_u[embeds_inp.name] = _cast_input(neg_pooled, embeds_inp)
-            outs_u, session = _run_session(model_path, session, feeds_u, info_out)
-            eps_uncond = _extract_unet_eps(outs_u)
+        tile_results = []
+        for tile_idx in range(tile_count):
+            tile_latent = image_latent[tile_idx:tile_idx + 1]
+            tile_masked = masked_latent[tile_idx:tile_idx + 1]
+            tile_mask = mask_lat[tile_idx:tile_idx + 1]
+            solver = DPMSolverState(sigmas, lower_order_final=True)
+            rng = np.random.default_rng(max(int(tile_seeds[tile_idx]), 0))
+            noise = rng.standard_normal(tile_latent.shape).astype(np.float16)
+            latents = scheduler.add_noise(tile_latent, noise, plan['start_sigma'])
 
-            feeds_c = dict(feed_base)
-            feeds_c[hidden_inp.name] = _cast_input(pos_hidden, hidden_inp)
-            feeds_c[embeds_inp.name] = _cast_input(pos_pooled, embeds_inp)
-            outs_c, session = _run_session(model_path, session, feeds_c, info_out)
-            eps_cond = _extract_unet_eps(outs_c)
+            for i, t_val in enumerate(timesteps):
+                sample9 = np.concatenate([latents, tile_mask, tile_masked], axis=1)
+                feed_base = {
+                    sample_inp.name: _cast_input(sample9, sample_inp),
+                    timestep_inp.name: _cast_input(np.array([int(t_val)], dtype=np.int64), timestep_inp),
+                    time_ids_inp.name: _cast_input(time_ids, time_ids_inp),
+                }
+                feeds_u = dict(feed_base)
+                feeds_u[hidden_inp.name] = _cast_input(neg_hidden, hidden_inp)
+                feeds_u[embeds_inp.name] = _cast_input(neg_pooled, embeds_inp)
+                outs_u, session = _run_session(model_path, session, feeds_u, info_out)
+                eps_uncond = _extract_unet_eps(outs_u)
 
-            eps = (eps_uncond + guidance_h * (eps_cond - eps_uncond)).astype(np.float16)
-            latents = solver.step(latents, eps, step_index=i).astype(np.float16)
+                feeds_c = dict(feed_base)
+                feeds_c[hidden_inp.name] = _cast_input(pos_hidden, hidden_inp)
+                feeds_c[embeds_inp.name] = _cast_input(pos_pooled, embeds_inp)
+                outs_c, session = _run_session(model_path, session, feeds_c, info_out)
+                eps_cond = _extract_unet_eps(outs_c)
 
-            done_slot = max(0, unet_step_index) + (i + 1) / float(n_steps)
-            pct = min(95, round(100.0 * done_slot / max(1, total_steps)))
-            _reporter_update(
-                reporter,
-                phase='inference', stage='unet_run',
-                label=f'Running SDXL UNet step {i + 1}/{n_steps}...',
-                step=unet_step_index, total_steps=total_steps, percent=pct,
-            )
+                eps = (eps_uncond + guidance_h * (eps_cond - eps_uncond)).astype(np.float16)
+                latents = solver.step(latents, eps, step_index=i).astype(np.float16)
+
+                if tile_count > 1:
+                    done_slot = max(0, unet_step_index) + (
+                        (tile_idx + (i + 1) / float(n_steps)) / float(tile_count))
+                    label = f'{tile_label} (tile {tile_idx + 1}/{tile_count}) step {i + 1}/{n_steps}...'
+                else:
+                    done_slot = max(0, unet_step_index) + (i + 1) / float(n_steps)
+                    if has_tile_label:
+                        label = f'{tile_label} step {i + 1}/{n_steps}...'
+                    else:
+                        label = f'Running SDXL UNet step {i + 1}/{n_steps}...'
+                pct = min(95, round(100.0 * done_slot / max(1, total_steps)))
+                _reporter_update(
+                    reporter,
+                    phase=phase, stage='unet_run',
+                    label=label,
+                    step=unet_step_index, total_steps=total_steps, percent=pct,
+                )
+            tile_results.append(np.ascontiguousarray(latents.astype(np.float32)))
+        latent_out = np.ascontiguousarray(np.concatenate(tile_results, axis=0))
         elapsed = time.monotonic() - t_start
         print(f'[SDXL] UNet loop done in {elapsed:.2f}s (steps={len(timesteps)}/{steps} '
-              f'strength={strength:.3f} guidance={guidance:.2f})', file=sys.stderr, flush=True)
-        return {'latent': np.ascontiguousarray(latents.astype(np.float32))}, info_out
+              f'strength={strength:.3f} guidance={guidance:.2f} tiles={tile_count})',
+              file=sys.stderr, flush=True)
+        return {'latent': latent_out}, info_out
     finally:
         del session
         gc.collect()
 
 
+def _vae_decode_tile(session, model_path, latent_tile, info_out):
+    """Decodifica un singolo tassello latente (1,4,128,128) -> uint8 HxWx3; ritorna immagine e sessione."""
+    inp = session.get_inputs()[0]
+    outputs, session = _run_session(model_path, session,
+                                    {inp.name: _cast_input(latent_tile, inp)}, info_out)
+    arr = np.asarray(outputs[0])
+    if arr.ndim == 4:
+        if arr.shape[1] in (3, 4):
+            img = np.transpose(arr[0], (1, 2, 0))
+        else:
+            img = arr[0]
+    else:
+        img = arr
+    img = img[..., :3].astype(np.float32)
+    if not np.isfinite(img).all():
+        img = np.nan_to_num(img, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
+    out_u8 = np.clip((img + 1.0) * 127.5, 0.0, 255.0).astype(np.uint8)
+    return np.ascontiguousarray(out_u8), session
+
+
 def run_vae_decoder(request):
-    """Stadio: VAE decoder fp16 latente -> immagine uint8 RGB (clip((img+1)*127.5, 0, 255))."""
+    """Stadio: VAE decoder fp16 latente -> immagine uint8 RGB (clip((img+1)*127.5, 0, 255)).
+
+    Con input (N,4,128,128) (`batch_tiles` o N>1) decodifica i tasselli uno alla volta sulla
+    stessa sessione ONNX (batch 1) e restituisce (N,H,W,3).
+    """
     params = request.get('params') or {}
     model_path = params['model_path']
     latent = np.load(request['inputs']['latent']).astype(np.float32)
+    batched = bool(params.get('batch_tiles')) or (latent.ndim == 4 and latent.shape[0] > 1)
     info_out = {}
     session = _create_session(model_path, info_out, provider=_stage_provider(params))
     reporter = _make_progress_reporter(params)
     _publish_ort_info(info_out, params, reporter)
     try:
-        inp = session.get_inputs()[0]
-        outputs, session = _run_session(model_path, session, {inp.name: _cast_input(latent, inp)}, info_out)
-        arr = np.asarray(outputs[0])
-        if arr.ndim == 4:
-            if arr.shape[1] in (3, 4):
-                img = np.transpose(arr[0], (1, 2, 0))
-            else:
-                img = arr[0]
-        else:
-            img = arr
-        img = img[..., :3].astype(np.float32)
-        if not np.isfinite(img).all():
-            img = np.nan_to_num(img, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
-        out_u8 = np.clip((img + 1.0) * 127.5, 0.0, 255.0).astype(np.uint8)
-        return {'image': np.ascontiguousarray(out_u8)}, info_out
+        if not batched:
+            out_u8, session = _vae_decode_tile(session, model_path, latent, info_out)
+            return {'image': out_u8}, info_out
+        tile_count = int(params.get('tile_count') or latent.shape[0])
+        out_tiles = []
+        for idx in range(tile_count):
+            out_u8, session = _vae_decode_tile(session, model_path, latent[idx:idx + 1], info_out)
+            out_tiles.append(out_u8)
+        return {'image': np.ascontiguousarray(np.stack(out_tiles, axis=0))}, info_out
     finally:
         del session
         gc.collect()

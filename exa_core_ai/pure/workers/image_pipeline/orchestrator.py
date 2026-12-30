@@ -31,6 +31,9 @@ from .mask_ops import (dilate_mask_u8 as _dilate_mask_u8,
                        split_mask_components, merge_nearby_components, component_crop_mask)
 from .upscaler import AdaptiveUpscaler
 from .edge_band import apply_edge_band as _apply_edge_band
+from .hd_detail import (HD_FEATHER_COVER_MAX,
+                        refine_tiles_with_engine as _refine_tiles_with_engine,
+                        match_grain as _match_grain)
 from .spherical_projection import EquirectangularProjection, SphericalImageNormalizer
 try:
     # Worker daemon mode: workers/ is a flat sys.path entry.
@@ -164,6 +167,11 @@ class ImageAIOrchestrator:
         work_img = np.ascontiguousarray(image_arr).copy()
         work_mask = np.ascontiguousarray(mask_arr)
         h, w = work_img.shape[:2]
+        raw_mask = np.asarray(mask_arr)
+        if raw_mask.ndim == 3:
+            raw_mask = raw_mask[..., 0]
+        full_mask = (raw_mask > 127).astype(np.uint8) * 255
+        full_mask = np.ascontiguousarray(full_mask)
 
         # Wrap-around 360: deciso UNA volta per job sull'intera maschera; le componenti sono
         # calcolate sulla maschera già ruotata, così una pezza a cavallo della giunzione resta connessa.
@@ -196,14 +204,16 @@ class ImageAIOrchestrator:
         tone_mapper = ToneMapper()
         use_spherical = bool(wrap_x) and bool(opts.get('spherical_normalize', True))
         spherical_tiling = bool(opts.get('spherical_tiling', True))
+        max_tangent_size = self._adaptive_max_tangent_size(opts, h)
         cfg = {
             'image_arr': image_arr, 'work_img': work_img, 'h': h, 'w': w, 'shift': shift,
+            'full_mask': full_mask,
             'extra_pad': extra_pad, 'cropper': cropper,
             'normalizer': SphericalImageNormalizer(),
             'allow_rectangular': allow_rectangular,
             'use_spherical': use_spherical, 'spherical_tiling': spherical_tiling,
             'explicit_tangent_size': opts.get('tangent_size'),
-            'max_tangent_size': int(opts.get('max_tangent_size') or 4096),
+            'max_tangent_size': max_tangent_size,
             'min_tangent_size': min(1024, max(256, int(round(h / 64.0)) * 64)),
             'scratch': {'mask': None},
         }
@@ -226,12 +236,17 @@ class ImageAIOrchestrator:
 
                 # T28: maschera di inference = maschera utente esatta (nessuna dilatazione di
                 # feather; T27/SDXL Inpainting 1.0 validato cosi'). Solo un dilate_px esplicito
-                # nelle opzioni espande la maschera.
+                # nelle opzioni espande la maschera. Sul frame tangente l'inference usa la
+                # maschera completa proiettata (spec.get('infer_mask')): nessuna fetta vede
+                # altri oggetti mascherati nel proprio padding come sfondo valido.
+                infer_base = spec.get('infer_mask')
+                if infer_base is None:
+                    infer_base = crop_mask
                 infer_pad = int(opts.get('dilate_px') or 0)
                 if infer_pad > 0:
-                    infer_crop_mask = _dilate_mask_u8(crop_mask, infer_pad)
+                    infer_crop_mask = _dilate_mask_u8(infer_base, infer_pad)
                 else:
-                    infer_crop_mask = (np.asarray(crop_mask) > 127).astype(np.uint8) * 255
+                    infer_crop_mask = (np.asarray(infer_base) > 127).astype(np.uint8) * 255
 
                 shared_ctx = spec.get('shared_ctx')
                 if shared_ctx is not None:
@@ -292,6 +307,14 @@ class ImageAIOrchestrator:
         state['crop_mask'] = first['crop_mask']
         state['infer_crop_mask'] = first['infer_crop_mask']
         return state
+
+    @staticmethod
+    def _adaptive_max_tangent_size(engine_options, height):
+        """Tetto max_tangent_size: esplicito se passato, altrimenti 4096 per tutte le risoluzioni."""
+        explicit = (engine_options or {}).get('max_tangent_size')
+        if explicit:
+            return int(explicit)
+        return 4096
 
     def _component_region_specs(self, comp, cfg):
         """Specifiche di lavorazione (crop/maschera/frame) per UNA componente.
@@ -357,6 +380,22 @@ class ImageAIOrchestrator:
         t_size = int(round(raw_side / 64.0)) * 64
         return int(np.clip(t_size, min_tangent_size, max_tangent_size))
 
+    @staticmethod
+    def _project_mask_to_frame(mask_u8, frame):
+        """Proietta una maschera equirettangolare (uint8 0/255) sul TangentFrame (nearest)."""
+        arr = np.asarray(mask_u8)
+        if arr.ndim == 3:
+            arr = arr[..., 0]
+        h, w = frame.orig_hw
+        out = frame.out_size
+        t = frame.tan_half_fov
+        lin = np.linspace(-t, t, out, dtype=np.float64)
+        rays = EquirectangularProjection.unproject_tangent_to_rays(lin[None, :], lin[::-1][:, None], frame)
+        eq_x, eq_y = EquirectangularProjection.rays_to_px(rays, w, h)
+        nn_x = np.mod(np.rint(eq_x).astype(np.int64), w)
+        nn_y = np.clip(np.rint(eq_y).astype(np.int64), 0, h - 1)
+        return (arr[nn_y, nn_x] > 127).astype(np.uint8) * 255
+
     def _single_tangent_spec(self, xs_orig, ys_orig, probe_frame, cfg):
         """Frame tangente singolo: percorso standard, parametri invariati."""
         w, h = cfg['w'], cfg['h']
@@ -369,7 +408,12 @@ class ImageAIOrchestrator:
         flat_img, flat_mask = cfg['normalizer'].forward(cfg['image_arr'], buf, frame)
         if xs_orig.size:
             buf[ys_orig, xs_orig] = 0
-        return {'crop_img': flat_img, 'crop_mask': flat_mask,
+        full_mask = cfg.get('full_mask')
+        if full_mask is not None:
+            flat_infer_mask = self._project_mask_to_frame(full_mask, frame)
+        else:
+            flat_infer_mask = flat_mask
+        return {'crop_img': flat_img, 'crop_mask': flat_mask, 'infer_mask': flat_infer_mask,
                 'crop_coords': (0, 0, t_size, t_size), 'crop_size': (t_size, t_size),
                 'frame': frame}
 
@@ -419,6 +463,7 @@ class ImageAIOrchestrator:
         x_cont = xs_orig.astype(np.float64)
         x_cont = np.where(x_cont < start, x_cont + float(w), x_cont)
         buf = self._scratch_mask(cfg['scratch'], h, w)
+        full_mask = cfg.get('full_mask')
         specs = []
         samples = []
         for st in starts:
@@ -434,8 +479,12 @@ class ImageAIOrchestrator:
             if probe.clipped:
                 return []
             buf[ys_s, xs_s] = 255
-            sample_img, sample_mask = normalizer.forward(cfg['image_arr'], buf, probe)
+            sample_img, sample_local_mask = normalizer.forward(cfg['image_arr'], buf, probe)
             buf[ys_s, xs_s] = 0
+            if full_mask is not None:
+                sample_mask = self._project_mask_to_frame(full_mask, probe)
+            else:
+                sample_mask = sample_local_mask
             samples.append((sample_img, sample_mask))
 
             t_size = self._tangent_size(probe, w, cfg['explicit_tangent_size'],
@@ -448,8 +497,12 @@ class ImageAIOrchestrator:
             buf[ys_s, xs_s] = 255
             flat_img, flat_mask = normalizer.forward(cfg['image_arr'], buf, frame)
             buf[ys_s, xs_s] = 0
+            if full_mask is not None:
+                flat_infer_mask = self._project_mask_to_frame(full_mask, frame)
+            else:
+                flat_infer_mask = flat_mask
             specs.append({
-                'crop_img': flat_img, 'crop_mask': flat_mask,
+                'crop_img': flat_img, 'crop_mask': flat_mask, 'infer_mask': flat_infer_mask,
                 'crop_coords': (0, 0, t_size, t_size), 'crop_size': (t_size, t_size),
                 'frame': frame,
                 'slice_x_start': float(st),
@@ -528,6 +581,7 @@ class ImageAIOrchestrator:
         rilasciato (engine.release_models()) PRIMA della fase di upscale, così i suoi picchi
         di memoria non si sommano mai a quelli dell'upscaler.
         """
+        state['last_prompt'] = prompt or ''
         if state.get('empty'):
             return state
         opts = {**state.get('engine_options', {}), **(engine_options or {})}
@@ -611,31 +665,77 @@ class ImageAIOrchestrator:
                 else:
                     out_u8 = self.upscaler.resize_to_target(out_u8, target, reporter=reporter)
 
-                # Correzione colore perimetrale (campo armonico) + copia forzata sorgente
-                # oltre la fascia di feather, in spazio sRGB uint8 PRIMA di ToneMapper.inverse.
-                src_u8 = region.get('src_u8')
-                mask_bool = np.asarray(infer_mask_src) > 127
-                if mask_bool.shape != out_u8.shape[:2]:
-                    mask_bool = np.array(Image.fromarray((mask_bool * 255).astype(np.uint8)).resize(
-                        (out_u8.shape[1], out_u8.shape[0]), Image.NEAREST)) > 127
-                src_t = src_u8
-                if src_t is not None and src_t.shape[:2] != out_u8.shape[:2]:
-                    src_t = np.array(Image.fromarray(src_t).resize(
-                        (out_u8.shape[1], out_u8.shape[0]), Image.LANCZOS))
                 crop_scale = max(1.0, max(out_u8.shape[0], out_u8.shape[1]) / 1024.0)
                 if feather_px and int(feather_px) > 0:
                     eff_feather = int(round(int(feather_px) * crop_scale))
                 else:
                     eff_feather = 0
+
+                # Maschera locale della componente (alpha del compositing) e maschera di
+                # inference (copre anche gli altri oggetti mascherati visibili nel frame).
+                crop_mask_bool = np.asarray(crop_mask) > 127
+                if crop_mask_bool.shape != out_u8.shape[:2]:
+                    crop_mask_bool = np.array(Image.fromarray((crop_mask_bool * 255).astype(np.uint8)).resize(
+                        (out_u8.shape[1], out_u8.shape[0]), Image.NEAREST)) > 127
+                infer_mask_bool = np.asarray(infer_mask_src) > 127
+                if infer_mask_bool.shape != out_u8.shape[:2]:
+                    infer_mask_bool = np.array(Image.fromarray((infer_mask_bool * 255).astype(np.uint8)).resize(
+                        (out_u8.shape[1], out_u8.shape[0]), Image.NEAREST)) > 127
+                cover_px = min(int(eff_feather), HD_FEATHER_COVER_MAX) if eff_feather > 0 else 0
+                if cover_px > 0:
+                    feather_mask_bool = _distance_transform_outward(crop_mask_bool) <= float(cover_px)
+                else:
+                    feather_mask_bool = crop_mask_bool
+                full_active_mask = feather_mask_bool | infer_mask_bool
+
+                # Correzione colore perimetrale (campo armonico) + copia forzata sorgente
+                # oltre la fascia di feather, in spazio sRGB uint8 PRIMA di ToneMapper.inverse.
+                src_u8 = region.get('src_u8')
+                src_t = src_u8
+                if src_t is not None and src_t.shape[:2] != out_u8.shape[:2]:
+                    src_t = np.array(Image.fromarray(src_t).resize(
+                        (out_u8.shape[1], out_u8.shape[0]), Image.LANCZOS))
+                target_max = max(int(target[0]), int(target[1]))
+                base_seed = int(state.get('used_seed') or opts.get('seed') or 0)
+
+                # Rifinitura dettagli HD a tasselli SDXL 1024 (solo sopra 2048 px, engine con infer_tiles).
+                infer_tiles = getattr(self.engine, 'infer_tiles', None)
+                hd_ran = False
+                if (opts.get('hd_detail', True) and target_max > 2048 and callable(infer_tiles)
+                        and bool(crop_mask_bool.any())):
+                    hd_seed = ((base_seed + 9973) % 2147483647) or 9973
+                    out_u8, hd_stats = _refine_tiles_with_engine(
+                        out_u8, src_t, crop_mask_bool, self.engine,
+                        prompt=state.get('last_prompt', '') or '',
+                        strength=float(opts.get('hd_detail_strength', 0.28)),
+                        steps=int(opts.get('hd_detail_steps', 20)),
+                        guidance=opts.get('guidance'),
+                        seed=hd_seed,
+                        reporter=reporter,
+                        feather_px=eff_feather,
+                        extra_infer_mask=infer_mask_bool)
+                    hd_ran = True
+                    print(f'[hd_detail] tiles={hd_stats["tiles_active"]}/{hd_stats["tiles_total"]} '
+                          f'mask_mean_delta={hd_stats["mask_mean_delta"]}', file=sys.stderr, flush=True)
+
                 if src_t is not None and opts.get('edge_color_blend', True):
                     edge_band_px = int(opts.get('edge_band_px', 64) or 64)
                     band_radius = eff_feather if eff_feather > 0 else edge_band_px
+                    band_mask = full_active_mask if hd_ran else infer_mask_bool
                     out_u8, edge_stats = _apply_edge_band(
-                        out_u8, src_t, mask_bool, radius=band_radius, clamp=32.0,
+                        out_u8, src_t, band_mask, radius=band_radius, clamp=32.0,
                         luma_tol=45.0, tint_tol=25.0, est_blur=16, agg_blur=9)
                     print(f'[edge_band] radius={band_radius} offset_absmax={edge_stats["offset_absmax_levels"]} '
                           f'gate_frac={edge_stats["gate_frac_boundary"]}',
                           file=sys.stderr, flush=True)
+                if src_t is not None and opts.get('grain_match', True) and target_max > 1024:
+                    grain_seed = ((base_seed + 20011) % 2147483647) or 20011
+                    out_u8, grain_stats = _match_grain(
+                        out_u8, src_t, crop_mask_bool, seed=grain_seed,
+                        max_levels=float(opts.get('grain_match_max_levels', 8.0)),
+                        feather_px=eff_feather, exclude_mask=full_active_mask)
+                    print(f'[grain_match] std_in={grain_stats["std_in"]} std_out={grain_stats["std_out"]} '
+                          f'applied_std={grain_stats["applied_std"]}', file=sys.stderr, flush=True)
                 if src_t is not None and opts.get('force_outside_src', True):
                     out_u8 = out_u8.copy()
                     if eff_feather > 0:
@@ -643,11 +743,11 @@ class ImageAIOrchestrator:
                         # l'output del modello correto: l'alpha sfumato fonde in modo continuo
                         # nella sorgente (niente taglio netto di 1 px); oltre la corona si
                         # forza la sorgente.
-                        dist_out = _distance_transform_outward(mask_bool)
+                        dist_out = _distance_transform_outward(crop_mask_bool)
                         far = dist_out > float(eff_feather)
                         out_u8[far] = src_t[far]
                     else:
-                        out_u8[~mask_bool] = src_t[~mask_bool]
+                        out_u8[~crop_mask_bool] = src_t[~crop_mask_bool]
 
                 restored = tone_mapper.inverse(out_u8, rctx)
                 if rctx.is_hdr:

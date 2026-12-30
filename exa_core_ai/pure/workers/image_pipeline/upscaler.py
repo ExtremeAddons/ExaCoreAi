@@ -15,7 +15,7 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
-_TREE_DESC = "BaseUpscaler, AdaptiveUpscaler: upscale adattivo 2x/4x a tile + Lanczos esatto al target."
+_TREE_DESC = "BaseUpscaler, AdaptiveUpscaler: upscale adattivo (<=1024 nessuno, <=2048 2x, >2048 4x) + Lanczos esatto al target."
 
 
 import os
@@ -129,13 +129,14 @@ class AdaptiveUpscaler:
         cur_h, cur_w = img_u8.shape[:2]
         ratio = max(tgt_w / cur_w, tgt_h / cur_h)
 
-        # T28: scelta adattiva in base alla misura del crop (t_size):
-        # fino a 1024 px nessun upscaler; 1025..4096 RealESRGAN_x2plus (validato T27);
-        # oltre 4096 (ritagli enormi su HDRI 16K) RealESRGAN_x4plus. Poi Lanczos esatto.
+        # Scelta adattiva in base alla misura del crop (t_size), con Lanczos sempre in
+        # riduzione e mai in stiramento del 2x: fino a 1024 px nessun upscaler;
+        # 1025..2048 RealESRGAN_x2plus (poi Lanczos al target); oltre 2048 RealESRGAN_x4plus
+        # (fino a 4096 nativo, poi Lanczos in riduzione se il target e' minore).
         max_target = max(tgt_w, tgt_h)
         if max_target <= 1024:
             chosen = None
-        elif max_target <= 4096:
+        elif max_target <= 2048:
             chosen = self.upscaler_2x or self.upscaler_4x
         else:
             chosen = self.upscaler_4x or self.upscaler_2x

@@ -25,9 +25,9 @@ Opera in spazio sRGB uint8 sul crop di lavoro PRIMA di ToneMapper.inverse:
 - anello interno di bordo (dove entrambi i lati sono affidabili) -> errore delta_b;
 - gate morbido luma/tinta solo per bloccare mismatch semantici estremi;
 - l'errore clampato viene fissato come Dirichlet sull'anello e interpolato su una griglia
-  ridotta (<=192 px, piramide 48->96->192) risolvendo l'equazione di Laplace, con zero
-  Dirichlet oltre la fascia esterna (radius). Il campo risultante e' continuo su tutta la
-  maschera (nessun taglio a 16 px) e sfuma dolcemente nella fascia di feather.
+  ridotta (<=192 px, piramide 48->96->192) risolvendo l'equazione di Laplace con dominio la
+  sola maschera (zero Dirichlet fuori). Il campo risultante e' continuo su tutta la maschera
+  fino al bordo e non viene mai applicato fuori dalla maschera (nessun alone esterno HDR).
 """
 
 import cv2
@@ -176,13 +176,9 @@ def apply_edge_band(out_t_u8, src_u8, mask, radius=64, clamp=32.0, luma_tol=45.0
     err_b_ring[ring] = np.clip(delta_b, -clamp, clamp) * w_b[:, None]
     ring_f = ring.astype(np.float32)
 
-    dist_out = distance_transform_outward(mask)
-    band_radius = max(1.0, float(radius))
-    outside_band = (~mask) & (dist_out <= band_radius)
-    outside_band_f = outside_band.astype(np.float32)
-
-    err_field = _solve_harmonic(err_b_ring, ring_f, mask_f, outside_band_f)
-    apply_mask = mask | outside_band
+    zero_band_f = np.zeros((h, w), dtype=np.float32)
+    err_field = _solve_harmonic(err_b_ring, ring_f, mask_f, zero_band_f)
+    apply_mask = mask
     err_field = np.where(apply_mask[..., None], err_field, 0.0).astype(np.float32)
     corr = out_f + err_field
     stats = {
