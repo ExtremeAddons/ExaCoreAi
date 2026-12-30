@@ -66,7 +66,8 @@ def _is_large_model(model_path):
         for entry in os.listdir(folder):
             if (entry == f'{basename}.data'
                     or entry == f'{stem}.onnx_data'
-                    or (entry.startswith(stem) and (entry.endswith('.onnx_data') or entry.endswith('.data')))):
+                    or (entry.startswith(stem) and (entry.endswith('.onnx_data') or entry.endswith('.data')
+                                                    or entry.endswith('.bin')))):
                 return True
     except OSError:
         pass
@@ -99,13 +100,25 @@ def ensure_gpu_dlls():
     _DLLS_PRELOADED = True
 
 
-def _build_provider_entry(provider_name, cache_dir=None):
+def platform_preferred_providers():
+    """Provider order per piattaforma (Windows CUDA/DirectML, Linux CUDA/ROCm, macOS CoreML, CPU)."""
+    if sys.platform.startswith('win'):
+        order = ['CUDAExecutionProvider', 'DmlExecutionProvider']
+    elif sys.platform == 'darwin':
+        order = ['CoreMLExecutionProvider']
+    else:
+        order = ['CUDAExecutionProvider', 'ROCMExecutionProvider']
+    order.append('CPUExecutionProvider')
+    return order
+
+
+def _build_provider_entry(provider_name, cache_dir=None, cudnn_conv_algo='HEURISTIC'):
     if provider_name == 'CUDAExecutionProvider':
         return (
             'CUDAExecutionProvider',
             {
                 'arena_extend_strategy': 'kSameAsRequested',
-                'cudnn_conv_algo_search': 'HEURISTIC',
+                'cudnn_conv_algo_search': cudnn_conv_algo,
             },
         )
     if provider_name == 'CoreMLExecutionProvider':
@@ -120,19 +133,25 @@ def _build_provider_entry(provider_name, cache_dir=None):
     return provider_name
 
 
-def create_ort_session(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
+def create_ort_session(model_path, provider=None, preferred=None, cache_dir=None, info_out=None,
+                       platform_preferred=False, disable_mem_pattern=False,
+                       cudnn_conv_algo='HEURISTIC', arena_shrinkage=False):
     """Crea la InferenceSession con il miglior provider disponibile e fallback CPU.
 
     Se info_out è un dict, viene popolato con ort_version, available_providers,
     requested_providers, active_providers, active_provider, is_cpu_fallback,
     fallback_reason, load_seconds e opt_level.
+
+    I parametri opzionali platform_preferred/disable_mem_pattern/cudnn_conv_algo/
+    arena_shrinkage servono agli stadi SDXL (VRAM e provider multipiattaforma); i
+    default mantengono invariato il comportamento degli altri modelli (SAM, upscaler).
     """
     ensure_gpu_dlls()
     available = ort.get_available_providers()
     if provider is not None:
         chosen = [provider]
     else:
-        order = preferred or PREFERRED_PROVIDERS
+        order = preferred or (platform_preferred_providers() if platform_preferred else PREFERRED_PROVIDERS)
         chosen = [p for p in order if p in available] or ['CPUExecutionProvider']
 
     # Modelli molto grandi: ORT_ENABLE_BASIC evita la lunga ottimizzazione del grafo su CPU
@@ -144,11 +163,18 @@ def create_ort_session(model_path, provider=None, preferred=None, cache_dir=None
     sess_options = ort.SessionOptions()
     sess_options.graph_optimization_level = opt_level
 
-    if 'DmlExecutionProvider' in chosen:
+    if disable_mem_pattern or 'DmlExecutionProvider' in chosen:
         sess_options.enable_mem_pattern = False
+    if arena_shrinkage:
+        try:
+            sess_options.add_session_config_entry('memory.enable_memory_arena_shrinkage', 'gpu:0')
+        except Exception as err:
+            print(f'[ExaCoreAi] enable_memory_arena_shrinkage non supportato: {err}', file=sys.stderr, flush=True)
+    if 'DmlExecutionProvider' in chosen:
         sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 
-    providers = [_build_provider_entry(p, cache_dir=cache_dir) for p in chosen]
+    providers = [_build_provider_entry(p, cache_dir=cache_dir, cudnn_conv_algo=cudnn_conv_algo)
+                 for p in chosen]
 
     print(f'[ExaCoreAi] ORT {ort.__version__} | available={available} | chosen={chosen}', file=sys.stderr, flush=True)
 

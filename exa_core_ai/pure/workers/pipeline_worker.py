@@ -27,19 +27,24 @@ from image_pipeline.orchestrator import ImageAIOrchestrator
 from image_pipeline.upscaler import AdaptiveUpscaler
 from progress_reporter import ProgressReporter
 from shm_utils import read_shm_array, write_shm_array
-from upscaler_handler import discover_upscalers
+from upscaler_handler import StageUpscaler, discover_upscalers
 
 
 def _get_engine_registry() -> dict:
-    from osor_sdxl_handler import OsorSdxlEngine
-    from lama_handler import LamaEngine
+    from sdxl_inpainting_handler import SdxlInpaintingEngine
     return {
-        'osor_sdxl': OsorSdxlEngine,
-        'lama': LamaEngine,
+        'sdxl_inpaint': SdxlInpaintingEngine,
+        'sdxl_inpainting': SdxlInpaintingEngine,
+        'sdxl': SdxlInpaintingEngine,
     }
 
 
-def _load_model_manifest(model_path: str) -> dict:
+def _load_model_manifest(model_path) -> dict:
+    """Carica model_manifest.json per path cartella/file; per bundle dict non c'e' manifest."""
+    if isinstance(model_path, dict):
+        return {}
+    if not isinstance(model_path, (str, bytes, os.PathLike)):
+        return {}
     candidates = []
     if os.path.isdir(model_path):
         candidates.append(os.path.join(model_path, 'model_manifest.json'))
@@ -71,7 +76,11 @@ def select_engine(model_path: str):
             )
         return engine_cls(model_path, config=manifest)
 
+    seen = set()
     for engine_cls in registry.values():
+        if engine_cls in seen:
+            continue
+        seen.add(engine_cls)
         if engine_cls.can_handle(model_path):
             return engine_cls(model_path, config=manifest)
 
@@ -107,14 +116,22 @@ class ImagePipelineWorker:
         """Carica il modello e prepara l'orchestratore con upscaler adattivo (2x/4x ONNX se presenti).
 
         Args:
-            model_path (str): percorso del modello o della cartella modello.
+            model_path (str | dict): bundle dei moduli SDXL (dict) o cartella modello (str).
             progress_file (str | None): JSON di stato live del job, scritto dal ProgressReporter.
             log_path (str): percorso del log stderr del bridge, pubblicato per la UI.
             upscaler_paths (list | dict | None): percorsi espliciti dei modelli di upscaling.
         """
         self.model_path = model_path
         self.engine = select_engine(model_path)
-        up_2x, up_4x = discover_upscalers(model_path, upscaler_paths=upscaler_paths)
+        up_model_root = model_path.get('unet') if isinstance(model_path, dict) else model_path
+        up_2x, up_4x = discover_upscalers(up_model_root, upscaler_paths=upscaler_paths)
+        runner = getattr(self.engine, 'stage_runner', None)
+        if runner is not None:
+            # Ogni stadio pesante (incluso l'upscaler) gira in un processo figlio isolato.
+            if up_2x is not None:
+                up_2x = StageUpscaler(up_2x.model_path, up_2x.scale, runner)
+            if up_4x is not None:
+                up_4x = StageUpscaler(up_4x.model_path, up_4x.scale, runner)
         self.orchestrator = ImageAIOrchestrator(
             self.engine,
             AdaptiveUpscaler(upscaler_2x=up_2x, upscaler_4x=up_4x),
@@ -129,8 +146,8 @@ class ImagePipelineWorker:
                 pass
 
     def _total_steps(self):
-        """Numero totale di step della UI: 7 per OSOR SDXL (stadio extra), 3 per gli altri engine."""
-        if type(self.engine).__name__ == 'OsorSdxlEngine':
+        """Numero totale di step della UI: 7 per lo stadio SDXL (text/VAE/UNet/decoder), 3 per il resto."""
+        if type(self.engine).__name__ == 'SdxlInpaintingEngine':
             return 7
         return 3
 
@@ -227,6 +244,12 @@ class ImagePipelineWorker:
             raise ValueError("infer_step senza prepare_step: nessun job in corso.")
         self.orchestrator.infer_local_inpainting(self._job_state, prompt=prompt, reporter=self.reporter,
                                                  engine_options=engine_options, **kwargs)
+        ort_info = getattr(self.engine, '_ort_info', None)
+        if isinstance(ort_info, dict) and ort_info:
+            try:
+                self.reporter.publish_ort_info(ort_info)
+            except Exception:
+                pass
         return True
 
     def finish_step(self, target_size=None, feather_px=16, return_cropped=False, engine_options=None):

@@ -68,7 +68,7 @@ class RegionCropper:
         padded_w = mask_w + 2 * pad_x
 
         if not allow_rectangular:
-            # Finestra quadrata centrata sulla regione, clampata ai bordi dell'immagine
+            # Finestra quadrata centrata sulla regione, clampata ai bordi dell'immagine.
             side = int(min(max(min_side, max(padded_h, padded_w)), img_h, img_w))
             y0 = int(np.clip(cy - side // 2, 0, max(0, img_h - side)))
             x0 = int(np.clip(cx - side // 2, 0, max(0, img_w - side)))
@@ -159,10 +159,8 @@ class RegionCropper:
                                             min_side=min_side, pad_ratio=pad_ratio)
 
         ctx.crop_coords = (x0, y0, x1, y1)
-        if allow_rectangular:
-            ctx.crop_size = (x1 - x0, y1 - y0)
-        else:
-            ctx.crop_size = (y1 - y0, y1 - y0)
+        # Dimensione reale della finestra (quadrata o rettangolare che sia).
+        ctx.crop_size = (x1 - x0, y1 - y0)
         return work_img[y0:y1, x0:x1], work_mask[y0:y1, x0:x1], work_img
 
     def stitch(self, base_img, patch_img, crop_mask, ctx, feather_px=16):

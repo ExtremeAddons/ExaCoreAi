@@ -77,7 +77,13 @@
       "required_files": [
         "text_encoder_1_fp16.onnx",
         "text_encoder_2_fp16.onnx",
-        "text_encoder_2_fp16_w01.bin"
+        "text_encoder_2_fp16_w01.bin",
+        "tokenizer/vocab.json",
+        "tokenizer/merges.txt",
+        "tokenizer/tokenizer_config.json",
+        "tokenizer_2/vocab.json",
+        "tokenizer_2/merges.txt",
+        "tokenizer_2/tokenizer_config.json"
       ]
     },
     {

@@ -137,24 +137,31 @@ class EquirectangularProjection:
             up = up / up_norm
 
         theta = float(min_half_fov)
-        clipped = False
+        clipped_by_pad = False
         if rays.size:
             cos_ang = np.clip(np.einsum('ij,j->i', rays, forward), -1.0, 1.0)
             max_angle = float(np.arccos(cos_ang).max())
             raw_theta = max_angle * float(pad_factor)
             if raw_theta > float(max_half_fov):
-                clipped = True
+                clipped_by_pad = True
             theta = min(max(raw_theta, float(min_half_fov)), float(max_half_fov))
 
-        return TangentFrame(
+        frame = TangentFrame(
             forward=forward.astype(np.float64),
             right=right.astype(np.float64),
             up=up.astype(np.float64),
             tan_half_fov=float(np.tan(theta)),
             orig_hw=(int(height), int(width)),
             out_size=int(out_size),
-            clipped=clipped,
+            clipped=clipped_by_pad,
         )
+        if clipped_by_pad and rays.size:
+            # Verifica T28: si resta sulla tela tangente se almeno il 95% dei pixel della
+            # maschera sta dentro il frustum (nessun margine extra al 90%). Altrimenti
+            # fallback classico (nessun pixel può essere tagliato da eq_patch[~in_frustum] = 0).
+            _u, _v, valid = EquirectangularProjection.project_rays_to_tangent(rays, frame)
+            frame.clipped = float(valid.mean()) < 0.95
+        return frame
 
     @staticmethod
     def project_rays_to_tangent(rays, frame):

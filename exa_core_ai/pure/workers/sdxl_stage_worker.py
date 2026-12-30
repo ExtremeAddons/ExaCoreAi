@@ -1,0 +1,502 @@
+#   #
+#    This program is free software; you can redistribute it and/or
+#    modify it under the terms of the GNU General Public License
+#    as published by the Free Software Foundation; either version
+#    of the License, or (at your option) any later version.
+#   #
+#    This program is distributed in the hope that it will be useful,
+#    but WITHOUT ANY WARRANTY; without even the implied warranty of
+#    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#    GNU General Public License for more details.
+#   #
+#    You should have received a copy of the GNU General Public License
+#    along with this program; if not, write to the Free Software Foundation,
+#    Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+#   #
+#   Copyright 2019-2026(C) Andrea Donati
+
+_TREE_DESC = "sdxl_stage_worker: uno stadio pesante SDXL (text encoder, VAE encoder, UNet, VAE decoder, upscaler) in processo figlio isolato."
+
+"""Worker di stadio isolato per la pipeline SDXL 1.0 Inpainting 0.1 FP16 (T27).
+
+Eseguito come processo figlio da sdxl_stage_runner.StageRunner: carica UNA sessione
+ONNX, esegue lo stadio richiesto, salva gli output in .npy e termina subito (la VRAM
+torna al driver all'uscita del processo). La matematica replica alla lettera gli
+script di laboratorio validati in docs/inpaint_lab/.
+"""
+
+import gc
+import json
+import os
+import sys
+import time
+import traceback
+
+import numpy as np
+
+from ort_session import create_ort_session, resolve_ort_cache_dir, run_oom_safe
+from sdxl_scheduler import DPMpp2MKarrasScheduler, DPMSolverState
+
+_ORT_TYPE_TO_NP = {
+    'tensor(float16)': np.float16,
+    'tensor(float)': np.float32,
+    'tensor(double)': np.float64,
+    'tensor(int64)': np.int64,
+    'tensor(int32)': np.int32,
+}
+
+_UNET_ROLES = {
+    'sample': ('sample', ('sample', 'latent', 'hidden')),
+    'timestep': ('timestep', ('timestep', 't_emb')),
+    'encoder_hidden_states': ('encoder_hidden_states', ('encoder_hidden_states', 'prompt', 'context')),
+    'text_embeds': ('text_embeds', ('text_embeds', 'pooled')),
+    'time_ids': ('time_ids', ('time_ids', 'add_time_ids')),
+}
+
+
+def _cast_input(arr, ort_input):
+    """Cast di un array NumPy al dtype dichiarato dall'input ONNX (contiguo)."""
+    target = _ORT_TYPE_TO_NP.get(ort_input.type, np.float32)
+    return np.ascontiguousarray(np.asarray(arr).astype(target, copy=False))
+
+
+def _pick_name(names, exact, substrings):
+    """Trova il nome input per match esatto, poi per sottostringa (case-insensitive)."""
+    lowered = {n.lower(): n for n in names}
+    for key in exact:
+        if key in lowered:
+            return lowered[key]
+    for key in substrings:
+        for low, orig in lowered.items():
+            if key in low:
+                return orig
+    return None
+
+
+def _create_session(model_path, info_out, provider=None):
+    """Apre una sessione ONNX con le opzioni SDXL (VRAM/piattaforma) e chiude il processo a fine stadio."""
+    cache_dir = resolve_ort_cache_dir(model_path)
+    return create_ort_session(
+        model_path,
+        provider=provider,
+        cache_dir=cache_dir,
+        info_out=info_out,
+        platform_preferred=True,
+        disable_mem_pattern=True,
+        cudnn_conv_algo='DEFAULT',
+        arena_shrinkage=True,
+    )
+
+
+def _run_session(model_path, session, feeds, info_out=None):
+    """Esegue la sessione con fallback CPU sticky su OOM (restituisce outputs e sessione adottata)."""
+    outputs, session_used, fell_back = run_oom_safe(model_path, session, feeds)
+    if fell_back:
+        print(f'[SDXL stage] OOM a runtime su {os.path.basename(model_path)}: fallback CPU nello stadio.',
+              file=sys.stderr, flush=True)
+        if isinstance(info_out, dict):
+            info_out['is_cpu_fallback'] = True
+            info_out['fallback_reason'] = 'ORT runtime OOM -> CPU (sticky per job)'
+            info_out['active_provider'] = 'CPUExecutionProvider'
+            info_out['active_providers'] = ['CPUExecutionProvider']
+    return outputs, session_used
+
+
+def _stage_provider(params):
+    return (params or {}).get('provider') or None
+
+
+def _make_progress_reporter(params):
+    """ProgressReporter figlio (scrive nel progress file del job) oppure None."""
+    progress_file = (params or {}).get('progress_file')
+    if not progress_file:
+        return None
+    try:
+        from progress_reporter import ProgressReporter
+        return ProgressReporter(progress_file, log_path=str((params or {}).get('log_path') or ''))
+    except Exception:
+        return None
+
+
+def _publish_ort_info(info_out, params, reporter=None):
+    """Pubblica i dati ORT nel progress file del job (non deve mai far fallire lo stadio)."""
+    try:
+        if reporter is None:
+            reporter = _make_progress_reporter(params)
+        if reporter is not None and isinstance(info_out, dict) and info_out:
+            reporter.publish_ort_info(info_out)
+    except Exception:
+        pass
+
+
+def _reporter_update(reporter, **fields):
+    if reporter is None:
+        return
+    try:
+        reporter.update(**fields)
+    except Exception:
+        pass
+
+
+def _select_hidden_state(outputs, output_metas, hidden_dim):
+    """Seleziona l'output hidden state penultimo [1,77,hidden_dim] tra gli output ONNX."""
+    best = None
+    for idx, arr in enumerate(outputs):
+        a = np.asarray(arr)
+        if a.ndim != 3:
+            continue
+        name = ''
+        try:
+            name = str(output_metas[idx].name).lower() if output_metas else ''
+        except Exception:
+            name = ''
+        score = 0
+        if a.shape[-1] == hidden_dim:
+            score += 4
+        if a.shape[1] == 77:
+            score += 2
+        if 'hidden' in name:
+            score += 3
+        if 'last' in name:
+            score += 1
+        if best is None or score > best[0]:
+            best = (score, a)
+    if best is None:
+        raise RuntimeError(f'Nessun hidden state [1,77,{hidden_dim}] trovato negli output: '
+                           f'{[list(np.asarray(o).shape) for o in outputs]}')
+    return best[1]
+
+
+def _select_pooled(outputs, output_metas):
+    """Seleziona l'output pooled text_embeds [1,1280] tra gli output ONNX."""
+    best = None
+    for idx, arr in enumerate(outputs):
+        a = np.asarray(arr)
+        if a.ndim != 2:
+            continue
+        name = ''
+        try:
+            name = str(output_metas[idx].name).lower() if output_metas else ''
+        except Exception:
+            name = ''
+        score = 0
+        if a.shape[-1] == 1280:
+            score += 4
+        if 'embeds' in name or 'pooled' in name:
+            score += 3
+        if best is None or score > best[0]:
+            best = (score, a)
+    if best is None:
+        raise RuntimeError(f'Nessun pooled text_embeds [1,1280] trovato negli output: '
+                           f'{[list(np.asarray(o).shape) for o in outputs]}')
+    return best[1]
+
+
+def _text_encoder_feeds(session, input_ids):
+    """Prepara il feed dell'input_ids (shape [1,77] int64) per il text encoder."""
+    inp = session.get_inputs()[0]
+    ids = np.asarray(input_ids, dtype=np.int64).reshape(1, 77)
+    return {inp.name: _cast_input(ids, inp)}
+
+
+def run_text_encoder_1(request):
+    """Stadio: CLIP-L -> penultimate hidden state [1,77,768] fp16."""
+    params = request.get('params') or {}
+    model_path = params['model_path']
+    input_ids = np.load(request['inputs']['input_ids'])
+    info_out = {}
+    session = _create_session(model_path, info_out, provider=_stage_provider(params))
+    reporter = _make_progress_reporter(params)
+    _publish_ort_info(info_out, params, reporter)
+    try:
+        outputs, session = _run_session(model_path, session, _text_encoder_feeds(session, input_ids), info_out)
+        hidden = _select_hidden_state(outputs, session.get_outputs(), 768)
+        return {'hidden': np.ascontiguousarray(np.asarray(hidden, dtype=np.float16))}, info_out
+    finally:
+        del session
+        gc.collect()
+
+
+def run_text_encoder_2(request):
+    """Stadio: OpenCLIP bigG -> penultimate hidden [1,77,1280] + pooled [1,1280] fp16."""
+    params = request.get('params') or {}
+    model_path = params['model_path']
+    input_ids = np.load(request['inputs']['input_ids'])
+    info_out = {}
+    session = _create_session(model_path, info_out, provider=_stage_provider(params))
+    reporter = _make_progress_reporter(params)
+    _publish_ort_info(info_out, params, reporter)
+    try:
+        outputs, session = _run_session(model_path, session, _text_encoder_feeds(session, input_ids), info_out)
+        metas = session.get_outputs()
+        hidden = _select_hidden_state(outputs, metas, 1280)
+        pooled = _select_pooled(outputs, metas)
+        return ({'hidden': np.ascontiguousarray(np.asarray(hidden, dtype=np.float16)),
+                 'pooled': np.ascontiguousarray(np.asarray(pooled, dtype=np.float16))}, info_out)
+    finally:
+        del session
+        gc.collect()
+
+
+def _nchw_normalized(img01):
+    """Immagine HWC in [0,1] -> NCHW float32 in [-1,1] (nessuno scaling 0.13025: integrato nel grafo)."""
+    norm = (img01.astype(np.float32) - 0.5) * 2.0
+    return np.transpose(norm, (2, 0, 1))[None]
+
+
+def _extract_encoder_mean(outputs, output_metas):
+    """Output 'mean' del VAE encoder (scalato in-script dal grafo) -> float32 [1,4,128,128]."""
+    idx = 0
+    for i, meta in enumerate(output_metas):
+        try:
+            if 'mean' in str(meta.name).lower():
+                idx = i
+                break
+        except Exception:
+            pass
+    return np.ascontiguousarray(np.asarray(outputs[idx], dtype=np.float32))
+
+
+def run_vae_encoder(request):
+    """Stadio: VAE encoder fp16 su immagine 1024 (z_img) e su immagine GRAY_FILL 0.5 (z_masked)."""
+    params = request.get('params') or {}
+    model_path = params['model_path']
+    image_u8 = np.load(request['inputs']['image'])
+    mask_u8 = np.load(request['inputs']['mask'])
+    if mask_u8.ndim == 3:
+        mask_u8 = mask_u8[..., 0]
+    img_f = image_u8[..., :3].astype(np.float32) / 255.0
+    mask_bool = np.asarray(mask_u8) > 127
+    masked_f = img_f.copy()
+    # GRAY_FILL: pixel mascherati = 0.5 in [0,1] (nel guscio [-1,1] diventano 0.0).
+    masked_f[mask_bool] = 0.5
+
+    image_nchw = _nchw_normalized(img_f)
+    masked_nchw = _nchw_normalized(masked_f)
+
+    info_out = {}
+    session = _create_session(model_path, info_out, provider=_stage_provider(params))
+    reporter = _make_progress_reporter(params)
+    _publish_ort_info(info_out, params, reporter)
+    try:
+        inp = session.get_inputs()[0]
+        outs_image, session = _run_session(model_path, session,
+                                           {inp.name: _cast_input(image_nchw, inp)}, info_out)
+        image_latent = _extract_encoder_mean(outs_image, session.get_outputs())
+        inp = session.get_inputs()[0]
+        outs_masked, session = _run_session(model_path, session,
+                                            {inp.name: _cast_input(masked_nchw, inp)}, info_out)
+        masked_latent = _extract_encoder_mean(outs_masked, session.get_outputs())
+        return ({'image_latent': image_latent, 'masked_image_latent': masked_latent}, info_out)
+    finally:
+        del session
+        gc.collect()
+
+
+def _extract_unet_eps(outputs):
+    """Output UNet -> epsilon [1,4,128,128] (accetta anche layout HWC difensivo)."""
+    arr = np.asarray(outputs[0])
+    if arr.ndim != 4:
+        raise RuntimeError(f'Output UNet inatteso (rank {arr.ndim}): shape {arr.shape}')
+    if arr.shape[1] >= 4:
+        eps = arr[:, :4]
+    elif arr.shape[-1] >= 4:
+        eps = np.transpose(arr[..., :4], (0, 3, 1, 2))
+    else:
+        raise RuntimeError(f'Output UNet senza 4 canali: shape {arr.shape}')
+    return np.ascontiguousarray(eps.astype(np.float16))
+
+
+def _unet_input_map(session):
+    """Mappa ruolo -> nome input UNet (static batch 1): sample/timestep/hidden/text_embeds/time_ids."""
+    names = [inp.name for inp in session.get_inputs()]
+    mapping = {}
+    used = set()
+    for role, (exact, substrings) in _UNET_ROLES.items():
+        name = _pick_name([n for n in names if n not in used], (exact,), substrings)
+        if name is not None:
+            mapping[role] = name
+            used.add(name)
+    for required in ('sample', 'timestep', 'encoder_hidden_states', 'text_embeds', 'time_ids'):
+        if required not in mapping:
+            raise RuntimeError(f'Input UNet mancante: {required}. Input disponibili: {names}')
+    return mapping
+
+
+def run_sdxl_unet(request):
+    """Stadio: loop denoise CFG reale (2 chiamate batch 1 per step) DPM++ 2M Karras T27."""
+    params = request.get('params') or {}
+    model_path = params['model_path']
+    steps = int(params.get('steps', 20))
+    guidance = float(params.get('guidance', 5.5))
+    strength = float(params.get('strength', 0.98))
+    seed = int(params.get('seed', 0))
+
+    inputs = request['inputs']
+    image_latent = np.load(inputs['image_latent']).astype(np.float16)
+    masked_latent = np.load(inputs['masked_image_latent']).astype(np.float16)
+    mask_lat = np.load(inputs['mask_lat']).astype(np.float16)
+    pos_hidden = np.load(inputs['pos_hidden']).astype(np.float16)
+    pos_pooled = np.load(inputs['pos_pooled']).astype(np.float16)
+    neg_hidden = np.load(inputs['neg_hidden']).astype(np.float16)
+    neg_pooled = np.load(inputs['neg_pooled']).astype(np.float16)
+
+    scheduler = DPMpp2MKarrasScheduler()
+    plan = scheduler.make_plan(steps, strength)
+    sigmas = plan['sigmas']
+    timesteps = plan['timesteps']
+    solver = DPMSolverState(sigmas, lower_order_final=True)
+    rng = np.random.default_rng(max(int(seed), 0))
+    noise = rng.standard_normal(image_latent.shape).astype(np.float16)
+    latents = scheduler.add_noise(image_latent, noise, plan['start_sigma'])
+
+    time_ids = np.array([[1024, 1024, 0, 0, 1024, 1024]], dtype=np.float16)
+
+    info_out = {}
+    reporter = _make_progress_reporter(params)
+    session = _create_session(model_path, info_out, provider=_stage_provider(params))
+    _publish_ort_info(info_out, params, reporter)
+    total_steps = int(params.get('total_steps') or 7)
+    unet_step_index = int(params.get('unet_step_index') or 4)
+    n_steps = max(1, len(timesteps))
+    guidance_h = np.float16(guidance)
+    t_start = time.monotonic()
+    try:
+        in_map = _unet_input_map(session)
+        input_by_name = {inp.name: inp for inp in session.get_inputs()}
+        sample_inp = input_by_name[in_map['sample']]
+        timestep_inp = input_by_name[in_map['timestep']]
+        hidden_inp = input_by_name[in_map['encoder_hidden_states']]
+        embeds_inp = input_by_name[in_map['text_embeds']]
+        time_ids_inp = input_by_name[in_map['time_ids']]
+
+        for i, t_val in enumerate(timesteps):
+            sample9 = np.concatenate([latents, mask_lat, masked_latent], axis=1)
+            feed_base = {
+                sample_inp.name: _cast_input(sample9, sample_inp),
+                timestep_inp.name: _cast_input(np.array([int(t_val)], dtype=np.int64), timestep_inp),
+                time_ids_inp.name: _cast_input(time_ids, time_ids_inp),
+            }
+            feeds_u = dict(feed_base)
+            feeds_u[hidden_inp.name] = _cast_input(neg_hidden, hidden_inp)
+            feeds_u[embeds_inp.name] = _cast_input(neg_pooled, embeds_inp)
+            outs_u, session = _run_session(model_path, session, feeds_u, info_out)
+            eps_uncond = _extract_unet_eps(outs_u)
+
+            feeds_c = dict(feed_base)
+            feeds_c[hidden_inp.name] = _cast_input(pos_hidden, hidden_inp)
+            feeds_c[embeds_inp.name] = _cast_input(pos_pooled, embeds_inp)
+            outs_c, session = _run_session(model_path, session, feeds_c, info_out)
+            eps_cond = _extract_unet_eps(outs_c)
+
+            eps = (eps_uncond + guidance_h * (eps_cond - eps_uncond)).astype(np.float16)
+            latents = solver.step(latents, eps, step_index=i).astype(np.float16)
+
+            done_slot = max(0, unet_step_index) + (i + 1) / float(n_steps)
+            pct = min(95, round(100.0 * done_slot / max(1, total_steps)))
+            _reporter_update(
+                reporter,
+                phase='inference', stage='unet_run',
+                label=f'Running SDXL UNet step {i + 1}/{n_steps}...',
+                step=unet_step_index, total_steps=total_steps, percent=pct,
+            )
+        elapsed = time.monotonic() - t_start
+        print(f'[SDXL] UNet loop done in {elapsed:.2f}s (steps={len(timesteps)}/{steps} '
+              f'strength={strength:.3f} guidance={guidance:.2f})', file=sys.stderr, flush=True)
+        return {'latent': np.ascontiguousarray(latents.astype(np.float32))}, info_out
+    finally:
+        del session
+        gc.collect()
+
+
+def run_vae_decoder(request):
+    """Stadio: VAE decoder fp16 latente -> immagine uint8 RGB (clip((img+1)*127.5, 0, 255))."""
+    params = request.get('params') or {}
+    model_path = params['model_path']
+    latent = np.load(request['inputs']['latent']).astype(np.float32)
+    info_out = {}
+    session = _create_session(model_path, info_out, provider=_stage_provider(params))
+    reporter = _make_progress_reporter(params)
+    _publish_ort_info(info_out, params, reporter)
+    try:
+        inp = session.get_inputs()[0]
+        outputs, session = _run_session(model_path, session, {inp.name: _cast_input(latent, inp)}, info_out)
+        arr = np.asarray(outputs[0])
+        if arr.ndim == 4:
+            if arr.shape[1] in (3, 4):
+                img = np.transpose(arr[0], (1, 2, 0))
+            else:
+                img = arr[0]
+        else:
+            img = arr
+        img = img[..., :3].astype(np.float32)
+        if not np.isfinite(img).all():
+            img = np.nan_to_num(img, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32)
+        out_u8 = np.clip((img + 1.0) * 127.5, 0.0, 255.0).astype(np.uint8)
+        return {'image': np.ascontiguousarray(out_u8)}, info_out
+    finally:
+        del session
+        gc.collect()
+
+
+def run_onnx_upscaler(request):
+    """Stadio: RealESRGAN 2x/4x a tasselli in processo isolato (VRAM restituita all'uscita)."""
+    params = request.get('params') or {}
+    model_path = params['model_path']
+    scale = int(params.get('scale') or 2)
+    img_u8 = np.load(request['inputs']['image_u8'])
+    from upscaler_handler import OnnxUpscaler
+    upscaler = OnnxUpscaler(model_path, scale=scale, sdxl_tuned=True)
+    out = upscaler.run_tiled(np.ascontiguousarray(img_u8))
+    return {'image_u8': np.ascontiguousarray(out)}, {}
+
+
+_STAGE_HANDLERS = {
+    'sdxl_text_encoder_1': run_text_encoder_1,
+    'sdxl_text_encoder_2': run_text_encoder_2,
+    'sdxl_vae_encoder': run_vae_encoder,
+    'sdxl_unet': run_sdxl_unet,
+    'sdxl_vae_decoder': run_vae_decoder,
+    'onnx_upscaler': run_onnx_upscaler,
+}
+
+
+def _save_outputs(outputs, out_dir):
+    meta = {}
+    for name, arr in outputs.items():
+        filename = f'{name}.npy'
+        path = os.path.join(out_dir, filename)
+        np.save(path, np.ascontiguousarray(arr))
+        meta[name] = {'path': path, 'shape': list(np.asarray(arr).shape), 'dtype': str(np.asarray(arr).dtype)}
+    return meta
+
+
+def main(argv):
+    if len(argv) < 2:
+        print('Uso: sdxl_stage_worker.py <request.json>', file=sys.stderr, flush=True)
+        return 2
+    request_path = argv[1]
+    with open(request_path, 'r', encoding='utf-8') as fp:
+        request = json.load(fp)
+    result_path = request['result_path']
+    out_dir = request['out_dir']
+    result = {'ok': False}
+    try:
+        handler = _STAGE_HANDLERS.get(request.get('stage'))
+        if handler is None:
+            raise ValueError(f"Stadio sconosciuto: {request.get('stage')}")
+        outputs, info = handler(request)
+        os.makedirs(out_dir, exist_ok=True)
+        result = {'ok': True, 'outputs': _save_outputs(outputs, out_dir), 'ort_info': info or {}}
+    except Exception as err:
+        result = {'ok': False, 'error': str(err), 'trace': traceback.format_exc()[-2000:]}
+    try:
+        with open(result_path, 'w', encoding='utf-8') as fp:
+            json.dump(result, fp)
+    except OSError:
+        pass
+    return 0 if result.get('ok') else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

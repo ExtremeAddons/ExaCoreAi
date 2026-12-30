@@ -18,16 +18,19 @@
 _TREE_DESC = "ImageAIOrchestrator: punto d'ingresso unico (generazione intera e inpainting) su tone mapping/crop/upscale."
 
 
+import sys
+
 import numpy as np
 from PIL import Image
 
 from .context import PipelineContext
 from .tone_mapper import ToneMapper
 from .cropper import RegionCropper
-from .mask_ops import (build_outward_alpha as _build_outward_alpha,
-                       dilate_mask_u8 as _dilate_mask_u8,
+from .mask_ops import (dilate_mask_u8 as _dilate_mask_u8,
+                       distance_transform_outward as _distance_transform_outward,
                        split_mask_components, component_crop_mask)
 from .upscaler import AdaptiveUpscaler
+from .edge_band import apply_edge_band as _apply_edge_band
 from .spherical_projection import EquirectangularProjection, SphericalImageNormalizer
 
 
@@ -105,8 +108,7 @@ class ImageAIOrchestrator:
         una bbox gigante. Il wrap-around 360 è deciso una volta per job sull'intera maschera.
 
         Args:
-            feather_px (int): raggio esterno della sfumatura; usato per il pad minimo del crop
-                e per la dilatazione della maschera di inference.
+            feather_px (int): raggio esterno della sfumatura; usato per il pad minimo del crop.
 
         Returns:
             dict: stato del job con 'regions' (una voce per maschera separata) + chiavi legacy
@@ -222,30 +224,25 @@ class ImageAIOrchestrator:
                 rctx = PipelineContext()
                 rctx.original_shape = image_arr.shape
                 rctx.crop_coords = (x0, y0, x1, y1)
-                if allow_rectangular:
-                    rctx.crop_size = (x1 - x0, y1 - y0)
-                else:
-                    rctx.crop_size = (y1 - y0, y1 - y0)
+                rctx.crop_size = (x1 - x0, y1 - y0)
 
                 crop_img = work_img[y0:y1, x0:x1]
                 # Maschera della sola componente (esclude eventuali pixel estranei nel pad)
                 crop_mask = component_crop_mask(comp, y0, y1, x0, x1)
 
-            # Maschera di inference: dilatazione verso l'esterno, così il modello (OSOR)
-            # genera sfondo coerente anche sul bordo di contatto e sulla fascia di sfumatura.
-            dilate_for_feather = bool(getattr(self.engine, 'dilate_mask_for_feather', True))
-            if dilate_for_feather:
-                dilate_px = max(6, min(int(feather_px or 0), 24))
-            else:
-                dilate_px = 0
-            # Override manuale della dilatazione (funziona anche su engine con dilate_mask_for_feather=False)
-            extra_dilate = int(opts.get('dilate_px') or 0)
-            if max(dilate_px, extra_dilate) > 0:
-                infer_crop_mask = _dilate_mask_u8(crop_mask, max(dilate_px, extra_dilate))
+            # T28: maschera di inference = maschera utente esatta (nessuna dilatazione di
+            # feather; T27/SDXL Inpainting 1.0 validato cosi'). Solo un dilate_px esplicito
+            # nelle opzioni espande la maschera.
+            infer_pad = int(opts.get('dilate_px') or 0)
+            if infer_pad > 0:
+                infer_crop_mask = _dilate_mask_u8(crop_mask, infer_pad)
             else:
                 infer_crop_mask = (np.asarray(crop_mask) > 127).astype(np.uint8) * 255
 
             in_img = tone_mapper.forward(crop_img, rctx, mask_arr=infer_crop_mask)
+            # Sorgente tone-mappata alla risoluzione del crop: serve a fine pipeline per la
+            # correzione colore di bordo e per la copia forzata fuori-maschera (T27).
+            src_u8 = in_img
             in_mask = infer_crop_mask
             if in_mask.ndim == 3:
                 in_mask = in_mask[..., 0]
@@ -274,8 +271,8 @@ class ImageAIOrchestrator:
                 'infer_crop_mask': infer_crop_mask,
                 'in_img': in_img,
                 'in_mask': in_mask,
+                'src_u8': src_u8,
                 'out_u8': None,
-                'pred_alpha': None,
             }
             if tangent_frame is not None:
                 region['tangent_frame'] = tangent_frame
@@ -309,10 +306,6 @@ class ImageAIOrchestrator:
             out = self.engine.infer(image_u8=region['in_img'], mask_u8=region['in_mask'], prompt=prompt,
                                      engine_options=opts, reporter=reporter, **kwargs)
             region['out_u8'] = out
-            # Alpha predetto per-regione (OSOR Phase II): catturato dopo OGNI inference,
-            # perché l'engine lo sovrascrive a ogni chiamata (last_pred_alpha).
-            pa = getattr(self.engine, 'last_pred_alpha', None)
-            region['pred_alpha'] = np.array(pa, dtype=np.float32) if pa is not None else None
 
         # Seed realmente usato dall'engine: viene propagato nel job state e dalla
         # pipeline_worker nel risultato, così il chiamante può rigenerare lo stesso
@@ -371,6 +364,9 @@ class ImageAIOrchestrator:
                 rctx = region['ctx']
                 out_u8 = region['out_u8']
                 crop_mask = region['crop_mask']
+                infer_mask_src = region.get('infer_crop_mask')
+                if infer_mask_src is None:
+                    infer_mask_src = crop_mask
 
                 if opts.get('skip_upscaler'):
                     # Fast test: salto la super-risoluzione ONNX e uso un semplice Lanczos
@@ -378,37 +374,53 @@ class ImageAIOrchestrator:
                         out_u8 = np.array(Image.fromarray(out_u8).resize((target[0], target[1]), Image.LANCZOS))
                 else:
                     out_u8 = self.upscaler.resize_to_target(out_u8, target, reporter=reporter)
-                restored = tone_mapper.inverse(out_u8, rctx)
 
-                x0, y0, x1, y1 = rctx.crop_coords
-                src_crop = region.get('src_crop')
-                if src_crop is None:
-                    src_crop = work_img[y0:y1, x0:x1]
-                base_mask = region.get('infer_crop_mask')
-                if base_mask is None:
-                    base_mask = crop_mask
-                if target_size is None:
-                    if opts.get('match_exposure', True):
-                        restored = _match_exposure(src_crop, restored, base_mask)
-                    if rctx.is_hdr:
-                        hdr_cap = min(rctx.hdr_max, 100.0) if rctx.hdr_max > 0.0 else 100.0
-                        restored = np.clip(restored, 0.0, hdr_cap).astype(np.float32)
-                extra_alpha = None
-                pred_alpha = region.get('pred_alpha')
-                if pred_alpha is not None and opts.get('use_extra_alpha', True):
-                    try:
-                        pa = np.asarray(pred_alpha, dtype=np.float32)
-                        if pa.ndim == 3:
-                            pa = pa[..., 0]
-                        pa = np.array(Image.fromarray(pa, mode='F').resize((target[0], target[1]), Image.BILINEAR)).astype(np.float32)
-                        halo_px = max(48, int(feather_px or 0) + 24)
-                        extra_alpha = np.clip(pa * _build_outward_alpha(crop_mask, halo_px), 0.0, 1.0)
-                    except Exception:
-                        extra_alpha = None
+                # Correzione colore perimetrale (campo armonico) + copia forzata sorgente
+                # oltre la fascia di feather, in spazio sRGB uint8 PRIMA di ToneMapper.inverse.
+                src_u8 = region.get('src_u8')
+                mask_bool = np.asarray(infer_mask_src) > 127
+                if mask_bool.shape != out_u8.shape[:2]:
+                    mask_bool = np.array(Image.fromarray((mask_bool * 255).astype(np.uint8)).resize(
+                        (out_u8.shape[1], out_u8.shape[0]), Image.NEAREST)) > 127
+                src_t = src_u8
+                if src_t is not None and src_t.shape[:2] != out_u8.shape[:2]:
+                    src_t = np.array(Image.fromarray(src_t).resize(
+                        (out_u8.shape[1], out_u8.shape[0]), Image.LANCZOS))
+                crop_scale = max(1.0, max(out_u8.shape[0], out_u8.shape[1]) / 1024.0)
+                if feather_px and int(feather_px) > 0:
+                    eff_feather = int(round(int(feather_px) * crop_scale))
+                else:
+                    eff_feather = 0
+                if src_t is not None and opts.get('edge_color_blend', True):
+                    edge_band_px = int(opts.get('edge_band_px', 64) or 64)
+                    band_radius = eff_feather if eff_feather > 0 else edge_band_px
+                    out_u8, edge_stats = _apply_edge_band(
+                        out_u8, src_t, mask_bool, radius=band_radius, clamp=32.0,
+                        luma_tol=45.0, tint_tol=25.0, est_blur=16, agg_blur=9)
+                    print(f'[edge_band] radius={band_radius} offset_absmax={edge_stats["offset_absmax_levels"]} '
+                          f'gate_frac={edge_stats["gate_frac_boundary"]}',
+                          file=sys.stderr, flush=True)
+                if src_t is not None and opts.get('force_outside_src', True):
+                    out_u8 = out_u8.copy()
+                    if eff_feather > 0:
+                        # Con feather attivo la corona 0 < dist_out <= eff_feather mantiene
+                        # l'output del modello correto: l'alpha sfumato fonde in modo continuo
+                        # nella sorgente (niente taglio netto di 1 px); oltre la corona si
+                        # forza la sorgente.
+                        dist_out = _distance_transform_outward(mask_bool)
+                        far = dist_out > float(eff_feather)
+                        out_u8[far] = src_t[far]
+                    else:
+                        out_u8[~mask_bool] = src_t[~mask_bool]
+
+                restored = tone_mapper.inverse(out_u8, rctx)
+                if rctx.is_hdr:
+                    hdr_cap = min(rctx.hdr_max, 100.0) if rctx.hdr_max > 0.0 else 100.0
+                    restored = np.clip(restored, 0.0, hdr_cap).astype(np.float32)
 
                 patch_rgba = cropper.build_patch_rgba(
                     restored, crop_mask, is_float=is_float_work,
-                    feather_px=feather_px, extra_alpha=extra_alpha)
+                    feather_px=eff_feather)
 
                 frame = region.get('tangent_frame')
                 if frame is not None:
@@ -518,47 +530,3 @@ class ImageAIOrchestrator:
         else:
             dst[..., :3] = np.clip(np.rint(out_rgb), 0, 255).astype(np.uint8)
             dst[..., 3] = np.clip(np.rint(out_a * 255.0), 0, 255).astype(np.uint8)
-
-
-def _match_exposure(src_arr, out_arr, base_mask):
-    if src_arr is None or out_arr is None or base_mask is None:
-        return out_arr
-    if base_mask.ndim == 3:
-        base_mask = base_mask[..., 0]
-    if src_arr.shape[:2] != out_arr.shape[:2] or base_mask.shape[:2] != src_arr.shape[:2]:
-        return out_arr
-    masked = base_mask > 127
-    ring_radius = max(8, min(src_arr.shape[:2]) // 24)
-    ring = _dilate_mask_u8(base_mask, ring_radius) > 127
-    ring &= ~masked
-    if np.count_nonzero(ring) < 64:
-        ring = ~masked
-    if not np.any(ring):
-        return out_arr
-    src_f = src_arr.astype(np.float32)
-    out_f = out_arr.astype(np.float32)
-    luma_w = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
-    if src_f.ndim == 3 and src_f.shape[2] >= 3 and out_f.ndim == 3 and out_f.shape[2] >= 3:
-        src_luma = np.tensordot(src_f[..., :3], luma_w, axes=([-1], [0]))
-        out_luma = np.tensordot(out_f[..., :3], luma_w, axes=([-1], [0]))
-    else:
-        src_luma = src_f[..., 0] if src_f.ndim == 3 else src_f
-        out_luma = out_f[..., 0] if out_f.ndim == 3 else out_f
-    is_uint8 = out_arr.dtype == np.uint8
-    # Esclude solo neri/nulli: il cielo HDR molto luminoso resta nel riferimento
-    # (nessun tetto massimo sulla luminanza); fallback se troppo pochi.
-    valid = ring & (src_luma > 0.0001) & (out_luma > 0.0001)
-    if np.count_nonzero(valid) < 64:
-        valid = ring
-    src_med = float(np.median(src_luma[valid]))
-    out_med = float(np.median(out_luma[valid]))
-    factor = 1.0
-    if out_med > 1e-6:
-        factor = float(np.clip(src_med / out_med, 0.85, 1.18))
-    # Un solo fattore scalare su tutti i canali: il rapporto cromatico RGB resta intatto.
-    matched = out_f * factor
-    if is_uint8:
-        return np.clip(np.rint(matched), 0.0, 255.0).astype(np.uint8)
-    return np.maximum(matched, 0.0).astype(np.float32)
-
-

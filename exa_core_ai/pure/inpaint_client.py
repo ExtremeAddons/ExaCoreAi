@@ -31,6 +31,18 @@ from .py_bridge import bridge, close_bridge, get_open_bridge
 
 _CHAIN_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='inpaint-chain')
 
+# Unico motore di inpainting: SDXL 1.0 Inpainting 0.1 FP16 (T27), 4 moduli ONNX indipendenti.
+SDXL_INPAINT_MODEL_NAME = 'SDXL 1.0 Inpainting 0.1 FP16'
+_SDXL_MODULES = (
+    ('unet', 'sdxl_inpaint_01_unet', ('unet.onnx', 'unet.bin')),
+    ('vae', 'sdxl_vae_fp16', ('vae_encoder_fp16.onnx', 'vae_decoder_fp16.onnx')),
+    ('prompts', 'sdxl_inpaint_01_prompts', ('sdxl_inpaint_prompts.safetensors',)),
+    ('text_encoders', 'sdxl_text_encoders_fp16', (
+        'text_encoder_1_fp16.onnx', 'text_encoder_2_fp16.onnx', 'text_encoder_2_fp16_w01.bin',
+        os.path.join('tokenizer', 'vocab.json'), os.path.join('tokenizer', 'merges.txt'),
+        os.path.join('tokenizer_2', 'vocab.json'), os.path.join('tokenizer_2', 'merges.txt'))),
+)
+
 
 def shutdown_executors():
     """Spegne l'executor della catena (e lo ricrea per una eventuale ri-registrazione)."""
@@ -40,6 +52,18 @@ def shutdown_executors():
     except Exception:
         pass
     _CHAIN_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='inpaint-chain')
+
+# Unico motore di inpainting: SDXL 1.0 Inpainting 0.1 FP16 (T27), 4 moduli ONNX indipendenti.
+SDXL_INPAINT_MODEL_NAME = 'SDXL 1.0 Inpainting 0.1 FP16'
+_SDXL_MODULES = (
+    ('unet', 'sdxl_inpaint_01_unet', ('unet.onnx', 'unet.bin')),
+    ('vae', 'sdxl_vae_fp16', ('vae_encoder_fp16.onnx', 'vae_decoder_fp16.onnx')),
+    ('prompts', 'sdxl_inpaint_01_prompts', ('sdxl_inpaint_prompts.safetensors',)),
+    ('text_encoders', 'sdxl_text_encoders_fp16', (
+        'text_encoder_1_fp16.onnx', 'text_encoder_2_fp16.onnx', 'text_encoder_2_fp16_w01.bin',
+        os.path.join('tokenizer', 'vocab.json'), os.path.join('tokenizer', 'merges.txt'),
+        os.path.join('tokenizer_2', 'vocab.json'), os.path.join('tokenizer_2', 'merges.txt'))),
+)
 
 
 def _chained(fut, fn):
@@ -164,47 +188,43 @@ class InpaintClient:
         # la VRAM del contesto CUDA/cuDNN di ONNX Runtime e la RAM dell'heap glibc.
         _CHAIN_EXECUTOR.submit(close_bridge, get_default_runtime())
 
-    def list_models(self):
-        """Ritorna i modelli di inpainting installati ([] se la config non c'è).
-
-        Supporta modelli ONNX a file singolo e modelli a cartella
-        (es. OSOR SDXL: cartella con unet.onnx, oppure asset `unet.onnx`);
-        il nome in UI viene dal 'label' del manifest quando presente.
-        """
+    @staticmethod
+    def _installed_sdxl_bundle():
+        """Bundle dei 4 moduli SDXL installati (dict path per modulo) oppure None se incompleto."""
         try:
             models = LocalConfigReader().get_models(model_type='inpainting')
         except (FileNotFoundError, KeyError, RuntimeError):
-            return []
+            return None
+        paths = {m['name']: m.get('path') for m in models if m.get('path')}
+        bundle = {}
+        for key, module_name, required in _SDXL_MODULES:
+            folder = paths.get(module_name)
+            if not folder or not os.path.isdir(folder):
+                return None
+            if not all(os.path.isfile(os.path.join(folder, name)) for name in required):
+                return None
+            bundle[key] = folder
+        return bundle
 
-        results = []
-        seen = set()
-        for m in models:
-            name, path = m['name'], m['path']
-            if not path:
-                continue
-            norm = path.replace('\\', '/').rstrip('/')
-            if os.path.isdir(path):
-                key = ('folder', norm)
-                fallback = _model_display_fallback(path, name)
-                display = _read_manifest_label(path, fallback)
-                target = path
-            elif name.lower().endswith('unet.onnx'):
-                folder = os.path.dirname(path)
-                key = ('folder', os.path.dirname(norm))
-                fallback = os.path.basename(folder) or name
-                display = _read_manifest_label(folder, fallback)
-                target = folder
-            else:
-                if not name.lower().endswith('.onnx'):
-                    continue
-                key = ('file', norm)
-                display = _read_manifest_label(path, name)
-                target = path
-            if key in seen:
-                continue
-            seen.add(key)
-            results.append({'name': display, 'path': target})
-        return results
+    def list_models(self):
+        """Ritorna l'unico motore di inpainting disponibile: SDXL 1.0 Inpainting 0.1 FP16.
+
+        Il 'path' è il bundle dei 4 moduli ONNX (unet, vae, prompts, text_encoders);
+        lista vuota se il pacchetto non è installato/incompleto.
+        """
+        bundle = self._installed_sdxl_bundle()
+        if bundle is None:
+            return []
+        return [{'name': SDXL_INPAINT_MODEL_NAME, 'path': bundle}]
+
+    def _resolve_model_path(self, model_name, model_path):
+        """Risolve il modello: path esplicito, bundle SDXL installato (unico motore), altrimenti lookup legacy."""
+        if model_path:
+            return model_path
+        bundle = self._installed_sdxl_bundle()
+        if bundle is not None:
+            return bundle
+        return LocalConfigReader().get_asset(model_name)
 
     @staticmethod
     def _resolve_upscaler_paths():
@@ -250,8 +270,7 @@ class InpaintClient:
         Returns:
             tuple: (result_bytes, result_dtype_str, result_shape).
         """
-        if model_path is None:
-            model_path = LocalConfigReader().get_asset(model_name)
+        model_path = self._resolve_model_path(model_name, model_path)
         instance_id = self._get_or_create_worker(model_path)
         kwargs = {
             'image_dtype': dtype,
@@ -297,8 +316,7 @@ class InpaintClient:
         Se l'istanza worker non è già calda, l'instantiation (caricamento modello)
         resta asincrona e la catena si risolve con il risultato di prepare_step.
         """
-        if model_path is None:
-            model_path = LocalConfigReader().get_asset(model_name)
+        model_path = self._resolve_model_path(model_name, model_path)
         kwargs = {'image_dtype': dtype, 'shape': shape, 'wrap_x': wrap_x, 'feather_px': feather_px}
         if engine_options is not None:
             kwargs['engine_options'] = engine_options

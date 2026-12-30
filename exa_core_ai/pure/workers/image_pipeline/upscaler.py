@@ -129,12 +129,16 @@ class AdaptiveUpscaler:
         cur_h, cur_w = img_u8.shape[:2]
         ratio = max(tgt_w / cur_w, tgt_h / cur_h)
 
-        if ratio > 2.2:
-            chosen = self.upscaler_4x or self.upscaler_2x
-        elif ratio > 1.25:
+        # T28: scelta adattiva in base alla misura del crop (t_size):
+        # fino a 1024 px nessun upscaler; 1025..4096 RealESRGAN_x2plus (validato T27);
+        # oltre 4096 (ritagli enormi su HDRI 16K) RealESRGAN_x4plus. Poi Lanczos esatto.
+        max_target = max(tgt_w, tgt_h)
+        if max_target <= 1024:
+            chosen = None
+        elif max_target <= 4096:
             chosen = self.upscaler_2x or self.upscaler_4x
         else:
-            chosen = None
+            chosen = self.upscaler_4x or self.upscaler_2x
 
         if chosen is not None:
             if reporter is not None:

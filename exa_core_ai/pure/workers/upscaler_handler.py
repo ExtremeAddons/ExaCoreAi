@@ -40,10 +40,12 @@ class OnnxUpscaler(BaseUpscaler):
         default_overlap (int): zona di blending tra tile adiacenti.
     """
 
-    def __init__(self, model_path=None, scale=None, tile_size=None, overlap=None, provider=None):
+    def __init__(self, model_path=None, scale=None, tile_size=None, overlap=None, provider=None,
+                 sdxl_tuned=False):
         self.model_path = model_path
         self.scale = scale
         self.provider = provider
+        self.sdxl_tuned = bool(sdxl_tuned)
         self._active_session = None
         if scale == 4:
             self.default_tile_size = int(tile_size or 256)
@@ -55,6 +57,20 @@ class OnnxUpscaler(BaseUpscaler):
         if self.model_path:
             return resolve_ort_cache_dir(self.model_path)
         return None
+
+    def _create_session(self):
+        cache_dir = self._cache_dir()
+        if self.sdxl_tuned:
+            return create_ort_session(
+                self.model_path,
+                provider=self.provider,
+                cache_dir=cache_dir,
+                platform_preferred=True,
+                disable_mem_pattern=True,
+                cudnn_conv_algo='DEFAULT',
+                arena_shrinkage=True,
+            )
+        return create_ort_session(self.model_path, provider=self.provider, cache_dir=cache_dir)
 
     def _run_with_session(self, session, img_u8):
         """Esegue un tile (o l'immagine intera) sulla sessione fornita e restituisce uint8 HxWxC."""
@@ -91,7 +107,7 @@ class OnnxUpscaler(BaseUpscaler):
         if self._active_session is not None:
             return self._run_with_session(self._active_session, img_u8)
 
-        sess = create_ort_session(self.model_path, provider=self.provider, cache_dir=self._cache_dir())
+        sess = self._create_session()
         try:
             return self._run_with_session(sess, img_u8)
         finally:
@@ -112,7 +128,7 @@ class OnnxUpscaler(BaseUpscaler):
         if self._active_session is not None:
             return super().run_tiled(img_u8, tile_size=ts, overlap=ov)
 
-        sess = create_ort_session(self.model_path, provider=self.provider, cache_dir=self._cache_dir())
+        sess = self._create_session()
         self._active_session = sess
         try:
             return super().run_tiled(img_u8, tile_size=ts, overlap=ov)
@@ -124,8 +140,7 @@ class OnnxUpscaler(BaseUpscaler):
     def open_session(self):
         """Apre e trattiene la sessione ONNX (es. per tutto il loop upscale di un job)."""
         if self._active_session is None:
-            self._active_session = create_ort_session(self.model_path, provider=self.provider,
-                                                     cache_dir=self._cache_dir())
+            self._active_session = self._create_session()
         return self._active_session
 
     def close_session(self):
@@ -133,6 +148,33 @@ class OnnxUpscaler(BaseUpscaler):
         if self._active_session is not None:
             self._active_session = None
             gc.collect()
+
+
+class StageUpscaler(BaseUpscaler):
+    """Upscaler ONNX eseguito in un processo figlio isolato (VRAM restituita alla fine dello stadio).
+
+    Espone la stessa interfaccia di OnnxUpscaler usata da AdaptiveUpscaler (run_tiled/
+    close_session/model_path/scale) ma delega l'esecuzione allo StageRunner SDXL.
+    """
+
+    def __init__(self, model_path, scale, runner, provider=None):
+        self.model_path = model_path
+        self.scale = int(scale)
+        self.runner = runner
+        self.provider = provider
+
+    def run(self, img_u8):
+        return self.run_tiled(img_u8)
+
+    def run_tiled(self, img_u8, tile_size=None, overlap=None):
+        params = {'model_path': self.model_path, 'scale': self.scale}
+        if self.provider:
+            params['provider'] = self.provider
+        res = self.runner.run('onnx_upscaler', inputs={'image_u8': np.ascontiguousarray(img_u8)}, params=params)
+        return np.ascontiguousarray(res['outputs']['image_u8'])
+
+    def close_session(self):
+        return None
 
 
 def _collect_onnx_paths(root):
