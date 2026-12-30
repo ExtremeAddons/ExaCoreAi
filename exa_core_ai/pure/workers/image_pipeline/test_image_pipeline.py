@@ -1056,7 +1056,8 @@ def test_onnx_upscaler_run_tiled_batch_single_session():
             return [StubOutput()]
 
         def run(self, output_names, feeds):
-            return [feeds['input']]
+            inp = feeds['input']
+            return [np.repeat(np.repeat(inp, 2, axis=2), 2, axis=3)]
 
     def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
         creations['n'] += 1
@@ -1071,7 +1072,9 @@ def test_onnx_upscaler_run_tiled_batch_single_session():
                 rng.integers(0, 255, (48, 80, 3), dtype=np.uint8)]
         outs = up.run_tiled_batch(imgs)
         assert creations['n'] == 1, f"una sola sessione attesa per il gruppo, create {creations['n']}"
-        assert len(outs) == 2 and outs[0].shape == imgs[0].shape and outs[1].shape == imgs[1].shape
+        assert len(outs) == 2
+        assert outs[0].shape == (imgs[0].shape[0] * 2, imgs[0].shape[1] * 2, 3)
+        assert outs[1].shape == (imgs[1].shape[0] * 2, imgs[1].shape[1] * 2, 3)
         assert up._active_session is None
         print("[OK] OnnxUpscaler.run_tiled_batch: una sola sessione per immagini miste")
     finally:
@@ -1684,14 +1687,15 @@ def test_adaptive_max_tangent_size_12k_16k():
 
 
 def test_hd_detail_tile_refinement_grid_and_mask_only():
-    """Rifinitura HD: griglia compatta 1024+overlap 192, default 16 step / strength 0.26, solo write_mask."""
+    """Rifinitura HD: griglia compatta 1024+overlap 128, default 12 step / strength 0.25, solo write_mask."""
     from image_pipeline.hd_detail import (OVERLAP, HD_FEATHER_COVER_MAX, compact_tile_starts,
                                           compact_tile_grid, active_tile_boxes,
                                           refine_tiles_with_engine)
 
-    assert OVERLAP == 192 and HD_FEATHER_COVER_MAX == 96
+    assert OVERLAP == 128 and HD_FEATHER_COVER_MAX == 96
     assert compact_tile_starts(1024, 0, 1024) == [0]
     assert compact_tile_starts(2048, 0, 2048) == [0, 512, 1024]
+    assert compact_tile_starts(1920, 0, 1920, tile=1024, overlap=128) == [0, 896]
     # bbox piccolo: un solo tassello centrato sul bbox e clampato dentro l'immagine
     assert compact_tile_starts(4096, 2000, 2100, tile=1024, overlap=192) == [1538]
     assert compact_tile_starts(4096, 0, 100, tile=1024, overlap=192) == [0]
@@ -1730,7 +1734,7 @@ def test_hd_detail_tile_refinement_grid_and_mask_only():
     call = eng.calls[0]
     assert call['tiles'].shape[1:] == (64, 64, 3) and call['masks'].shape[1:] == (64, 64)
     assert call['prompt'] == 'detail p'
-    assert call['opts'] == {'steps': 16, 'strength': 0.26, 'seed': 77, 'guidance': 5.5}
+    assert call['opts'] == {'steps': 12, 'strength': 0.25, 'seed': 77, 'guidance': 5.5}
     sub_mask = mask[y0:y1, x0:x1]
     tile_in = call['tiles'][0][:y1 - y0, :x1 - x0]
     assert np.array_equal(tile_in[~sub_mask], src[y0:y1, x0:x1][~sub_mask]), \
@@ -1739,7 +1743,7 @@ def test_hd_detail_tile_refinement_grid_and_mask_only():
     assert set(np.unique(call['masks'][0])) <= {0, 255}
     assert np.array_equal(result[~mask], out[~mask]), "fuori maschera l'output resta intatto"
     assert bool(np.all(result[mask] == 180)), "dentro maschera ricomposizione pesata dei tasselli"
-    print("[OK] hd_detail: griglia compatta (overlap 192), default 16 step / strength 0.26, solo write_mask")
+    print("[OK] hd_detail: griglia compatta (overlap 128), default 12 step / strength 0.25, solo write_mask")
 
 
 def test_hd_detail_feather_continuity_and_extra_infer_mask():
@@ -1860,7 +1864,7 @@ def test_finish_hd_detail_activates_above_2048_and_saves_prompt():
     assert call['prompt'] == 'sharp details'
     assert all(s == (1024, 1024, 3) for s in call['shapes'])
     assert all(s == (1024, 1024) for s in call['mask_shapes'])
-    assert call['opts']['strength'] == 0.26 and call['opts']['steps'] == 16
+    assert call['opts']['strength'] == 0.25 and call['opts']['steps'] == 12
     assert call['opts']['guidance'] == 5.7 and call['opts']['seed'] != 65
     assert any(u.get('label') == 'Refining HD details...' for u in reporter.updates)
 
@@ -1929,7 +1933,7 @@ def test_infer_local_inpainting_batches_regions_via_infer_tiles():
 
 
 def test_finish_multi_region_hd_2048_batched_and_second_upscale():
-    """finish multi-regione >2048: HD a 2048 (meno tasselli), 1 batch infer_tiles, secondo upscale esatto."""
+    """finish multi-regione >2048: HD a 1920 (max 2x2, meno tasselli), 1 batch infer_tiles, secondo upscale esatto."""
     from PIL import Image
     from image_pipeline.orchestrator import ImageAIOrchestrator
     from image_pipeline.upscaler import AdaptiveUpscaler, BaseUpscaler
@@ -1994,7 +1998,7 @@ def test_finish_multi_region_hd_2048_batched_and_second_upscale():
     hd_calls = [c for c in eng.tile_calls if c['phase'] == 'finishing']
     assert len(hd_calls) == 1, f"attesa 1 sola chiamata hd_detail batch, ottenute {len(hd_calls)}"
     hd_call = hd_calls[0]
-    assert hd_call['opts']['steps'] == 16 and hd_call['opts']['strength'] == 0.26
+    assert hd_call['opts']['steps'] == 12 and hd_call['opts']['strength'] == 0.25
     assert hd_call['tile_label'] == 'Refining HD details'
     assert all(s == (1024, 1024, 3) for s in hd_call['shapes'])
     assert hd_call['seeds'] is not None and len(hd_call['seeds']) == hd_call['n']
@@ -2006,7 +2010,7 @@ def test_finish_multi_region_hd_2048_batched_and_second_upscale():
         tw, th = r['ctx'].crop_size
         target_max = max(int(tw), int(th))
         eff_feather = int(round(24 * max(1.0, target_max / 1024.0)))
-        detail_wh = ImageAIOrchestrator._detail_size_for_target((int(tw), int(th)), 2048)
+        detail_wh = ImageAIOrchestrator._detail_size_for_target((int(tw), int(th)), 1920)
         detail_max = max(detail_wh)
         eff_detail = (int(round(eff_feather * (detail_max / float(target_max))))
                       if eff_feather > 0 and target_max > 0 else 0)
@@ -2017,9 +2021,9 @@ def test_finish_multi_region_hd_2048_batched_and_second_upscale():
         m4096 = ImageAIOrchestrator._resize_bool_mask(cm, (4096, 4096))
         expected_4096 += len(active_tile_boxes(m4096))
     assert hd_call['n'] == expected_2048, \
-        f"tasselli attesi a 2048: {expected_2048}, ricevuti {hd_call['n']}"
+        f"tasselli attesi a 1920: {expected_2048}, ricevuti {hd_call['n']}"
     assert expected_2048 < expected_4096, \
-        f"hd_detail a 2048 deve usare meno tasselli di 4096 ({expected_2048} vs {expected_4096})"
+        f"hd_detail a 1920 deve usare meno tasselli di 4096 ({expected_2048} vs {expected_4096})"
 
     assert len(up2.batch_calls) == 2, \
         f"attese 2 chiamate batch x2plus (primo + secondo stadio), ottenute {len(up2.batch_calls)}"
@@ -2035,7 +2039,7 @@ def test_finish_multi_region_hd_2048_batched_and_second_upscale():
     assert abs(near - 150) <= 2, f"dentro la fascia feather atteso contenuto HD (~150), ottenuto {near}"
     far = int(out[700, 1350, 0])
     assert far == 80, f"oltre eff_feather attesa la sorgente (80), ottenuto {far}"
-    print(f"[OK] finish multi-regione HD: {hd_call['n']} tasselli a 2048 (< {expected_4096} a 4096), "
+    print(f"[OK] finish multi-regione HD: {hd_call['n']} tasselli a 1920 (< {expected_4096} a 4096), "
           f"1 batch infer_tiles, secondo x2plus esatto, feather near={near} far={far}")
 
 
@@ -2395,103 +2399,164 @@ def test_merge_nearby_components_islands_and_wrap():
     print("[OK] merge_nearby_components: isole vicine/angolo assorbite, wrap_x su 0/360, split puro invariato")
 
 
-def test_sliced_tangent_specs_infer_mask_covers_adjacent_slices():
-    """_sliced_tangent_specs: infer_mask copre le fette adiacenti nel padding, crop_mask la sola fetta."""
-    h, w = 512, 1024
-    img = np.full((h, w, 3), 90, np.uint8)
-    mask = np.zeros((h, w), dtype=np.uint8)
-    u0, u1 = int(0.28 * w), int(0.83 * w)
-    mask[250:262, u0:u1] = 255
-    orch = ImageAIOrchestrator(StubEngine(size=(256, 256)))
-    state = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8)
-    regions = state['regions']
-    assert len(regions) >= 3, f"attese piu' fette, ottenute {len(regions)}"
-    any_extra = False
-    for r in regions:
-        crop = np.asarray(r['crop_mask']) > 127
-        infer = np.asarray(r['infer_crop_mask']) > 127
-        assert crop.shape == infer.shape
-        assert bool(crop.any()), "ogni fetta deve avere la propria crop_mask locale"
-        assert bool(np.all(infer[crop])), "crop_mask deve essere un sottoinsieme di infer_crop_mask"
-        any_extra = any_extra or bool(np.any(infer & ~crop))
-    assert any_extra, "infer_crop_mask deve coprire le fette adiacenti visibili nel padding"
-    print("[OK] sliced tangent specs: infer_crop_mask copre le fette adiacenti, crop_mask resta locale")
-
-
-def test_spherical_tiling_wide_mask_no_cuts_no_steps():
-    """Opzione A: maschera ~198 gradi -> fette tangenti (~60°, overlap ~10°), niente tagli né gradini."""
-    class IdentityEngine(BaseAIEngine):
-        """Engine identita': il risultato e' il round-trip delle proiezioni (verifica geometria)."""
-
+def test_wide_equirect_180_270_single_region_letterbox_roundtrip():
+    """Maschere 180/270 gradi (anche a cavallo 0/360): 1 sola regione wide con letterbox 1:1, zero tagli."""
+    class Identity1024Engine(BaseAIEngine):
         @property
         def native_size(self):
-            return (512, 512)
-
-        def resolve_infer_size(self, crop_wh, engine_options=None):
-            return crop_wh
+            return (1024, 1024)
 
         def infer(self, image_u8=None, mask_u8=None, prompt="", **kwargs):
             return image_u8.copy()
 
+    def reconstruct(patch, placement, h, w, dtype):
+        x0, y0, x1, y1 = placement['crop_coords']
+        full = np.zeros((h, w, 4), dtype=dtype)
+        pw = x1 - x0
+        dst_x0 = (x0 - placement['shift_x']) % w
+        if dst_x0 + pw <= w:
+            full[y0:y1, dst_x0:dst_x0 + pw] = patch
+        else:
+            first = w - dst_x0
+            full[y0:y1, dst_x0:w] = patch[:, :first]
+            full[y0:y1, 0:pw - first] = patch[:, first:]
+        return full
+
     h, w = 512, 1024
     yy = np.linspace(0, 255, h)[:, None]
-    xx = np.linspace(0, 255, w)[None, :]
+    xx = (127.5 + 100.0 * np.sin(2.0 * np.pi * np.arange(w) / float(w))).astype(np.uint8)[None, :]
     img = np.zeros((h, w, 3), dtype=np.uint8)
     img[..., 0] = np.broadcast_to(xx, (h, w)).astype(np.uint8)
     img[..., 1] = np.broadcast_to(yy, (h, w)).astype(np.uint8)
     img[..., 2] = 120
-    u0, u1 = int(0.28 * w), int(0.83 * w)
-    mask = np.zeros((h, w), dtype=np.uint8)
-    mask[250:262, u0:u1] = 255
-    assert (u1 - u0) / float(w) * 360.0 > 190.0, "la maschera di test deve coprire ~198 gradi"
 
-    orch = ImageAIOrchestrator(IdentityEngine())
-    state = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8)
-    regions = state['regions']
-    assert len(regions) >= 3, f"attese piu' fette per ~198 gradi, ottenute {len(regions)}"
-    assert {r.get('group_id') for r in regions} == {1}, "tutte le fette devono condividere lo stesso group_id"
-    for r in regions:
-        assert 'tangent_frame' in r, "fetta attesa su tela tangente"
-        assert not r['tangent_frame'].clipped, "nessuna fetta deve essere tagliata"
-        assert r['tangent_frame'].tan_half_fov <= float(np.tan(1.08)) + 1e-6, "max_half_fov 1.08 rispettato"
-    assert regions[0]['slice_overlap_px'] == 0, "prima fetta senza rampa di ingresso"
-    assert all(r['slice_overlap_px'] > 0 for r in regions[1:]), "fette successive con overlap"
-    assert len({float(r['ctx'].exposure_scale) for r in regions}) == 1, "esposizione condivisa fra le fette"
+    cases = []
+    m180 = np.zeros((h, w), dtype=np.uint8)
+    m180[250:262, int(0.25 * w):int(0.75 * w)] = 255
+    cases.append(('180', m180))
+    m270 = np.zeros((h, w), dtype=np.uint8)
+    m270[250:262, int(0.17 * w):int(0.17 * w) + int(0.75 * w)] = 255
+    cases.append(('270', m270))
+    m270_wrap = np.zeros((h, w), dtype=np.uint8)
+    m270_wrap[250:262, int(0.60 * w):] = 255
+    m270_wrap[250:262, :int(0.60 * w) + int(0.75 * w) - w] = 255
+    cases.append(('270_wrap', m270_wrap))
 
-    orch.infer_local_inpainting(state)
-    out = orch.finish_local_inpainting(state, feather_px=8, return_cropped=False)
-    assert out.shape == (h, w, 4)
-    # Nessun taglio: tutti i pixel della maschera coperti (e interno opaco).
-    assert bool((out[250:262, u0:u1, 3] >= 128).all()), "maschera larga tagliata dal tiling"
-    assert bool((out[252:260, u0 + 2:u1 - 2, 3] == 255).all()), "interno della maschera non opaco"
-    # Nessun gradino negli overlap: con engine identita' il round-trip riproduce la sorgente.
-    inner = out[252:260, u0 + 8:u1 - 8, :3].astype(np.float32)
-    ref = img[252:260, u0 + 8:u1 - 8].astype(np.float32)
-    diff = np.abs(inner - ref)
-    assert float(diff.mean()) < 4.0, f"round-trip tiling troppo disturbato: {float(diff.mean()):.2f}"
-    jumps = np.abs(np.diff(inner.mean(axis=(0, 2))))
-    assert float(jumps.max()) < 6.0, f"gradino negli overlap: salto max {float(jumps.max()):.2f}"
+    for label, mask in cases:
+        orch = ImageAIOrchestrator(Identity1024Engine())
+        state = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8)
+        regions = state['regions']
+        assert len(regions) == 1, f"{label}: attesa 1 sola regione wide, ottenute {len(regions)}"
+        r = regions[0]
+        assert 'tangent_frame' not in r and r.get('tangent_frame') is None, \
+            f"{label}: la regione wide non deve usare un frame tangente"
+        assert 'eq_shift_x' in r, f"{label}: eq_shift_x deve essere valorizzato"
+        assert 'group_id' not in r and 'slice_overlap_px' not in r, f"{label}: nessuna fetta residua"
+        assert r['in_img'].shape[:2] == (1024, 1024), \
+            f"{label}: in_img deve essere letterboxato 1:1 a 1024x1024, {r['in_img'].shape}"
+        assert r['in_mask'].shape == (1024, 1024)
+        box = r.get('letterbox_box')
+        assert box is not None, f"{label}: letterbox_box atteso per un crop rettangolare"
+        lx0, ly0, lx1, ly1 = box
+        outside = np.ones((1024, 1024), dtype=bool)
+        outside[ly0:ly1, lx0:lx1] = False
+        assert bool((r['in_mask'][outside] == 0).all()), \
+            f"{label}: la maschera deve essere 0 nelle fasce di padding"
+        fit_w, fit_h = lx1 - lx0, ly1 - ly0
+        cw, ch = r['src_u8'].shape[1], r['src_u8'].shape[0]
+        assert abs(fit_w / float(fit_h) - cw / float(ch)) <= 1e-2, \
+            f"{label}: proporzioni alterate dal letterbox ({fit_w}x{fit_h} vs {cw}x{ch})"
 
-    # return_cropped con piu' fette: pezza compatta sul bbox alpha>0, ricostruzione esatta.
-    state2 = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8)
-    orch.infer_local_inpainting(state2)
-    patch, placement = orch.finish_local_inpainting(state2, feather_px=8, return_cropped=True)
-    assert patch.shape[1] < w and patch.shape[0] < h, f"pezza tiled attesa compatta: {patch.shape}"
-    x0, y0, x1, y1 = placement['crop_coords']
-    pw = x1 - x0
-    dst_x0 = (x0 - placement['shift_x']) % w
-    rec = np.zeros((h, w, 4), dtype=out.dtype)
-    if dst_x0 + pw <= w:
-        rec[y0:y1, dst_x0:dst_x0 + pw] = patch
-    else:
-        first = w - dst_x0
-        rec[y0:y1, dst_x0:w] = patch[:, :first]
-        rec[y0:y1, 0:pw - first] = patch[:, first:]
-    assert np.array_equal(rec[..., 3], out[..., 3]), "alpha ricostruito diverso (patch compatta tiled)"
-    sel = out[..., 3] > 0
-    assert np.array_equal(rec[sel], out[sel]), "patch compatta tiled != tela piena (pixel con alpha>0)"
-    print(f"[OK] Tiling sferico ~198 gradi: {len(regions)} fette, niente tagli, "
-          f"diff media {float(diff.mean()):.2f}, salto max {float(jumps.max()):.2f}")
+        orch.infer_local_inpainting(state)
+        out_full = orch.finish_local_inpainting(state, feather_px=8, return_cropped=False)
+        assert out_full.shape == (h, w, 4), f"{label}: shape output {out_full.shape}"
+        mask_bool = mask > 127
+        assert bool((out_full[..., 3][mask_bool] >= 128).all()), \
+            f"{label}: maschera larga tagliata dalla regione wide"
+        row_mask = mask[256] > 127
+        interior = row_mask.copy()
+        for k in range(1, 11):
+            interior &= np.roll(row_mask, k) & np.roll(row_mask, -k)
+        inner = out_full[252:260][:, interior, :3].astype(np.float32)
+        ref = img[252:260][:, interior].astype(np.float32)
+        diff = np.abs(inner - ref)
+        assert float(diff.mean()) < 5.0, f"{label}: round-trip wide disturbato ({float(diff.mean()):.2f})"
+        means = out_full[252:260, :, :3].astype(np.float32).mean(axis=(0, 2))
+        pair_ok = interior & np.roll(interior, -1)
+        jumps = np.abs(means - np.roll(means, -1))[pair_ok]
+        assert float(jumps.max()) < 6.0, f"{label}: gradino nella regione wide ({float(jumps.max()):.2f})"
+
+        state2 = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8)
+        orch.infer_local_inpainting(state2)
+        patch, placement = orch.finish_local_inpainting(state2, feather_px=8, return_cropped=True)
+        rec = reconstruct(patch, placement, h, w, out_full.dtype)
+        assert np.array_equal(rec[..., 3], out_full[..., 3]), \
+            f"{label}: alpha ricostruito diverso (return_cropped)"
+        sel = out_full[..., 3] > 0
+        assert np.array_equal(rec[sel], out_full[sel]), \
+            f"{label}: patch compatta wide != tela piena (pixel con alpha>0)"
+
+    # HDR float32: la regione wide unica resta finita e opaca dentro la maschera.
+    h2, w2 = 256, 512
+    rng = np.random.default_rng(21)
+    img_hdr = (rng.random((h2, w2, 3)).astype(np.float32) * 0.4) + 0.05
+    img_hdr[130:150, 100:140, :] = 20.0
+    mask_hdr = np.zeros((h2, w2), dtype=np.uint8)
+    mask_hdr[125:135, int(0.17 * w2):int(0.17 * w2) + int(0.75 * w2)] = 255
+    orch_hdr = ImageAIOrchestrator(Identity1024Engine())
+    state_hdr = orch_hdr.prepare_local_inpainting(img_hdr, mask_hdr, wrap_x=True, feather_px=8)
+    assert len(state_hdr['regions']) == 1, "HDR wide: attesa 1 sola regione"
+    assert state_hdr['regions'][0]['in_img'].shape[:2] == (1024, 1024)
+    orch_hdr.infer_local_inpainting(state_hdr)
+    out_hdr = orch_hdr.finish_local_inpainting(state_hdr, feather_px=8, return_cropped=False)
+    assert out_hdr.dtype == np.float32 and out_hdr.shape == (h2, w2, 4)
+    assert np.isfinite(out_hdr).all(), "output HDR non finito dopo la regione wide"
+    u0, u1 = int(0.17 * w2), int(0.17 * w2) + int(0.75 * w2)
+    assert bool((out_hdr[125:135, u0:u1, 3] >= 0.5).all()), \
+        "maschera HDR larga tagliata dalla regione wide"
+    print("[OK] Regione wide 180/270 gradi (anche wrap 0/360): 1 regione, letterbox 1:1, zero tagli/gradini (HDR ok)")
+
+
+def test_letterbox_to_target_preserves_aspect_and_mask():
+    """_letterbox_to_target: ratio 1:1 esatto, maschera 0 sul padding, rapporti estremi sicuri, quadrati intatti."""
+    from image_pipeline.orchestrator import ImageAIOrchestrator as Orch
+
+    img = np.full((256, 512, 3), 200, dtype=np.uint8)
+    mask = np.full((256, 512), 255, dtype=np.uint8)
+    padded_img, padded_mask, box = Orch._letterbox_to_target(img, mask, (1024, 1024))
+    assert padded_img.shape == (1024, 1024, 3)
+    assert padded_mask.shape == (1024, 1024)
+    lx0, ly0, lx1, ly1 = box
+    fit_w, fit_h = lx1 - lx0, ly1 - ly0
+    cw, ch = img.shape[1], img.shape[0]
+    assert abs(fit_w / float(fit_h) - cw / float(ch)) <= 1e-3, "rapporto 1:1 non preservato"
+    assert (lx0, ly0, lx1, ly1) == (0, 256, 1024, 768), f"box di letterbox inatteso: {box}"
+    outside = np.ones(padded_mask.shape, dtype=bool)
+    outside[ly0:ly1, lx0:lx1] = False
+    assert bool((padded_mask[outside] == 0).all()), "maschera non azzerata nelle fasce di padding"
+    assert bool((padded_mask[ly0:ly1, lx0:lx1] == 255).all())
+
+    sq = np.full((300, 300, 3), 123, dtype=np.uint8)
+    sq_mask = np.zeros((300, 300), dtype=np.uint8)
+    sq_mask[100:200, 100:200] = 255
+    out_img, out_mask, box_sq = Orch._letterbox_to_target(sq, sq_mask, (1024, 1024))
+    assert box_sq is None, "un crop già quadrato non deve essere letterboxato"
+    assert out_img.shape == (1024, 1024, 3) and out_mask.shape == (1024, 1024)
+    assert set(np.unique(out_mask)) <= {0, 255}
+    assert int((out_mask > 0).sum()) > 0
+
+    for hh, ww in ((1, 4096), (4096, 1), (2, 1024), (1024, 2)):
+        tiny = np.zeros((hh, ww, 3), dtype=np.uint8)
+        tmask = np.zeros((hh, ww), dtype=np.uint8)
+        tmask[0, 0] = 255
+        p_img, p_mask, pbox = Orch._letterbox_to_target(tiny, tmask, (1024, 1024))
+        assert p_img.shape == (1024, 1024, 3) and p_mask.shape == (1024, 1024)
+        px0, py0, px1, py1 = pbox
+        assert px1 > px0 and py1 > py0
+        p_out = np.ones(p_mask.shape, dtype=bool)
+        p_out[py0:py1, px0:px1] = False
+        assert bool((p_mask[p_out] == 0).all())
+    print("[OK] _letterbox_to_target: ratio 1:1 esatto, maschera 0 sul padding, rapporti estremi sicuri")
 
 
 def test_spherical_polar_mask_single_frame():
@@ -2519,46 +2584,38 @@ def test_spherical_polar_mask_single_frame():
     print("[OK] Maschera polare: singolo frame tangente preservato (nessun tiling) + fallback classico sullo span verticale")
 
 
-def test_spherical_tiling_shared_exposure_hdr():
-    """Tiling sferico su HDR float32: esposizione e hdr_max condivisi fra le fette, output finito."""
-    class IdentityEngine(BaseAIEngine):
-        @property
-        def native_size(self):
-            return (256, 256)
+def test_base_upscaler_run_tiled_probe_not_executed_twice():
+    """BaseUpscaler.run_tiled: con scale dichiarato nessun probe; senza scale il probe riusa il primo tile."""
+    from image_pipeline.upscaler import BaseUpscaler
 
-        def resolve_infer_size(self, crop_wh, engine_options=None):
-            return crop_wh
+    class CountingUp(BaseUpscaler):
+        def __init__(self, scale=None):
+            if scale is not None:
+                self.scale = scale
+            self.calls = []
 
-        def infer(self, image_u8=None, mask_u8=None, prompt="", **kwargs):
-            return image_u8.copy()
+        def run(self, img_u8):
+            self.calls.append(tuple(img_u8.shape[:2]))
+            s = int(getattr(self, 'scale', 2))
+            return np.repeat(np.repeat(img_u8, s, axis=0), s, axis=1)
 
-    h, w = 256, 512
-    rng = np.random.default_rng(21)
-    img = (rng.random((h, w, 3)).astype(np.float32) * 0.4) + 0.05
-    img[130:150, 100:140, :] = 20.0    # picco HDR (is_hdr True)
-    u0, u1 = int(0.28 * w), int(0.83 * w)
-    mask = np.zeros((h, w), dtype=np.uint8)
-    mask[125:135, u0:u1] = 255
+    img = np.full((64, 64, 3), 100, dtype=np.uint8)
+    expected_tiles = len(range(0, 64, 32 - 8)) ** 2
 
-    orch = ImageAIOrchestrator(IdentityEngine())
-    state = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8)
-    regions = state['regions']
-    assert len(regions) >= 3, f"attese piu' fette HDR, ottenute {len(regions)}"
-    shared = {(bool(r['ctx'].is_hdr), round(float(r['ctx'].exposure_scale), 6),
-               round(float(r['ctx'].hdr_max), 6)) for r in regions}
-    assert len(shared) == 1, f"esposizione/hdr_max non condivisi fra le fette: {shared}"
-    is_hdr, exposure, hdr_max = next(iter(shared))
-    assert is_hdr and hdr_max > 1.0 and 0.1 <= exposure <= 12.0, \
-        f"contesto HDR condiviso inatteso: is_hdr={is_hdr}, exposure={exposure}, hdr_max={hdr_max}"
+    up_scale = CountingUp(scale=2)
+    out1 = up_scale.run_tiled(img, tile_size=32, overlap=8)
+    assert out1.shape == (128, 128, 3)
+    assert len(up_scale.calls) == expected_tiles, \
+        f"con scale dichiarato nessun probe: attese {expected_tiles} chiamate, {len(up_scale.calls)}"
 
-    orch.infer_local_inpainting(state)
-    out = orch.finish_local_inpainting(state, feather_px=8, return_cropped=False)
-    assert out.dtype == np.float32 and out.shape == (h, w, 4)
-    assert np.isfinite(out).all(), "output HDR non finito dopo il tiling"
-    # Sorgente float32 -> alpha float32 in [0, 1] (interni opachi).
-    assert bool((out[125:135, u0:u1, 3] >= 0.5).all()), "maschera HDR larga tagliata dal tiling"
-    print(f"[OK] Tiling sferico HDR: {len(regions)} fette, esposizione {exposure:.3f} e "
-          f"hdr_max {hdr_max:.1f} condivisi, output finito")
+    up_probe = CountingUp(scale=None)
+    out2 = up_probe.run_tiled(img, tile_size=32, overlap=8)
+    assert out2.shape == (128, 128, 3)
+    assert len(up_probe.calls) == expected_tiles, \
+        f"senza scale il probe deve essere riusato come primo tile: attese {expected_tiles} " \
+        f"chiamate, {len(up_probe.calls)}"
+    assert np.array_equal(out1, out2), "il riuso del probe non deve cambiare l'output"
+    print("[OK] BaseUpscaler.run_tiled: nessun tassello iniziale eseguito due volte (con e senza scale)")
 
 
 def test_mask_downscale_box_preserves_thin_mask():
@@ -2789,10 +2846,10 @@ def main():
         test_edge_band_t28_band_only_no_interior,
         test_edge_band_never_touches_outside_mask,
         test_merge_nearby_components_islands_and_wrap,
-        test_sliced_tangent_specs_infer_mask_covers_adjacent_slices,
-        test_spherical_tiling_wide_mask_no_cuts_no_steps,
+        test_wide_equirect_180_270_single_region_letterbox_roundtrip,
+        test_letterbox_to_target_preserves_aspect_and_mask,
         test_spherical_polar_mask_single_frame,
-        test_spherical_tiling_shared_exposure_hdr,
+        test_base_upscaler_run_tiled_probe_not_executed_twice,
         test_mask_downscale_box_preserves_thin_mask,
         test_return_cropped_compact_multi_region_and_wrap,
         test_resolve_projection_contract,

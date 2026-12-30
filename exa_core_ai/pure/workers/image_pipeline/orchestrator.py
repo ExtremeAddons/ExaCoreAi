@@ -26,7 +26,7 @@ import numpy as np
 from PIL import Image
 
 from .context import PipelineContext
-from .tone_mapper import ToneMapper, _linear_to_srgb
+from .tone_mapper import ToneMapper
 from .cropper import RegionCropper
 from .mask_ops import (dilate_mask_u8 as _dilate_mask_u8,
                        distance_transform_outward as _distance_transform_outward,
@@ -48,13 +48,6 @@ except ImportError:
 
 class ImageAIOrchestrator:
     """Orchestrazione completa: HDR, crop & stitch, downscale/upscale e inference del modello."""
-
-    # Opzione A — tiling longitudinale delle maschere sferiche troppo larghe per un solo frame:
-    # fette da ~60° con ~10° di overlap, frame compatto (pad ridotto) per restare ben risolte.
-    _SLICE_DEG = 60.0
-    _SLICE_OVERLAP_DEG = 10.0
-    _SLICE_PAD = 1.65
-    _SLICE_MAX_HALF_FOV = 1.08
 
     def __init__(self, engine, upscaler=None):
         self.engine = engine
@@ -127,9 +120,9 @@ class ImageAIOrchestrator:
         La maschera viene divisa in componenti connesse 4 (`split_mask_components`, puro) e poi
         raggruppata da `merge_nearby_components` (Opzione C: isole vicine assorbite nella stessa
         componente, con wrap su X quando `wrap_x` è attivo). Ogni componente ottiene il PROPRIO
-        crop: frame tangente singolo se entra in un frustum, altrimenti (Opzione A) fette
-        longitudinali ~60° con ~10° di overlap e frame compatto; il crop classico resta il
-        fallback quando il frame tangente non è applicabile (o con `spherical_tiling=False`).
+        crop: frame tangente singolo se entra in un frustum, altrimenti un unico crop
+        equirettangolare centrato con letterbox 1:1 (`_wide_equirect_spec`); il crop classico
+        resta il fallback quando la proiezione sferica non è attiva (o con `spherical_normalize=False`).
         Il wrap-around 360 è deciso una volta per job sull'intera maschera.
 
         Args:
@@ -139,7 +132,7 @@ class ImageAIOrchestrator:
                 'flat' forza wrap_x=False e spegne normalizzazione/tiling sferici.
 
         Returns:
-            dict: stato del job con 'regions' (una voce per regione o fetta) + chiavi legacy
+            dict: stato del job con 'regions' (una voce per componente) + chiavi legacy
             di reporting ('ctx', 'in_img', 'crop_mask', 'infer_crop_mask' = regione 0).
         """
         opts = dict(engine_options or {})
@@ -206,7 +199,6 @@ class ImageAIOrchestrator:
         resolve_fn = getattr(self.engine, 'resolve_infer_size', None)
         tone_mapper = ToneMapper()
         use_spherical = bool(wrap_x) and bool(opts.get('spherical_normalize', True))
-        spherical_tiling = bool(opts.get('spherical_tiling', True))
         max_tangent_size = self._adaptive_max_tangent_size(opts, h)
         cfg = {
             'image_arr': image_arr, 'work_img': work_img, 'h': h, 'w': w, 'shift': shift,
@@ -214,21 +206,15 @@ class ImageAIOrchestrator:
             'extra_pad': extra_pad, 'cropper': cropper,
             'normalizer': SphericalImageNormalizer(),
             'allow_rectangular': allow_rectangular,
-            'use_spherical': use_spherical, 'spherical_tiling': spherical_tiling,
+            'use_spherical': use_spherical,
             'explicit_tangent_size': opts.get('tangent_size'),
             'max_tangent_size': max_tangent_size,
             'min_tangent_size': min(1024, max(256, int(round(h / 64.0)) * 64)),
             'scratch': {'mask': None},
         }
-        group_counter = 0
 
         for comp in components:
             specs = self._component_region_specs(comp, cfg)
-            if specs and specs[0].get('slice_x_start') is not None:
-                # Fette della stessa componente: stesso group_id (composizione con rampa coseno).
-                group_counter += 1
-                for spec in specs:
-                    spec['group_id'] = group_counter
 
             for spec in specs:
                 crop_mask = spec['crop_mask']
@@ -240,8 +226,8 @@ class ImageAIOrchestrator:
                 # T28: maschera di inference = maschera utente esatta (nessuna dilatazione di
                 # feather; T27/SDXL Inpainting 1.0 validato cosi'). Solo un dilate_px esplicito
                 # nelle opzioni espande la maschera. Sul frame tangente l'inference usa la
-                # maschera completa proiettata (spec.get('infer_mask')): nessuna fetta vede
-                # altri oggetti mascherati nel proprio padding come sfondo valido.
+                # maschera completa proiettata (spec.get('infer_mask')): nessun oggetto
+                # mascherato nel padding viene trattato come sfondo valido.
                 infer_base = spec.get('infer_mask')
                 if infer_base is None:
                     infer_base = crop_mask
@@ -251,12 +237,7 @@ class ImageAIOrchestrator:
                 else:
                     infer_crop_mask = (np.asarray(infer_base) > 127).astype(np.uint8) * 255
 
-                shared_ctx = spec.get('shared_ctx')
-                if shared_ctx is not None:
-                    # Fette della stessa componente: esposizione/hdr_max condivisi (niente salti).
-                    in_img = self._tone_forward_shared(spec['crop_img'], rctx, shared_ctx)
-                else:
-                    in_img = tone_mapper.forward(spec['crop_img'], rctx, mask_arr=infer_crop_mask)
+                in_img = tone_mapper.forward(spec['crop_img'], rctx, mask_arr=infer_crop_mask)
                 # Sorgente tone-mappata alla risoluzione del crop: serve a fine pipeline per la
                 # correzione colore di bordo e per la copia forzata fuori-maschera (T27).
                 src_u8 = in_img
@@ -265,9 +246,10 @@ class ImageAIOrchestrator:
                     in_mask = in_mask[..., 0]
                 in_mask = np.ascontiguousarray(in_mask)
 
-                # Downscale alla risoluzione di inference del modello solo se necessaria:
+                # Downscale/letterbox alla risoluzione di inference del modello:
                 # img Lanczos, maschera BOX + binarizzazione (>0) così le maschere lunghe e sottili
-                # non vengono erose o spezzate prima della risoluzione del modello.
+                # non vengono erose o spezzate prima della risoluzione del modello. Eguaglianza
+                # esatta delle proporzioni = resize diretto; crop rettangolari = letterbox 1:1.
                 target_wh = None
                 if callable(resolve_fn):
                     crop_wh = (in_img.shape[1], in_img.shape[0])
@@ -278,11 +260,11 @@ class ImageAIOrchestrator:
                         target_wh = resolve_fn(crop_wh)
                 else:
                     target_wh = self.engine.native_size
+                letterbox_box = None
                 if target_wh and (in_img.shape[1], in_img.shape[0]) != (int(target_wh[0]), int(target_wh[1])):
                     tw, th = int(target_wh[0]), int(target_wh[1])
-                    in_img = np.array(Image.fromarray(in_img).resize((tw, th), Image.LANCZOS))
-                    in_mask = np.array(Image.fromarray(in_mask).resize((tw, th), Image.BOX))
-                    in_mask = (in_mask > 0).astype(np.uint8) * 255
+                    in_img, in_mask, letterbox_box = self._letterbox_to_target(
+                        in_img, in_mask, (tw, th))
 
                 region = {
                     'ctx': rctx,
@@ -297,10 +279,10 @@ class ImageAIOrchestrator:
                 if frame is not None:
                     region['tangent_frame'] = frame
                     region['src_crop'] = spec['crop_img']
-                if spec.get('group_id') is not None:
-                    region['group_id'] = spec['group_id']
-                    region['slice_x_start'] = float(spec.get('slice_x_start', 0.0))
-                    region['slice_overlap_px'] = int(spec.get('slice_overlap_px') or 0)
+                if letterbox_box is not None:
+                    region['letterbox_box'] = tuple(int(v) for v in letterbox_box)
+                if spec.get('eq_shift_x') is not None:
+                    region['eq_shift_x'] = int(spec['eq_shift_x'])
                 state['regions'].append(region)
 
         # Chiavi legacy di reporting (regione 0): il worker le legge per il label del progresso
@@ -323,9 +305,9 @@ class ImageAIOrchestrator:
         """Specifiche di lavorazione (crop/maschera/frame) per UNA componente.
 
         Ritorna una lista di dict con 'crop_img', 'crop_mask', 'crop_coords', 'crop_size',
-        'frame' (TangentFrame | None) e — solo per le fette — 'slice_x_start',
-        'slice_overlap_px' e 'shared_ctx'. Una voce sola = frame singolo o crop classico;
-        più voci = tiling longitudinale della componente (Opzione A).
+        'frame' (TangentFrame | None) ed eventuale 'eq_shift_x'. Sempre UNA sola voce:
+        frame tangente singolo (maschera entro il frustum), crop equirettangolare unico
+        con letterbox 1:1 (maschera troppo ampia, mai a fette) oppure crop classico.
         """
         w, h = cfg['w'], cfg['h']
         specs = []
@@ -335,8 +317,8 @@ class ImageAIOrchestrator:
                 xs_orig, ys_orig, w, h, out_size=cfg['min_tangent_size'])
             if not probe_frame.clipped:
                 specs = [self._single_tangent_spec(xs_orig, ys_orig, probe_frame, cfg)]
-            elif cfg['spherical_tiling']:
-                specs = self._sliced_tangent_specs(xs_orig, ys_orig, cfg)
+            else:
+                specs = [self._wide_equirect_spec(xs_orig, ys_orig, cfg)]
         if not specs:
             y0, y1, x0, x1 = cfg['cropper'].component_window(
                 comp, h, w, extra_pad=cfg['extra_pad'],
@@ -442,140 +424,93 @@ class ImageAIOrchestrator:
             start_u, end_u = float(u[k + 1]), float(u[k]) + 1.0 + 1.0 / float(width)
         return start_u * float(width), end_u * float(width)
 
-    def _sliced_tangent_specs(self, xs_orig, ys_orig, cfg):
-        """Opzione A: fette longitudinali (~60° con ~10° di overlap) su frame tangente compatto.
+    def _wide_equirect_spec(self, xs_orig, ys_orig, cfg):
+        """Maschera equirettangolare troppo ampia per un piano tangente: UNA regione con letterbox 1:1.
 
-        Ritorna [] quando il tiling non è applicabile in sicurezza (una fetta risulterebbe ancora
-        tagliata, o serve una sola fetta): il chiamante ricade sul crop classico. Le fette
-        condividono lo stesso contesto di tone mapping (esposizione/hdr_max dell'intera componente).
+        Ruota la maschera al centro della tela (shift circolare eq_shift_x), estrae un crop che
+        copre l'altezza reale disponibile e delega a `_letterbox_to_target` il riquadro 1:1
+        verso il target del modello: nessun taglio a fette, nessuna deformazione di proporzioni.
         """
         w, h = cfg['w'], cfg['h']
-        normalizer = cfg['normalizer']
         start, end = self._circular_longitude_span(xs_orig, w)
-        slice_w = self._SLICE_DEG / 360.0 * float(w)
-        overlap = self._SLICE_OVERLAP_DEG / 360.0 * float(w)
-        step = max(1.0, slice_w - overlap)
-        span = max(0.0, end - start)
-        if span <= slice_w:
-            starts = [start]
-        else:
-            n = int(np.ceil((span - overlap) / step))
-            starts = [start + i * step for i in range(max(2, n))]
+        center_x = 0.5 * (start + end)
+        eq_shift = int(round(0.5 * float(w) - center_x)) % w
+        sx = (xs_orig + eq_shift) % w
+        sx_min = int(sx.min())
+        sx_max = int(sx.max())
+        mask_w = sx_max - sx_min + 1
+        y_min = int(ys_orig.min())
+        y_max = int(ys_orig.max())
+        mask_h = y_max - y_min + 1
+        extra_pad = int(cfg['extra_pad'])
+        pad_x = max(int(round(mask_w * 0.20)), extra_pad + 32)
+        pad_y = max(int(round(mask_h * 0.35)), extra_pad + 32)
+        crop_w = int(min(w, max(1024, mask_w + 2 * pad_x)))
+        crop_h = int(min(h, max(1024, mask_h + 2 * pad_y, crop_w)))
 
-        # Coordinate longitudinali continue: chi è prima di `start` appartiene alla coda del wrap.
-        x_cont = xs_orig.astype(np.float64)
-        x_cont = np.where(x_cont < start, x_cont + float(w), x_cont)
-        buf = self._scratch_mask(cfg['scratch'], h, w)
+        center_x_px = (sx_min + sx_max) // 2
+        lo_x = max(0, sx_max + 1 - crop_w)
+        hi_x = max(lo_x, min(sx_min, w - crop_w))
+        x0 = min(max(center_x_px - crop_w // 2, lo_x), hi_x)
+        x1 = x0 + crop_w
+
+        center_y_px = (y_min + y_max) // 2
+        lo_y = max(0, y_max + 1 - crop_h)
+        hi_y = max(lo_y, min(y_min, h - crop_h))
+        y0 = min(max(center_y_px - crop_h // 2, lo_y), hi_y)
+        y1 = y0 + crop_h
+
+        cols = (np.arange(x0, x1, dtype=np.int64) - eq_shift) % w
+        crop_img = np.ascontiguousarray(cfg['image_arr'][y0:y1][:, cols])
+        crop_mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        crop_mask[ys_orig - y0, sx - x0] = 255
         full_mask = cfg.get('full_mask')
-        specs = []
-        samples = []
-        for st in starts:
-            sel = (x_cont >= st) & (x_cont <= st + slice_w)
-            xs_s = xs_orig[sel]
-            ys_s = ys_orig[sel]
-            if xs_s.size == 0:
-                continue
-            # Probe compatta: tan_half_fov della fetta + campione per il tone mapping condiviso.
-            probe = EquirectangularProjection.fit_tangent_frame(
-                xs_s, ys_s, w, h, out_size=256,
-                pad_factor=self._SLICE_PAD, max_half_fov=self._SLICE_MAX_HALF_FOV)
-            if probe.clipped:
-                return []
-            buf[ys_s, xs_s] = 255
-            sample_img, sample_local_mask = normalizer.forward(cfg['image_arr'], buf, probe)
-            buf[ys_s, xs_s] = 0
-            if full_mask is not None:
-                sample_mask = self._project_mask_to_frame(full_mask, probe)
-            else:
-                sample_mask = sample_local_mask
-            samples.append((sample_img, sample_mask))
-
-            t_size = self._tangent_size(probe, w, cfg['explicit_tangent_size'],
-                                        cfg['min_tangent_size'], cfg['max_tangent_size'])
-            frame = EquirectangularProjection.fit_tangent_frame(
-                xs_s, ys_s, w, h, out_size=t_size,
-                pad_factor=self._SLICE_PAD, max_half_fov=self._SLICE_MAX_HALF_FOV)
-            if frame.clipped:
-                return []
-            buf[ys_s, xs_s] = 255
-            flat_img, flat_mask = normalizer.forward(cfg['image_arr'], buf, frame)
-            buf[ys_s, xs_s] = 0
-            if full_mask is not None:
-                flat_infer_mask = self._project_mask_to_frame(full_mask, frame)
-            else:
-                flat_infer_mask = flat_mask
-            specs.append({
-                'crop_img': flat_img, 'crop_mask': flat_mask, 'infer_mask': flat_infer_mask,
-                'crop_coords': (0, 0, t_size, t_size), 'crop_size': (t_size, t_size),
-                'frame': frame,
-                'slice_x_start': float(st),
-                # prima fetta: nessuna fetta precedente -> nessuna rampa di ingresso
-                'slice_overlap_px': int(overlap) if specs else 0,
-            })
-        if len(specs) < 2:
-            return []
-        shared_ctx = self._shared_tone_context(samples, cfg['image_arr'])
-        for spec in specs:
-            spec['shared_ctx'] = shared_ctx
-        return specs
+        if full_mask is not None:
+            infer_mask = np.ascontiguousarray(full_mask[y0:y1][:, cols])
+        else:
+            infer_mask = crop_mask
+        return {
+            'crop_img': crop_img, 'crop_mask': crop_mask, 'infer_mask': infer_mask,
+            'crop_coords': (x0, y0, x1, y1), 'crop_size': (x1 - x0, y1 - y0),
+            'frame': None, 'eq_shift_x': int(eq_shift),
+        }
 
     @staticmethod
-    def _shared_tone_context(samples, image_arr):
-        """Contesto di tone mapping condiviso fra le fette della stessa componente.
+    def _letterbox_to_target(in_img, in_mask, target_wh):
+        """Porta immagine e maschera a target_wh preservando esattamente le proporzioni.
 
-        Le statistiche (mediana fuori maschera, picco HDR) sono stimate sull'unione dei campioni
-        proiettati di tutte le fette: esposizione e hdr_max identici per ogni fetta, quindi
-        nessun salto di luminosità negli overlap.
+        Proporzioni già coerenti -> resize diretto (letterbox_box=None). Proporzioni diverse ->
+        scala proporzionale con padding centrato (immagine reflect/edge, maschera constant 0)
+        e restituisce il box attivo (pad_x0, pad_y0, pad_x0 + fit_w, pad_y0 + fit_h).
         """
-        ctx = PipelineContext()
-        ctx.original_shape = image_arr.shape
-        if image_arr.dtype == np.uint8:
-            ctx.is_float = False
-            ctx.is_hdr = False
-            ctx.hdr_max = 0.0
-            ctx.exposure_scale = 1.0
-            return ctx
-        pix_parts = []
-        mask_parts = []
-        for sample_img, sample_mask in samples:
-            step = max(1, int(round(max(sample_img.shape[:2]) / 128.0)))
-            pix_parts.append(np.ascontiguousarray(sample_img[::step, ::step]).reshape(-1, sample_img.shape[-1]))
-            mask_parts.append(np.ascontiguousarray(sample_mask[::step, ::step]).reshape(-1))
-        pix = np.concatenate(pix_parts, axis=0)
-        msk = np.concatenate(mask_parts, axis=0)
-        probe_ctx = PipelineContext()
-        probe_ctx.original_shape = image_arr.shape
-        ToneMapper().forward(pix.reshape(1, -1, pix.shape[1]), probe_ctx, mask_arr=msk.reshape(1, -1))
-        ctx.is_float = True
-        ctx.is_hdr = bool(probe_ctx.is_hdr)
-        ctx.hdr_max = float(probe_ctx.hdr_max)
-        ctx.exposure_scale = float(probe_ctx.exposure_scale)
-        return ctx
+        tw, th = int(target_wh[0]), int(target_wh[1])
+        cw, ch = int(in_img.shape[1]), int(in_img.shape[0])
+        if abs(cw / float(ch) - tw / float(th)) <= 1e-3:
+            img = np.array(Image.fromarray(in_img).resize((tw, th), Image.LANCZOS))
+            mask = np.array(Image.fromarray(in_mask).resize((tw, th), Image.BOX))
+            mask = (mask > 0).astype(np.uint8) * 255
+            return img, mask, None
 
-    @staticmethod
-    def _tone_forward_shared(crop_img, rctx, shared_ctx):
-        """Tone map del crop con contesto condiviso fra fette (stessi passaggi di ToneMapper.forward).
-
-        Le statistiche sono fissate dal contesto condiviso (nessuna modifica a tone_mapper.py).
-        """
-        rctx.is_float = bool(shared_ctx.is_float)
-        rctx.is_hdr = bool(shared_ctx.is_hdr)
-        rctx.hdr_max = float(shared_ctx.hdr_max)
-        rctx.exposure_scale = float(shared_ctx.exposure_scale)
-        if not rctx.is_float:
-            return np.asarray(crop_img).copy()
-        arr = np.maximum(np.asarray(crop_img).astype(np.float32), 0.0)
-        scale = float(rctx.exposure_scale) if rctx.exposure_scale > 0.0 else 1.0
-        if rctx.is_hdr:
-            scaled = arr * scale
-            m = np.max(scaled, axis=2, keepdims=True)
-            m_comp = m / (1.0 + m)
-            gain = np.where(m > 0.000001, m_comp / np.maximum(m, 0.000001), 0.0)
-            compressed = np.clip(scaled * gain, 0.0, 1.0)
-            srgb_hdr = _linear_to_srgb(compressed) * 255.0
-            return np.ascontiguousarray(np.clip(np.rint(srgb_hdr), 0.0, 255.0).astype(np.uint8))
-        srgb = np.clip(_linear_to_srgb(np.clip(arr * scale, 0.0, 1.0)), 0.0, 1.0) * 255.0
-        return np.ascontiguousarray(np.clip(np.rint(srgb), 0.0, 255.0).astype(np.uint8))
+        scale = min(tw / float(cw), th / float(ch))
+        fit_w = max(1, min(tw, int(round(cw * scale))))
+        fit_h = max(1, min(th, int(round(ch * scale))))
+        img = np.array(Image.fromarray(in_img).resize((fit_w, fit_h), Image.LANCZOS))
+        mask = np.array(Image.fromarray(in_mask).resize((fit_w, fit_h), Image.BOX))
+        mask = (mask > 0).astype(np.uint8) * 255
+        pad_x0 = (tw - fit_w) // 2
+        pad_x1 = tw - fit_w - pad_x0
+        pad_y0 = (th - fit_h) // 2
+        pad_y1 = th - fit_h - pad_y0
+        img_pads = ((pad_y0, pad_y1), (pad_x0, pad_x1), (0, 0))
+        if (pad_y0 < fit_h - 1 and pad_y1 < fit_h - 1
+                and pad_x0 < fit_w - 1 and pad_x1 < fit_w - 1):
+            img_mode = 'reflect'
+        else:
+            img_mode = 'edge'
+        padded_img = np.pad(img, img_pads, mode=img_mode)
+        padded_mask = np.pad(mask, ((pad_y0, pad_y1), (pad_x0, pad_x1)),
+                             mode='constant', constant_values=0)
+        return padded_img, padded_mask, (pad_x0, pad_y0, pad_x0 + fit_w, pad_y0 + fit_h)
 
     def infer_local_inpainting(self, state, prompt='', engine_options=None, reporter=None, **kwargs):
         """Fase 2: inference GPU in sequenza per regione, su UNA sola sessione di modello.
@@ -619,7 +554,7 @@ class ImageAIOrchestrator:
                 raise RuntimeError(f'infer_tiles: attese {n} regioni, '
                                    f'ricevute {0 if outs is None else len(outs)}')
             for region, out in zip(regions, outs):
-                region['out_u8'] = out
+                region['out_u8'] = self._crop_letterbox_output(region, out)
             used_seed = int(getattr(self.engine, 'last_used_seed', 0) or 0)
             state['used_seed'] = used_seed if used_seed > 0 else int(seed_base)
         else:
@@ -629,7 +564,7 @@ class ImageAIOrchestrator:
                                    label=f'Inpainting region {i + 1}/{n}...', detail=f'regione {i + 1} di {n}')
                 out = self.engine.infer(image_u8=region['in_img'], mask_u8=region['in_mask'], prompt=prompt,
                                          engine_options=opts, reporter=reporter, **kwargs)
-                region['out_u8'] = out
+                region['out_u8'] = self._crop_letterbox_output(region, out)
 
             # Seed realmente usato dall'engine: viene propagato nel job state e dalla
             # pipeline_worker nel risultato, così il chiamante può rigenerare lo stesso
@@ -638,6 +573,15 @@ class ImageAIOrchestrator:
 
         self.engine.release_models()
         return state
+
+    @staticmethod
+    def _crop_letterbox_output(region, out):
+        """Rimuove le fasce di letterbox dall'output del modello prima di upscale e hd_detail."""
+        box = region.get('letterbox_box')
+        if box is None:
+            return out
+        lx0, ly0, lx1, ly1 = box
+        return np.ascontiguousarray(out[ly0:ly1, lx0:lx1])
 
     def _resolve_batch_seed(self, prompt, opts):
         """Risolve il seed una sola volta (anche se <= 0) per il batch di regioni."""
@@ -664,7 +608,7 @@ class ImageAIOrchestrator:
         """Fase 3: upscale adattivo, inverse tone map, allineamento esposizione e composizione.
 
         Quattro fasi accorpate su tutte le regioni: (A) primo upscale raggruppato per upscaler,
-        (B) HD detail unico a 2048 px su tutte le regioni HD, (C) secondo upscale x2plus sul solo
+        (B) HD detail unico a 1920 px (max 2x2 tasselli) su tutte le regioni HD, (C) secondo upscale x2plus sul solo
         riquadro attivo, (D) rifinitura finale per regione a risoluzione target. Il risultato
         finale è UNA immagine; a fine loop le sessioni degli upscaler vengono rilasciate (schema
         memoria sequenziale: il picco dell'upscale non si sovrappone a quello del modello di
@@ -675,7 +619,7 @@ class ImageAIOrchestrator:
             return_cropped (bool): se True restituisce la sola pezza RGBA croppata
                 come tupla `(patch_rgba, placement)` invece della tela piena; il
                 posizionamento (crop_coords/shift_x/full_shape) è in `placement`.
-                Con più regioni o fette la pezza è la tela composta ritagliata sul bbox
+                Con più regioni la pezza è la tela composta ritagliata sul bbox
                 minimo dei pixel con alpha > 0 (shift_x = w // 2 solo con wrap 0/360 attivo
                 e bbox che attraversa il bordo).
 
@@ -723,7 +667,7 @@ class ImageAIOrchestrator:
             hd_active = bool(opts.get('hd_detail', True) and target_max > 2048
                              and has_infer_tiles and bool(crop_mask_bool.any()))
             if hd_active:
-                detail_wh = self._detail_size_for_target((tw, th), opts.get('hd_detail_max_size', 2048))
+                detail_wh = self._detail_size_for_target((tw, th), opts.get('hd_detail_max_size', 1920))
             else:
                 detail_wh = (tw, th)
             crop_scale = max(1.0, target_max / 1024.0)
@@ -800,8 +744,8 @@ class ImageAIOrchestrator:
                     tile_seeds = [((detail_seed_base + j) % 2147483647) or 1
                                   for j in range(len(global_tiles))]
                     detail_opts = {
-                        'steps': int(opts.get('hd_detail_steps', 16)),
-                        'strength': float(opts.get('hd_detail_strength', 0.26)),
+                        'steps': int(opts.get('hd_detail_steps', 12)),
+                        'strength': float(opts.get('hd_detail_strength', 0.25)),
                         'seed': int(detail_seed_base),
                     }
                     if opts.get('guidance') is not None:
@@ -854,7 +798,7 @@ class ImageAIOrchestrator:
                     'full_shape': (int(ctx.original_shape[0]), int(ctx.original_shape[1])),
                 }
                 return (patches[0], placement)
-            # Multi-regione o fette: pezza unica = tela composta ritagliata sul bbox minimo dei
+            # Multi-regione: pezza unica = tela composta ritagliata sul bbox minimo dei
             # pixel con alpha > 0 (con shift_x = w // 2 solo se la proiezione prevede il wrap 0/360).
             canvas = self._compose_canvas(work_img, regions, patches, shift_x)
             return self._compact_cropped_canvas(canvas, wrap_x=bool(state.get('wrap_x', False)))
@@ -1150,9 +1094,7 @@ class ImageAIOrchestrator:
 
         Ogni regione viene piazzata direttamente con il proprio shift orizzontale
         (`eq_shift_x` per regioni sferiche, `shift_x` globale per regioni classiche),
-        garantendo coerenza anche in job misti (sferico + fallback classico). Le fette della
-        stessa componente (`group_id`) arrivano in ordine longitudinale e vengono fuse in
-        overlap con rampa coseno invece della sovrascrittura secca.
+        garantendo coerenza anche in job misti (sferico + fallback classico).
         """
         h, w = work_img.shape[:2]
         out_dtype = np.float32 if work_img.dtype == np.float32 else np.uint8
@@ -1160,44 +1102,11 @@ class ImageAIOrchestrator:
         for region, patch in zip(regions, patches):
             x0, y0, x1, y1 = region['ctx'].crop_coords
             eq_shift = region.get('eq_shift_x')
-            patch = self._slice_ramped_patch(patch, region, w)
             if eq_shift is not None:
                 self._alpha_over_place(result, patch, y0, y1, x0, x1, int(eq_shift), w, wrap=True)
             else:
                 self._alpha_over_place(result, patch, y0, y1, x0, x1, int(shift_x), w, wrap=bool(shift_x))
         return result
-
-    @staticmethod
-    def _slice_ramped_patch(patch, region, width):
-        """Rampa coseno sul bordo di ingresso della fetta (fusione pesata in overlap).
-
-        Le fette della stessa componente (group_id) sono composte in ordine lungo la longitudine:
-        la rampa porta il peso della fetta da ~0 a 1 nella fascia di overlap iniziale, così
-        l'alpha-over con la fetta precedente diventa una fusione pesata continua (niente gradini);
-        fuori dalla fascia di overlap il peso resta 1 (comportamento invariato per l'alpha-over).
-        """
-        overlap = int(region.get('slice_overlap_px') or 0)
-        if overlap <= 0 or region.get('group_id') is None:
-            return patch
-        x0, y0, x1, y1 = region['ctx'].crop_coords
-        eq_shift = int(region.get('eq_shift_x', 0) or 0)
-        dst_x0 = (int(x0) - eq_shift) % int(width)
-        pw = int(x1) - int(x0)
-        x_start = float(region.get('slice_x_start', 0.0))
-        # Coordinate longitudinali continue delle colonne della pezza (stessa convenzione del tiling).
-        k = int(np.floor((x_start - dst_x0) / float(width)))
-        xs = dst_x0 + k * int(width) + np.arange(pw, dtype=np.float64)
-        t = np.clip((xs - x_start) / float(overlap), 0.0, 1.0)
-        if bool((t >= 1.0).all()):
-            return patch
-        ramp = 0.5 * (1.0 - np.cos(np.pi * t))
-        patch = np.array(patch, copy=True)
-        if patch.dtype == np.float32:
-            patch[..., 3] = patch[..., 3] * ramp[None, :].astype(np.float32)
-        else:
-            patch[..., 3] = np.clip(np.rint(patch[..., 3].astype(np.float32) * ramp[None, :]),
-                                    0.0, 255.0).astype(patch.dtype)
-        return patch
 
     @staticmethod
     def _compact_cropped_canvas(canvas, wrap_x=False):

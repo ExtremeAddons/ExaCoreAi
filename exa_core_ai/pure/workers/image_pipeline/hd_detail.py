@@ -15,7 +15,7 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
-_TREE_DESC = "hd_detail: griglia compatta tasselli SDXL 1024 (overlap 192), job/apply riusabili per batch multi-regione e grain match adattivo."
+_TREE_DESC = "hd_detail: griglia compatta tasselli SDXL 1024 (overlap 128), job/apply riusabili per batch multi-regione e grain match adattivo."
 
 """Rifinitura dettagli HD a tasselli 1024x1024 e adattamento della grana finale.
 
@@ -37,7 +37,7 @@ dalla sfumatura esterna quando feather_px > 0.
 import numpy as np
 
 TILE = 1024
-OVERLAP = 192
+OVERLAP = 128
 HD_FEATHER_COVER_MAX = 96
 GRAIN_BLUR_RADIUS = 2
 GRAIN_CORONA_PX = 64
@@ -291,7 +291,7 @@ def apply_region_detail_tiles(job, results):
     return out, stats
 
 
-def refine_tiles_with_engine(out_u8, src_t, mask_bool, engine, prompt='', strength=0.26, steps=16,
+def refine_tiles_with_engine(out_u8, src_t, mask_bool, engine, prompt='', strength=0.25, steps=12,
                              guidance=None, seed=0, reporter=None, tile=TILE, overlap=OVERLAP,
                              label='Refining HD details...', feather_px=0, extra_infer_mask=None):
     """Rifinisce i dettagli dentro mask_bool con tasselli 1024 dall'engine (una sessione per gruppo).

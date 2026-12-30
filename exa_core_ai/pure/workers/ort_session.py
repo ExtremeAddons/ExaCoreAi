@@ -133,6 +133,21 @@ def _build_provider_entry(provider_name, cache_dir=None, cudnn_conv_algo='HEURIS
     return provider_name
 
 
+def _build_session_options(opt_level, chosen, disable_mem_pattern=False, arena_shrinkage=False):
+    sess_options = ort.SessionOptions()
+    sess_options.graph_optimization_level = opt_level
+    if disable_mem_pattern or 'DmlExecutionProvider' in chosen:
+        sess_options.enable_mem_pattern = False
+    if arena_shrinkage:
+        try:
+            sess_options.add_session_config_entry('memory.enable_memory_arena_shrinkage', 'gpu:0')
+        except Exception as err:
+            print(f'[ExaCoreAi] enable_memory_arena_shrinkage non supportato: {err}', file=sys.stderr, flush=True)
+    if 'DmlExecutionProvider' in chosen:
+        sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    return sess_options
+
+
 def create_ort_session(model_path, provider=None, preferred=None, cache_dir=None, info_out=None,
                        platform_preferred=False, disable_mem_pattern=False,
                        cudnn_conv_algo='HEURISTIC', arena_shrinkage=False):
@@ -154,24 +169,24 @@ def create_ort_session(model_path, provider=None, preferred=None, cache_dir=None
         order = preferred or (platform_preferred_providers() if platform_preferred else PREFERRED_PROVIDERS)
         chosen = [p for p in order if p in available] or ['CPUExecutionProvider']
 
-    # Modelli molto grandi: ORT_ENABLE_BASIC evita la lunga ottimizzazione del grafo su CPU
-    # ad ogni caricamento; i modelli piccoli mantengono ORT_ENABLE_ALL.
+    # Modelli molto grandi su GPU: ORT_ENABLE_EXTENDED abilita le fusioni GPU (Attention,
+    # GroupNorm, Gelu) con ripiego a ORT_ENABLE_BASIC sullo stesso provider in caso di errore.
+    # Su CPU restano ORT_ENABLE_BASIC (grandi) e ORT_ENABLE_ALL (piccoli).
     large = _is_large_model(model_path)
-    opt_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC if large else ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    opt_label = 'BASIC' if large else 'ALL'
+    gpu_provider = bool(chosen) and chosen[0] != 'CPUExecutionProvider'
+    if large and gpu_provider:
+        opt_level = ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+        opt_label = 'EXTENDED'
+    elif large:
+        opt_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        opt_label = 'BASIC'
+    else:
+        opt_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opt_label = 'ALL'
+    cpu_opt_level = (ort.GraphOptimizationLevel.ORT_ENABLE_BASIC if large
+                     else ort.GraphOptimizationLevel.ORT_ENABLE_ALL)
 
-    sess_options = ort.SessionOptions()
-    sess_options.graph_optimization_level = opt_level
-
-    if disable_mem_pattern or 'DmlExecutionProvider' in chosen:
-        sess_options.enable_mem_pattern = False
-    if arena_shrinkage:
-        try:
-            sess_options.add_session_config_entry('memory.enable_memory_arena_shrinkage', 'gpu:0')
-        except Exception as err:
-            print(f'[ExaCoreAi] enable_memory_arena_shrinkage non supportato: {err}', file=sys.stderr, flush=True)
-    if 'DmlExecutionProvider' in chosen:
-        sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    sess_options = _build_session_options(opt_level, chosen, disable_mem_pattern, arena_shrinkage)
 
     providers = [_build_provider_entry(p, cache_dir=cache_dir, cudnn_conv_algo=cudnn_conv_algo)
                  for p in chosen]
@@ -188,20 +203,41 @@ def create_ort_session(model_path, provider=None, preferred=None, cache_dir=None
             providers=providers,
         )
     except Exception as err:
-        is_cpu_fallback = True
-        fallback_reason = f'GPU provider exception: {err}'
-        print(
-            f'[ExaCoreAi] GPU provider fallito per {os.path.basename(model_path)} ({err}). Fallback CPU.',
-            file=sys.stderr,
-            flush=True,
-        )
-        cpu_opts = ort.SessionOptions()
-        cpu_opts.graph_optimization_level = opt_level
-        session = ort.InferenceSession(
-            model_path,
-            sess_options=cpu_opts,
-            providers=['CPUExecutionProvider'],
-        )
+        session = None
+        if large and gpu_provider and opt_level == ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED:
+            print(
+                f'[ExaCoreAi] ORT_ENABLE_EXTENDED fallito su GPU per {os.path.basename(model_path)} ({err}). '
+                f'Riprovo con ORT_ENABLE_BASIC.',
+                file=sys.stderr,
+                flush=True,
+            )
+            basic_opts = _build_session_options(
+                ort.GraphOptimizationLevel.ORT_ENABLE_BASIC, chosen, disable_mem_pattern, arena_shrinkage)
+            try:
+                session = ort.InferenceSession(
+                    model_path,
+                    sess_options=basic_opts,
+                    providers=providers,
+                )
+                opt_label = 'BASIC'
+            except Exception as err_basic:
+                err = err_basic
+        if session is None:
+            is_cpu_fallback = True
+            fallback_reason = f'GPU provider exception: {err}'
+            opt_label = 'BASIC' if large else 'ALL'
+            print(
+                f'[ExaCoreAi] GPU provider fallito per {os.path.basename(model_path)} ({err}). Fallback CPU.',
+                file=sys.stderr,
+                flush=True,
+            )
+            cpu_opts = ort.SessionOptions()
+            cpu_opts.graph_optimization_level = cpu_opt_level
+            session = ort.InferenceSession(
+                model_path,
+                sess_options=cpu_opts,
+                providers=['CPUExecutionProvider'],
+            )
     load_seconds = round(time.monotonic() - load_start, 3)
 
     active_providers = list(session.get_providers())

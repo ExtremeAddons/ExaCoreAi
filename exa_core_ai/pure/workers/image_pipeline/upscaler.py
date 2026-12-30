@@ -46,11 +46,17 @@ class BaseUpscaler:
         """
         h, w = img_u8.shape[:2]
         channels = img_u8.shape[2]
-        # Fattore di scala misurato sul primo tile (i modelli moltiplicano per un fattore fisso)
-        probe = img_u8[:min(tile_size, h), :min(tile_size, w)]
-        probe_out = self.run(np.ascontiguousarray(probe))
-        factor_h = probe_out.shape[0] / probe.shape[0]
-        factor_w = probe_out.shape[1] / probe.shape[1]
+        # Con scale dichiarato (intero > 0) il fattore di scala è esatto: nessun tassello probe.
+        # Senza scale il fattore si misura sul primo tile, che viene riutilizzato come (0, 0).
+        scale = getattr(self, 'scale', None)
+        if isinstance(scale, int) and scale > 0:
+            factor_h = factor_w = float(scale)
+            probe_out = None
+        else:
+            probe = img_u8[:min(tile_size, h), :min(tile_size, w)]
+            probe_out = self.run(np.ascontiguousarray(probe))
+            factor_h = probe_out.shape[0] / probe.shape[0]
+            factor_w = probe_out.shape[1] / probe.shape[1]
 
         # Dimensioni finali intere + unico accumulatore ponderato su tutta l'immagine
         out_h = int(round(h * factor_h))
@@ -65,8 +71,11 @@ class BaseUpscaler:
             t_y1 = min(ty + tile_size, h)
             for tx in range(0, w, step):
                 t_x1 = min(tx + tile_size, w)
-                tile_in = np.ascontiguousarray(img_u8[ty:t_y1, tx:t_x1])
-                tile_out = self.run(tile_in).astype(np.float64)
+                if ty == 0 and tx == 0 and probe_out is not None:
+                    tile_out = np.asarray(probe_out).astype(np.float64)
+                else:
+                    tile_in = np.ascontiguousarray(img_u8[ty:t_y1, tx:t_x1])
+                    tile_out = self.run(tile_in).astype(np.float64)
 
                 th, tw = tile_out.shape[:2]
                 # Rampe che partono da ~0 (1/(n+1)) e non da 0.5: due tile sovrapposti
