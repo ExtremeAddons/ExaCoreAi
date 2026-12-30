@@ -183,3 +183,102 @@ def component_crop_mask(component, y0, y1, x0, x1):
         if cx1 > cx0:
             out[ry - y0, cx0:cx1] = 255
     return out
+
+
+def _component_sort_key(component):
+    y0, y1, x0, x1 = component['bbox']
+    return (-(y1 - y0) * (x1 - x0), y0, x0)
+
+
+def _bbox_gap(bbox_a, bbox_b, width, wrap_x):
+    """Distanza euclidea fra due bbox (y0, y1, x0, x1); con wrap_x il gap X e' circolare."""
+    ay0, ay1, ax0, ax1 = bbox_a
+    by0, by1, bx0, bx1 = bbox_b
+    dy = max(0, max(ay0, by0) - min(ay1, by1))
+    if wrap_x:
+        dx = min(max(0, max(ax0, bx0 + shift) - min(ax1, bx1 + shift))
+                 for shift in (-width, 0, width))
+    else:
+        dx = max(0, max(ax0, bx0) - min(ax1, bx1))
+    return float(np.hypot(dx, dy))
+
+
+def _bbox_contains(outer, inner, width, wrap_x, margin):
+    """True se `inner` sta dentro `outer` espanso di `margin` (su X circolare con wrap_x)."""
+    oy0, oy1, ox0, ox1 = outer
+    iy0, iy1, ix0, ix1 = inner
+    if iy0 < oy0 - margin or iy1 > oy1 + margin:
+        return False
+    shifts = (-width, 0, width) if wrap_x else (0,)
+    for shift in shifts:
+        if ix0 + shift >= ox0 - margin and ix1 + shift <= ox1 + margin:
+            return True
+    return False
+
+
+def _merge_two_components(comp_a, comp_b):
+    """Unione di due componenti: bbox contenitore e run ordinati (stessi pixel, nessuna perdita)."""
+    ay0, ay1, ax0, ax1 = comp_a['bbox']
+    by0, by1, bx0, bx1 = comp_b['bbox']
+    runs = tuple(sorted(tuple(r) for r in tuple(comp_a['runs']) + tuple(comp_b['runs'])))
+    return {'bbox': (min(ay0, by0), max(ay1, by1), min(ax0, bx0), max(ax1, bx1)),
+            'runs': runs}
+
+
+def merge_nearby_components(components, width, wrap_x=False, threshold=0):
+    """Raggruppa componenti vicine (Opzione C): distanza fra bbox <= threshold + isole assorbite.
+
+    Funzione separata da `split_mask_components` (che resta lo split puro 4-connesso):
+    l'orchestratore la chiama solo dentro `prepare_local_inpainting`. Il raggruppamento evita
+    che maschere di fatto contigue (nastro + isole sui pali) diventino N regioni separate,
+    ciascuna con un proprio crop/inferenza.
+
+    Args:
+        components (list): output di `split_mask_components` (dict con 'bbox' e 'runs').
+        width (int): larghezza immagine (per la distanza circolare su X quando wrap_x).
+        wrap_x (bool): True = la distanza/containment su X considera la giunzione 0/360.
+        threshold (int): soglia in pixel (gap massimo fra bbox per fondere; margine di
+            espansione della bbox per assorbire le piccole isole).
+
+    Returns:
+        list: componenti raggruppate (stesso formato di `split_mask_components`, ordinate
+        per area decrescente, tie-break top-left).
+    """
+    if not components:
+        return []
+    margin = float(max(0, int(threshold or 0)))
+    comps = [{'bbox': tuple(c['bbox']), 'runs': tuple(tuple(r) for r in c['runs'])}
+             for c in components]
+    comps.sort(key=_component_sort_key)
+
+    # 1) fusione per distanza fra bbox (single linkage con bbox in crescita)
+    merged = True
+    while merged and len(comps) > 1:
+        merged = False
+        for i in range(len(comps)):
+            for j in range(i + 1, len(comps)):
+                if _bbox_gap(comps[i]['bbox'], comps[j]['bbox'], width, wrap_x) <= margin:
+                    comps[i] = _merge_two_components(comps[i], comps[j])
+                    del comps[j]
+                    comps.sort(key=_component_sort_key)
+                    merged = True
+                    break
+            if merged:
+                break
+
+    # 2) assorbimento delle piccole isole contenute nella bbox espansa di una componente maggiore
+    absorbed = True
+    while absorbed and len(comps) > 1:
+        absorbed = False
+        for i in range(1, len(comps)):
+            for j in range(i):
+                if _bbox_contains(comps[j]['bbox'], comps[i]['bbox'], width, wrap_x, margin):
+                    comps[j] = _merge_two_components(comps[j], comps[i])
+                    del comps[i]
+                    comps.sort(key=_component_sort_key)
+                    absorbed = True
+                    break
+            if absorbed:
+                break
+    comps.sort(key=_component_sort_key)
+    return comps

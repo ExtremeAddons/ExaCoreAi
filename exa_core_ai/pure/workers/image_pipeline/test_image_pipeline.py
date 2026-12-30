@@ -945,7 +945,9 @@ def test_orchestrator_multi_region_one_infer_per_mask():
 
     out = ImageAIOrchestrator(engine).run(image_arr=img, mask_arr=mask)
     assert len(engine.calls) == 2, f"attese 2 inference (1 per maschera), ottenute {len(engine.calls)}"
-    assert abs(engine.calls[0] - engine.calls[1]) <= 4, \
+    # La maschera viene ridotta con Image.BOX + binarizzazione: l'area puo' variare di qualche
+    # pixel per allineamento dei blocchi fra i due crop (restano aree comparabili, non condivise).
+    assert abs(engine.calls[0] - engine.calls[1]) <= max(engine.calls) * 0.25, \
         f"aree mask per regione molto diverse: {engine.calls}"
     assert engine.releases == 1, f"release_models atteso 1 volta al confine infer->finish, ottenuto {engine.releases}"
     assert out.shape == (h, w, 4)
@@ -1156,7 +1158,7 @@ def test_spherical_dynamic_tangent_size_on_8k():
 
 
 def test_spherical_wide_mask_fallback_no_clipping():
-    """Maschera larga >150 gradi all'equatore: fallback automatico al crop classico senza tagli."""
+    """Maschera larga >150 gradi all'equatore con tiling disattivato: fallback al crop classico senza tagli."""
     h, w = 512, 1024
     img = np.full((h, w, 3), 100, dtype=np.uint8)
     mask = np.zeros((h, w), dtype=np.uint8)
@@ -1164,17 +1166,20 @@ def test_spherical_wide_mask_fallback_no_clipping():
     mask[230:270, 260:760] = 255
 
     orch = ImageAIOrchestrator(StubEngine(size=(256, 256)))
-    state = orch.prepare_local_inpainting(img, mask, wrap_x=True)
+    # spherical_tiling=False: verifica del vecchio fallback classico (il tiling ha i suoi test dedicati).
+    state = orch.prepare_local_inpainting(img, mask, wrap_x=True,
+                                          engine_options={'spherical_tiling': False})
     r = state['regions'][0]
     assert 'tangent_frame' not in r, "maschera >150 gradi deve fare fallback al crop classico"
     # Il cropper classico (finestra quadrata, clampata all'immagine) copre comunque la maschera.
     assert r['crop_mask'].shape[1] >= 500, f"maschera larga troncata nel crop: {r['crop_mask'].shape}"
-    out = orch.run(image_arr=img, mask_arr=mask, wrap_x=True, feather_px=8)
+    out = orch.run(image_arr=img, mask_arr=mask, wrap_x=True, feather_px=8,
+                   engine_options={'spherical_tiling': False})
     # Feather a cavallo del confine: alpha ~0.5+ sul bordo della maschera, 255 nel profondo;
     # nessun pixel della maschera tagliato (alpha 0).
     assert bool((out[230:270, 260:760, 3] >= 128).all()), "bordi della maschera larga tagliati"
     assert bool((out[232:268, 262:758, 3] == 255).all()), "interno della maschera larga non opaco"
-    print("[OK] Maschera larga >150 gradi: fallback classico automatico senza tagli")
+    print("[OK] Maschera larga >150 gradi (tiling off): fallback classico automatico senza tagli")
 
 
 def test_spherical_pad_clipped_covered_mask_uses_tangent():
@@ -1637,6 +1642,270 @@ def test_edge_band_t28_band_only_no_interior():
     print(f"[OK] edge_band T27: bordo corretto (d1={d1}), clamp<=8, centro invariato, misto invariato")
 
 
+def test_merge_nearby_components_islands_and_wrap():
+    """Opzione C: merge_nearby_components fonde isole vicine/isole nella bbox espansa e gestisce wrap_x."""
+    from image_pipeline.mask_ops import split_mask_components, merge_nearby_components
+
+    # Blob principale + isola a 3 px: lo split puro li tiene separati, il merge li unisce.
+    mask = np.zeros((64, 64), dtype=np.uint8)
+    mask[10:30, 10:30] = 255
+    mask[10:14, 33:37] = 255
+    comps = split_mask_components(mask)
+    assert len(comps) == 2, f"split puro deve restare senza fusione: {len(comps)}"
+    merged = merge_nearby_components(comps, 64, wrap_x=False, threshold=8)
+    assert len(merged) == 1, f"attesa 1 componente dopo il merge, ottenute {len(merged)}"
+    assert merged[0]['bbox'] == (10, 30, 10, 37), f"bbox unita errata: {merged[0]['bbox']}"
+    assert len(merged[0]['runs']) == len(comps[0]['runs']) + len(comps[1]['runs'])
+    assert tuple(merged[0]['runs']) == tuple(sorted(merged[0]['runs'])), "run ordinati attesi"
+
+    # Componenti distanti restano separate.
+    far = np.zeros((64, 64), dtype=np.uint8)
+    far[5:15, 5:15] = 255
+    far[50:60, 50:60] = 255
+    assert len(merge_nearby_components(split_mask_components(far), 64, threshold=8)) == 2
+
+    # Isola d'angolo dentro la bbox espansa: gap euclideo 4.24 > threshold 4, ma assorbita.
+    corner = np.zeros((64, 64), dtype=np.uint8)
+    corner[10:41, 10:41] = 255
+    corner[44:45, 44:45] = 255
+    comps_c = split_mask_components(corner)
+    assert len(comps_c) == 2
+    assert len(merge_nearby_components(comps_c, 64, threshold=4)) == 1, \
+        "isola d'angolo dentro la bbox espansa deve essere assorbita"
+
+    # Wrap_x: blob sui lati opposti della giunzione 0/360 sono vicini solo col wrap.
+    wrap_mask = np.zeros((32, 128), dtype=np.uint8)
+    wrap_mask[10:20, 0:8] = 255
+    wrap_mask[10:20, 121:128] = 255
+    comps_w = split_mask_components(wrap_mask)
+    assert len(comps_w) == 2
+    assert len(merge_nearby_components(comps_w, 128, wrap_x=False, threshold=8)) == 2
+    merged_w = merge_nearby_components(comps_w, 128, wrap_x=True, threshold=8)
+    assert len(merged_w) == 1, "con wrap_x i blob a cavallo 0/360 devono fondersi"
+    assert len(merged_w[0]['runs']) == len(comps_w[0]['runs']) + len(comps_w[1]['runs'])
+    print("[OK] merge_nearby_components: isole vicine/angolo assorbite, wrap_x su 0/360, split puro invariato")
+
+
+def test_spherical_tiling_wide_mask_no_cuts_no_steps():
+    """Opzione A: maschera ~198 gradi -> fette tangenti (~60°, overlap ~10°), niente tagli né gradini."""
+    class IdentityEngine(BaseAIEngine):
+        """Engine identita': il risultato e' il round-trip delle proiezioni (verifica geometria)."""
+
+        @property
+        def native_size(self):
+            return (512, 512)
+
+        def resolve_infer_size(self, crop_wh, engine_options=None):
+            return crop_wh
+
+        def infer(self, image_u8=None, mask_u8=None, prompt="", **kwargs):
+            return image_u8.copy()
+
+    h, w = 512, 1024
+    yy = np.linspace(0, 255, h)[:, None]
+    xx = np.linspace(0, 255, w)[None, :]
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    img[..., 0] = np.broadcast_to(xx, (h, w)).astype(np.uint8)
+    img[..., 1] = np.broadcast_to(yy, (h, w)).astype(np.uint8)
+    img[..., 2] = 120
+    u0, u1 = int(0.28 * w), int(0.83 * w)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[250:262, u0:u1] = 255
+    assert (u1 - u0) / float(w) * 360.0 > 190.0, "la maschera di test deve coprire ~198 gradi"
+
+    orch = ImageAIOrchestrator(IdentityEngine())
+    state = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8)
+    regions = state['regions']
+    assert len(regions) >= 3, f"attese piu' fette per ~198 gradi, ottenute {len(regions)}"
+    assert {r.get('group_id') for r in regions} == {1}, "tutte le fette devono condividere lo stesso group_id"
+    for r in regions:
+        assert 'tangent_frame' in r, "fetta attesa su tela tangente"
+        assert not r['tangent_frame'].clipped, "nessuna fetta deve essere tagliata"
+        assert r['tangent_frame'].tan_half_fov <= float(np.tan(0.90)) + 1e-6, "max_half_fov 0.90 rispettato"
+    assert regions[0]['slice_overlap_px'] == 0, "prima fetta senza rampa di ingresso"
+    assert all(r['slice_overlap_px'] > 0 for r in regions[1:]), "fette successive con overlap"
+    assert len({float(r['ctx'].exposure_scale) for r in regions}) == 1, "esposizione condivisa fra le fette"
+
+    orch.infer_local_inpainting(state)
+    out = orch.finish_local_inpainting(state, feather_px=8, return_cropped=False)
+    assert out.shape == (h, w, 4)
+    # Nessun taglio: tutti i pixel della maschera coperti (e interno opaco).
+    assert bool((out[250:262, u0:u1, 3] >= 128).all()), "maschera larga tagliata dal tiling"
+    assert bool((out[252:260, u0 + 2:u1 - 2, 3] == 255).all()), "interno della maschera non opaco"
+    # Nessun gradino negli overlap: con engine identita' il round-trip riproduce la sorgente.
+    inner = out[252:260, u0 + 8:u1 - 8, :3].astype(np.float32)
+    ref = img[252:260, u0 + 8:u1 - 8].astype(np.float32)
+    diff = np.abs(inner - ref)
+    assert float(diff.mean()) < 4.0, f"round-trip tiling troppo disturbato: {float(diff.mean()):.2f}"
+    jumps = np.abs(np.diff(inner.mean(axis=(0, 2))))
+    assert float(jumps.max()) < 6.0, f"gradino negli overlap: salto max {float(jumps.max()):.2f}"
+
+    # return_cropped con piu' fette: pezza compatta sul bbox alpha>0, ricostruzione esatta.
+    state2 = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8)
+    orch.infer_local_inpainting(state2)
+    patch, placement = orch.finish_local_inpainting(state2, feather_px=8, return_cropped=True)
+    assert patch.shape[1] < w and patch.shape[0] < h, f"pezza tiled attesa compatta: {patch.shape}"
+    x0, y0, x1, y1 = placement['crop_coords']
+    pw = x1 - x0
+    dst_x0 = (x0 - placement['shift_x']) % w
+    rec = np.zeros((h, w, 4), dtype=out.dtype)
+    if dst_x0 + pw <= w:
+        rec[y0:y1, dst_x0:dst_x0 + pw] = patch
+    else:
+        first = w - dst_x0
+        rec[y0:y1, dst_x0:w] = patch[:, :first]
+        rec[y0:y1, 0:pw - first] = patch[:, first:]
+    assert np.array_equal(rec[..., 3], out[..., 3]), "alpha ricostruito diverso (patch compatta tiled)"
+    sel = out[..., 3] > 0
+    assert np.array_equal(rec[sel], out[sel]), "patch compatta tiled != tela piena (pixel con alpha>0)"
+    print(f"[OK] Tiling sferico ~198 gradi: {len(regions)} fette, niente tagli, "
+          f"diff media {float(diff.mean()):.2f}, salto max {float(jumps.max()):.2f}")
+
+
+def test_spherical_polar_mask_single_frame():
+    """Maschera polare coperta da un solo frustum (clipped == False): singolo frame, nessun tiling."""
+    h, w = 512, 1024
+    img = np.full((h, w, 3), 90, dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[8:30, 480:544] = 255   # vicino al polo nord: stretch in longitudine ma angolo piccolo
+
+    orch = ImageAIOrchestrator(StubEngine(size=(256, 256)))
+    state = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8)
+    regions = state['regions']
+    assert len(regions) == 1, f"maschera polare coperta: atteso 1 frame, ottenute {len(regions)} fette"
+    r = regions[0]
+    assert 'tangent_frame' in r and not r['tangent_frame'].clipped, "frame tangente unico non tagliato"
+    assert 'group_id' not in r, "nessun tiling (nessun group_id) per il frame singolo"
+
+    # Maschera verticale da polo a polo: clipped e con 1 sola fetta possibile -> fallback classico sicuro.
+    tall = np.zeros((h, w), dtype=np.uint8)
+    tall[8:h - 8, 500:520] = 255
+    state_tall = orch.prepare_local_inpainting(img, tall, wrap_x=True, feather_px=8)
+    assert len(state_tall['regions']) == 1
+    assert 'tangent_frame' not in state_tall['regions'][0], \
+        "maschera verticale non copribile: il tiling non deve produrre fette tagliate"
+    print("[OK] Maschera polare: singolo frame tangente preservato (nessun tiling) + fallback classico sullo span verticale")
+
+
+def test_spherical_tiling_shared_exposure_hdr():
+    """Tiling sferico su HDR float32: esposizione e hdr_max condivisi fra le fette, output finito."""
+    class IdentityEngine(BaseAIEngine):
+        @property
+        def native_size(self):
+            return (256, 256)
+
+        def resolve_infer_size(self, crop_wh, engine_options=None):
+            return crop_wh
+
+        def infer(self, image_u8=None, mask_u8=None, prompt="", **kwargs):
+            return image_u8.copy()
+
+    h, w = 256, 512
+    rng = np.random.default_rng(21)
+    img = (rng.random((h, w, 3)).astype(np.float32) * 0.4) + 0.05
+    img[130:150, 100:140, :] = 20.0    # picco HDR (is_hdr True)
+    u0, u1 = int(0.28 * w), int(0.83 * w)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[125:135, u0:u1] = 255
+
+    orch = ImageAIOrchestrator(IdentityEngine())
+    state = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8)
+    regions = state['regions']
+    assert len(regions) >= 3, f"attese piu' fette HDR, ottenute {len(regions)}"
+    shared = {(bool(r['ctx'].is_hdr), round(float(r['ctx'].exposure_scale), 6),
+               round(float(r['ctx'].hdr_max), 6)) for r in regions}
+    assert len(shared) == 1, f"esposizione/hdr_max non condivisi fra le fette: {shared}"
+    is_hdr, exposure, hdr_max = next(iter(shared))
+    assert is_hdr and hdr_max > 1.0 and 0.1 <= exposure <= 12.0, \
+        f"contesto HDR condiviso inatteso: is_hdr={is_hdr}, exposure={exposure}, hdr_max={hdr_max}"
+
+    orch.infer_local_inpainting(state)
+    out = orch.finish_local_inpainting(state, feather_px=8, return_cropped=False)
+    assert out.dtype == np.float32 and out.shape == (h, w, 4)
+    assert np.isfinite(out).all(), "output HDR non finito dopo il tiling"
+    # Sorgente float32 -> alpha float32 in [0, 1] (interni opachi).
+    assert bool((out[125:135, u0:u1, 3] >= 0.5).all()), "maschera HDR larga tagliata dal tiling"
+    print(f"[OK] Tiling sferico HDR: {len(regions)} fette, esposizione {exposure:.3f} e "
+          f"hdr_max {hdr_max:.1f} condivisi, output finito")
+
+
+def test_mask_downscale_box_preserves_thin_mask():
+    """Downscale maschera a target_wh: Image.BOX + binarizzazione (>0) conserva le righe sottili."""
+    h, w = 512, 512
+    img = np.full((h, w, 3), 60, dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[250:251, 100:300] = 255   # riga singola: NEAREST la perderebbe (blocco pari a 2x)
+
+    orch = ImageAIOrchestrator(StubEngine(size=(256, 256)))
+    state = orch.prepare_local_inpainting(img, mask, feather_px=0)
+    in_mask = np.asarray(state['regions'][0]['in_mask'])
+    assert in_mask.shape == (256, 256), f"atteso downscale a 256x256, ottenuto {in_mask.shape}"
+    assert bool((in_mask[125, 50:150] > 0).all()), "riga sottile erosa dal downscale della maschera"
+    assert int((in_mask > 0).sum()) > 0
+    print("[OK] Downscale maschera: BOX + binarizzazione conserva la riga sottile (1 px, 512 -> 256)")
+
+
+def test_return_cropped_compact_multi_region_and_wrap():
+    """return_cropped con piu' regioni: ritaglio compatto sul bbox alpha>0, ricostruzione esatta."""
+    def reconstruct(patch, placement, h, w, dtype):
+        x0, y0, x1, y1 = placement['crop_coords']
+        full = np.zeros((h, w, 4), dtype=dtype)
+        pw = x1 - x0
+        dst_x0 = (x0 - placement['shift_x']) % w
+        if dst_x0 + pw <= w:
+            full[y0:y1, dst_x0:dst_x0 + pw] = patch
+        else:
+            first = w - dst_x0
+            full[y0:y1, dst_x0:w] = patch[:, :first]
+            full[y0:y1, 0:pw - first] = patch[:, first:]
+        return full
+
+    engine = StubEngine(size=(128, 128))
+    h, w = 512, 1024
+    img = np.random.default_rng(5).integers(0, 255, (h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[100:140, 50:90] = 255
+    mask[300:340, 400:440] = 255
+
+    orch = ImageAIOrchestrator(engine)
+    st_full = orch.prepare_local_inpainting(img, mask, feather_px=8)
+    orch.infer_local_inpainting(st_full)
+    full = orch.finish_local_inpainting(st_full, feather_px=8, return_cropped=False)
+    st_crop = orch.prepare_local_inpainting(img, mask, feather_px=8)
+    orch.infer_local_inpainting(st_crop)
+    patch, placement = orch.finish_local_inpainting(st_crop, feather_px=8, return_cropped=True)
+    assert patch.shape[0] < h and patch.shape[1] < w, \
+        f"multi-regione: pezza attesa compatta, ottenuto {patch.shape}"
+    assert patch.shape[0] * patch.shape[1] < h * w * 0.4, f"bbox atteso ristretto: {patch.shape}"
+    assert placement['shift_x'] == 0
+    rec = reconstruct(patch, placement, h, w, full.dtype)
+    assert np.array_equal(rec[..., 3], full[..., 3]), "alpha ricostruito diverso (multi-regione)"
+    sel = full[..., 3] > 0
+    assert np.array_equal(rec[sel], full[sel]), "patch compatta multi-regione != tela piena (alpha>0)"
+
+    # Wrap 0/360 con piu' regioni (spherical_normalize=False: ramo classico).
+    mask_w = np.zeros((h, w), dtype=np.uint8)
+    mask_w[200:240, 0:30] = 255
+    mask_w[200:240, w - 30:w] = 255
+    mask_w[400:420, 250:290] = 255
+    opts = {'spherical_normalize': False}
+    orch2 = ImageAIOrchestrator(engine)
+    st_full = orch2.prepare_local_inpainting(img, mask_w, wrap_x=True, feather_px=8, engine_options=opts)
+    orch2.infer_local_inpainting(st_full)
+    full_w = orch2.finish_local_inpainting(st_full, feather_px=8, return_cropped=False, engine_options=opts)
+    st_crop = orch2.prepare_local_inpainting(img, mask_w, wrap_x=True, feather_px=8, engine_options=opts)
+    orch2.infer_local_inpainting(st_crop)
+    patch_w, pl_w = orch2.finish_local_inpainting(st_crop, feather_px=8, return_cropped=True,
+                                                   engine_options=opts)
+    assert pl_w['shift_x'] == w // 2, f"bbox a cavallo 0/360: atteso shift_x=w//2, ottenuto {pl_w['shift_x']}"
+    assert patch_w.shape[1] < w, f"la pezza non deve essere la tela piena: {patch_w.shape}"
+    rec_w = reconstruct(patch_w, pl_w, h, w, full_w.dtype)
+    assert np.array_equal(rec_w[..., 3], full_w[..., 3]), "alpha ricostruito diverso (wrap)"
+    sel_w = full_w[..., 3] > 0
+    assert np.array_equal(rec_w[sel_w], full_w[sel_w]), "patch compatta wrap != tela piena (alpha>0)"
+    print("[OK] return_cropped compatto multi-regione: bbox minimo alpha>0, shift_x=w//2 sul wrap, ricostruzione esatta")
+
+
 def main():
     tests = [
         test_tone_mapper_hdr_max_rgb_preserves_chroma,
@@ -1691,6 +1960,12 @@ def main():
         test_sdxl_scheduler_t27_timesteps,
         test_sdxl_tokenizer_clip_bpe,
         test_edge_band_t28_band_only_no_interior,
+        test_merge_nearby_components_islands_and_wrap,
+        test_spherical_tiling_wide_mask_no_cuts_no_steps,
+        test_spherical_polar_mask_single_frame,
+        test_spherical_tiling_shared_exposure_hdr,
+        test_mask_downscale_box_preserves_thin_mask,
+        test_return_cropped_compact_multi_region_and_wrap,
         test_sdxl_engine_flow_and_options,
         test_prepare_infer_mask_matches_user_mask,
         test_ort_large_model_detects_bin_external_data,
