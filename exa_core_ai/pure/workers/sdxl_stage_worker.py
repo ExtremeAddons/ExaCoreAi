@@ -82,9 +82,9 @@ def _create_session(model_path, info_out, provider=None):
         cache_dir=cache_dir,
         info_out=info_out,
         platform_preferred=True,
-        disable_mem_pattern=True,
-        cudnn_conv_algo='DEFAULT',
-        arena_shrinkage=True,
+        disable_mem_pattern=False,
+        cudnn_conv_algo='HEURISTIC',
+        arena_shrinkage=False,
     )
 
 
@@ -518,13 +518,25 @@ def run_vae_decoder(request):
 
 
 def run_onnx_upscaler(request):
-    """Stadio: RealESRGAN 2x/4x a tasselli in processo isolato (VRAM restituita all'uscita)."""
+    """Stadio: RealESRGAN 2x/4x a tasselli in processo isolato (VRAM restituita all'uscita).
+
+    Accetta il singolo array `image_u8` (retrocompatibile) oppure un gruppo di immagini
+    `image_0`, `image_1`, ... con `image_count` = N: in entrambi i casi apre UNA sola
+    sessione OnnxUpscaler e la chiude prima di restituire gli output.
+    """
     params = request.get('params') or {}
     model_path = params['model_path']
     scale = int(params.get('scale') or 2)
-    img_u8 = np.load(request['inputs']['image_u8'])
+    inputs = request.get('inputs') or {}
+    image_count = int(params.get('image_count') or 0)
     from upscaler_handler import OnnxUpscaler
     upscaler = OnnxUpscaler(model_path, scale=scale, sdxl_tuned=True)
+    if image_count > 1 or ('image_0' in inputs and 'image_u8' not in inputs):
+        n = image_count or len([k for k in inputs if k.startswith('image_')])
+        images = [np.ascontiguousarray(np.load(inputs[f'image_{i}'])) for i in range(n)]
+        outs = upscaler.run_tiled_batch(images)
+        return {f'image_{i}': np.ascontiguousarray(out) for i, out in enumerate(outs)}, {}
+    img_u8 = np.load(inputs['image_u8'])
     out = upscaler.run_tiled(np.ascontiguousarray(img_u8))
     return {'image_u8': np.ascontiguousarray(out)}, {}
 

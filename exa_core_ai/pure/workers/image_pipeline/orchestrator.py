@@ -18,7 +18,9 @@
 _TREE_DESC = "ImageAIOrchestrator: punto d'ingresso unico (generazione intera e inpainting) su tone mapping/crop/upscale."
 
 
+import os
 import sys
+import time
 
 import numpy as np
 from PIL import Image
@@ -32,7 +34,8 @@ from .mask_ops import (dilate_mask_u8 as _dilate_mask_u8,
 from .upscaler import AdaptiveUpscaler
 from .edge_band import apply_edge_band as _apply_edge_band
 from .hd_detail import (HD_FEATHER_COVER_MAX,
-                        refine_tiles_with_engine as _refine_tiles_with_engine,
+                        prepare_region_detail_job as _prepare_region_detail_job,
+                        apply_region_detail_tiles as _apply_region_detail_tiles,
                         match_grain as _match_grain)
 from .spherical_projection import EquirectangularProjection, SphericalImageNormalizer
 try:
@@ -50,8 +53,8 @@ class ImageAIOrchestrator:
     # fette da ~60° con ~10° di overlap, frame compatto (pad ridotto) per restare ben risolte.
     _SLICE_DEG = 60.0
     _SLICE_OVERLAP_DEG = 10.0
-    _SLICE_PAD = 1.35
-    _SLICE_MAX_HALF_FOV = 0.90
+    _SLICE_PAD = 1.65
+    _SLICE_MAX_HALF_FOV = 1.08
 
     def __init__(self, engine, upscaler=None):
         self.engine = engine
@@ -577,9 +580,13 @@ class ImageAIOrchestrator:
     def infer_local_inpainting(self, state, prompt='', engine_options=None, reporter=None, **kwargs):
         """Fase 2: inference GPU in sequenza per regione, su UNA sola sessione di modello.
 
-        Schema memoria sequenziale: a fine loop il modello di inpainting non serve più e viene
-        rilasciato (engine.release_models()) PRIMA della fase di upscale, così i suoi picchi
-        di memoria non si sommano mai a quelli dell'upscaler.
+        Con piu' regioni alla stessa risoluzione e un engine che espone `infer_tiles`,
+        tutte le regioni sono passate in UNA sola chiamata batch (nessun ricaricamento del
+        modello tra una regione e l'altra). Altrimenti resta il ciclo su `engine.infer()`.
+
+        Schema memoria sequenziale: a fine passaggio il modello di inpainting non serve più e
+        viene rilasciato (engine.release_models()) PRIMA della fase di upscale, così i suoi
+        picchi di memoria non si sommano mai a quelli dell'upscaler.
         """
         state['last_prompt'] = prompt or ''
         if state.get('empty'):
@@ -587,30 +594,81 @@ class ImageAIOrchestrator:
         opts = {**state.get('engine_options', {}), **(engine_options or {})}
         regions = state['regions']
         n = len(regions)
-        for i, region in enumerate(regions):
-            if reporter is not None and n > 1:
+        infer_tiles = getattr(self.engine, 'infer_tiles', None)
+        same_resolution = (n > 1 and callable(infer_tiles)
+                           and len({r['in_img'].shape[:2] for r in regions}) == 1)
+        if same_resolution:
+            seed_base = self._resolve_batch_seed(prompt, opts)
+            batch_opts = dict(opts)
+            batch_opts['seed'] = int(seed_base)
+            region_seeds = [((int(seed_base) + i) % 2147483647) or 1 for i in range(n)]
+            if reporter is not None:
                 reporter.update(phase='inference', stage='infer',
-                               label=f'Inpainting region {i + 1}/{n}...', detail=f'regione {i + 1} di {n}')
-            out = self.engine.infer(image_u8=region['in_img'], mask_u8=region['in_mask'], prompt=prompt,
-                                     engine_options=opts, reporter=reporter, **kwargs)
-            region['out_u8'] = out
+                                label=f'Inpainting {n} regions...', detail=f'{n} regioni')
+            outs = infer_tiles([r['in_img'] for r in regions],
+                               [r['in_mask'] for r in regions],
+                               prompt=prompt,
+                               engine_options=batch_opts,
+                               reporter=reporter,
+                               phase='inference',
+                               tile_label='Inpainting',
+                               seeds=region_seeds,
+                               update_last_seed=True,
+                               **kwargs)
+            if outs is None or len(outs) != n:
+                raise RuntimeError(f'infer_tiles: attese {n} regioni, '
+                                   f'ricevute {0 if outs is None else len(outs)}')
+            for region, out in zip(regions, outs):
+                region['out_u8'] = out
+            used_seed = int(getattr(self.engine, 'last_used_seed', 0) or 0)
+            state['used_seed'] = used_seed if used_seed > 0 else int(seed_base)
+        else:
+            for i, region in enumerate(regions):
+                if reporter is not None and n > 1:
+                    reporter.update(phase='inference', stage='infer',
+                                   label=f'Inpainting region {i + 1}/{n}...', detail=f'regione {i + 1} di {n}')
+                out = self.engine.infer(image_u8=region['in_img'], mask_u8=region['in_mask'], prompt=prompt,
+                                         engine_options=opts, reporter=reporter, **kwargs)
+                region['out_u8'] = out
 
-        # Seed realmente usato dall'engine: viene propagato nel job state e dalla
-        # pipeline_worker nel risultato, così il chiamante può rigenerare lo stesso
-        # inpainting (es. rebuild a risoluzione diversa) con lo stesso seed.
-        state['used_seed'] = int(getattr(self.engine, 'last_used_seed', 0) or 0)
+            # Seed realmente usato dall'engine: viene propagato nel job state e dalla
+            # pipeline_worker nel risultato, così il chiamante può rigenerare lo stesso
+            # inpainting (es. rebuild a risoluzione diversa) con lo stesso seed.
+            state['used_seed'] = int(getattr(self.engine, 'last_used_seed', 0) or 0)
 
         self.engine.release_models()
         return state
+
+    def _resolve_batch_seed(self, prompt, opts):
+        """Risolve il seed una sola volta (anche se <= 0) per il batch di regioni."""
+        resolver = getattr(self.engine, '_resolve_options', None)
+        seed = 0
+        if callable(resolver):
+            try:
+                resolved = resolver(prompt, opts) or {}
+                seed = int(resolved.get('seed') or 0)
+            except Exception:
+                seed = 0
+        if seed <= 0:
+            seed_raw = opts.get('seed')
+            try:
+                seed = int(seed_raw) if seed_raw is not None else 0
+            except (TypeError, ValueError):
+                seed = 0
+        if seed <= 0:
+            seed = int(np.random.default_rng().integers(1, 2147483647))
+        return seed
 
     def finish_local_inpainting(self, state, target_size=None, feather_px=16, reporter=None, return_cropped=False,
                                 engine_options=None):
         """Fase 3: upscale adattivo, inverse tone map, allineamento esposizione e composizione.
 
-        Loop per-regione: ogni pezza processata viene portata al proprio target e posizionata
-        sulla sua finestra; il risultato finale è UNA immagine (come prima). A fine loop le
-        sessioni degli upscaler vengono rilasciate (schema memoria sequenziale: il picco
-        dell'upscale non si sovrappone a quello del modello di inpainting, già rilasciato a fine infer).
+        Quattro fasi accorpate su tutte le regioni: (A) primo upscale raggruppato per upscaler,
+        (B) HD detail unico a 2048 px su tutte le regioni HD, (C) secondo upscale x2plus sul solo
+        riquadro attivo, (D) rifinitura finale per regione a risoluzione target. Il risultato
+        finale è UNA immagine; a fine loop le sessioni degli upscaler vengono rilasciate (schema
+        memoria sequenziale: il picco dell'upscale non si sovrappone a quello del modello di
+        inpainting, già rilasciato a fine infer).
 
         Args:
             reporter (ProgressReporter | None): pubblicato sull'upscale (stage/label/timings).
@@ -642,130 +700,144 @@ class ImageAIOrchestrator:
         cropper = RegionCropper()
         tone_mapper = ToneMapper()
 
-        # Upscale adattivo alla dimensione del crop (o target esplicito), per regione
         if target_size is None:
             targets = [(r['ctx'].crop_size[0], r['ctx'].crop_size[1]) for r in regions]
         else:
             targets = [(int(target_size[0]), int(target_size[1])) for _ in regions]
 
+        infer_tiles = getattr(self.engine, 'infer_tiles', None)
+        has_infer_tiles = callable(infer_tiles)
+        skip_upscaler = bool(opts.get('skip_upscaler'))
+        standard_upscaler = self._is_adaptive_upscaler_default(self.upscaler)
+        base_seed = int(state.get('used_seed') or opts.get('seed') or 0)
+
+        rdatas = []
+        for region, target in zip(regions, targets):
+            tw, th = int(target[0]), int(target[1])
+            target_max = max(tw, th)
+            crop_mask_bool = np.asarray(region['crop_mask']) > 127
+            infer_src = region.get('infer_crop_mask')
+            if infer_src is None:
+                infer_src = region['crop_mask']
+            infer_mask_bool = np.asarray(infer_src) > 127
+            hd_active = bool(opts.get('hd_detail', True) and target_max > 2048
+                             and has_infer_tiles and bool(crop_mask_bool.any()))
+            if hd_active:
+                detail_wh = self._detail_size_for_target((tw, th), opts.get('hd_detail_max_size', 2048))
+            else:
+                detail_wh = (tw, th)
+            crop_scale = max(1.0, target_max / 1024.0)
+            if feather_px and int(feather_px) > 0:
+                eff_feather = int(round(int(feather_px) * crop_scale))
+            else:
+                eff_feather = 0
+            rdatas.append({
+                'region': region,
+                'target': (tw, th),
+                'target_max': target_max,
+                'hd_active': hd_active,
+                'detail_wh': (int(detail_wh[0]), int(detail_wh[1])),
+                'crop_mask_raw': crop_mask_bool,
+                'infer_mask_raw': infer_mask_bool,
+                'eff_feather': eff_feather,
+                'out_stage': None,
+                'out_detail': None,
+                'out_target': None,
+                'src_target': None,
+                'detail_job': None,
+                'full_active_mask_detail': None,
+            })
+
         patches = []
         try:
-            for region, target in zip(regions, targets):
-                rctx = region['ctx']
-                out_u8 = region['out_u8']
-                crop_mask = region['crop_mask']
-                infer_mask_src = region.get('infer_crop_mask')
-                if infer_mask_src is None:
-                    infer_mask_src = crop_mask
+            # Fase A — preparazione target e primo upscale (gruppi accorpati per upscaler).
+            self._finish_phase_a_upscale(rdatas, reporter, skip_upscaler, standard_upscaler)
 
-                if opts.get('skip_upscaler'):
-                    # Fast test: salto la super-risoluzione ONNX e uso un semplice Lanczos
-                    if (out_u8.shape[1], out_u8.shape[0]) != (target[0], target[1]):
-                        out_u8 = np.array(Image.fromarray(out_u8).resize((target[0], target[1]), Image.LANCZOS))
-                else:
-                    out_u8 = self.upscaler.resize_to_target(out_u8, target, reporter=reporter)
-
-                crop_scale = max(1.0, max(out_u8.shape[0], out_u8.shape[1]) / 1024.0)
-                if feather_px and int(feather_px) > 0:
-                    eff_feather = int(round(int(feather_px) * crop_scale))
-                else:
-                    eff_feather = 0
-
-                # Maschera locale della componente (alpha del compositing) e maschera di
-                # inference (copre anche gli altri oggetti mascherati visibili nel frame).
-                crop_mask_bool = np.asarray(crop_mask) > 127
-                if crop_mask_bool.shape != out_u8.shape[:2]:
-                    crop_mask_bool = np.array(Image.fromarray((crop_mask_bool * 255).astype(np.uint8)).resize(
-                        (out_u8.shape[1], out_u8.shape[0]), Image.NEAREST)) > 127
-                infer_mask_bool = np.asarray(infer_mask_src) > 127
-                if infer_mask_bool.shape != out_u8.shape[:2]:
-                    infer_mask_bool = np.array(Image.fromarray((infer_mask_bool * 255).astype(np.uint8)).resize(
-                        (out_u8.shape[1], out_u8.shape[0]), Image.NEAREST)) > 127
-                cover_px = min(int(eff_feather), HD_FEATHER_COVER_MAX) if eff_feather > 0 else 0
-                if cover_px > 0:
-                    feather_mask_bool = _distance_transform_outward(crop_mask_bool) <= float(cover_px)
-                else:
-                    feather_mask_bool = crop_mask_bool
-                full_active_mask = feather_mask_bool | infer_mask_bool
-
-                # Correzione colore perimetrale (campo armonico) + copia forzata sorgente
-                # oltre la fascia di feather, in spazio sRGB uint8 PRIMA di ToneMapper.inverse.
-                src_u8 = region.get('src_u8')
-                src_t = src_u8
-                if src_t is not None and src_t.shape[:2] != out_u8.shape[:2]:
-                    src_t = np.array(Image.fromarray(src_t).resize(
-                        (out_u8.shape[1], out_u8.shape[0]), Image.LANCZOS))
-                target_max = max(int(target[0]), int(target[1]))
-                base_seed = int(state.get('used_seed') or opts.get('seed') or 0)
-
-                # Rifinitura dettagli HD a tasselli SDXL 1024 (solo sopra 2048 px, engine con infer_tiles).
-                infer_tiles = getattr(self.engine, 'infer_tiles', None)
-                hd_ran = False
-                if (opts.get('hd_detail', True) and target_max > 2048 and callable(infer_tiles)
-                        and bool(crop_mask_bool.any())):
-                    hd_seed = ((base_seed + 9973) % 2147483647) or 9973
-                    out_u8, hd_stats = _refine_tiles_with_engine(
-                        out_u8, src_t, crop_mask_bool, self.engine,
-                        prompt=state.get('last_prompt', '') or '',
-                        strength=float(opts.get('hd_detail_strength', 0.28)),
-                        steps=int(opts.get('hd_detail_steps', 20)),
-                        guidance=opts.get('guidance'),
-                        seed=hd_seed,
-                        reporter=reporter,
-                        feather_px=eff_feather,
-                        extra_infer_mask=infer_mask_bool)
-                    hd_ran = True
-                    print(f'[hd_detail] tiles={hd_stats["tiles_active"]}/{hd_stats["tiles_total"]} '
-                          f'mask_mean_delta={hd_stats["mask_mean_delta"]}', file=sys.stderr, flush=True)
-
-                if src_t is not None and opts.get('edge_color_blend', True):
-                    edge_band_px = int(opts.get('edge_band_px', 64) or 64)
-                    band_radius = eff_feather if eff_feather > 0 else edge_band_px
-                    band_mask = full_active_mask if hd_ran else infer_mask_bool
-                    out_u8, edge_stats = _apply_edge_band(
-                        out_u8, src_t, band_mask, radius=band_radius, clamp=32.0,
-                        luma_tol=45.0, tint_tol=25.0, est_blur=16, agg_blur=9)
-                    print(f'[edge_band] radius={band_radius} offset_absmax={edge_stats["offset_absmax_levels"]} '
-                          f'gate_frac={edge_stats["gate_frac_boundary"]}',
-                          file=sys.stderr, flush=True)
-                if src_t is not None and opts.get('grain_match', True) and target_max > 1024:
-                    grain_seed = ((base_seed + 20011) % 2147483647) or 20011
-                    out_u8, grain_stats = _match_grain(
-                        out_u8, src_t, crop_mask_bool, seed=grain_seed,
-                        max_levels=float(opts.get('grain_match_max_levels', 8.0)),
-                        feather_px=eff_feather, exclude_mask=full_active_mask)
-                    print(f'[grain_match] std_in={grain_stats["std_in"]} std_out={grain_stats["std_out"]} '
-                          f'applied_std={grain_stats["applied_std"]}', file=sys.stderr, flush=True)
-                if src_t is not None and opts.get('force_outside_src', True):
-                    out_u8 = out_u8.copy()
-                    if eff_feather > 0:
-                        # Con feather attivo la corona 0 < dist_out <= eff_feather mantiene
-                        # l'output del modello correto: l'alpha sfumato fonde in modo continuo
-                        # nella sorgente (niente taglio netto di 1 px); oltre la corona si
-                        # forza la sorgente.
-                        dist_out = _distance_transform_outward(crop_mask_bool)
-                        far = dist_out > float(eff_feather)
-                        out_u8[far] = src_t[far]
+            # Fase B — HD detail unico su tutte le regioni HD a risoluzione detail_wh.
+            hd_indices = [i for i, rd in enumerate(rdatas) if rd['hd_active']]
+            if hd_indices:
+                detail_jobs = []
+                global_tiles = []
+                global_masks = []
+                for idx in hd_indices:
+                    rd = rdatas[idx]
+                    out_d = rd['out_stage']
+                    dw, dh = int(out_d.shape[1]), int(out_d.shape[0])
+                    detail_max = max(dw, dh)
+                    if rd['eff_feather'] > 0 and rd['target_max'] > 0:
+                        eff_feather_detail = int(round(
+                            rd['eff_feather'] * (detail_max / float(rd['target_max']))))
                     else:
-                        out_u8[~crop_mask_bool] = src_t[~crop_mask_bool]
+                        eff_feather_detail = 0
+                    crop_mask_detail = self._resize_bool_mask(rd['crop_mask_raw'], (dw, dh))
+                    infer_mask_detail = self._resize_bool_mask(rd['infer_mask_raw'], (dw, dh))
+                    src_u8 = rd['region'].get('src_u8')
+                    src_detail = self._lanczos_resize_u8(src_u8, (dw, dh)) if src_u8 is not None else None
+                    cover_detail = (min(int(eff_feather_detail), HD_FEATHER_COVER_MAX)
+                                    if eff_feather_detail > 0 else 0)
+                    if cover_detail > 0:
+                        feather_mask_detail = (
+                            _distance_transform_outward(crop_mask_detail) <= float(cover_detail))
+                    else:
+                        feather_mask_detail = crop_mask_detail
+                    rd['full_active_mask_detail'] = feather_mask_detail | infer_mask_detail
+                    job = _prepare_region_detail_job(
+                        out_d, src_detail, crop_mask_detail,
+                        feather_px=eff_feather_detail, extra_infer_mask=infer_mask_detail)
+                    rd['detail_job'] = job
+                    if job['boxes']:
+                        global_tiles.extend(job['tiles'])
+                        global_masks.extend(job['masks'])
+                    detail_jobs.append((idx, job))
+                if global_tiles:
+                    if reporter is not None:
+                        try:
+                            reporter.update(phase='finishing', stage='hd_detail',
+                                            label='Refining HD details...')
+                        except Exception:
+                            pass
+                    detail_seed_base = ((base_seed + 9973) % 2147483647) or 9973
+                    tile_seeds = [((detail_seed_base + j) % 2147483647) or 1
+                                  for j in range(len(global_tiles))]
+                    detail_opts = {
+                        'steps': int(opts.get('hd_detail_steps', 16)),
+                        'strength': float(opts.get('hd_detail_strength', 0.26)),
+                        'seed': int(detail_seed_base),
+                    }
+                    if opts.get('guidance') is not None:
+                        detail_opts['guidance'] = opts.get('guidance')
+                    results = self.engine.infer_tiles(
+                        global_tiles, global_masks,
+                        prompt=state.get('last_prompt', '') or '',
+                        engine_options=detail_opts,
+                        reporter=reporter,
+                        phase='finishing',
+                        tile_label='Refining HD details',
+                        seeds=tile_seeds)
+                else:
+                    results = []
+                offset = 0
+                for idx, job in detail_jobs:
+                    n_tiles = len(job['boxes'])
+                    if n_tiles:
+                        out_detail, hd_stats = _apply_region_detail_tiles(
+                            job, results[offset:offset + n_tiles])
+                        offset += n_tiles
+                        print(f'[hd_detail] tiles={hd_stats["tiles_active"]}/{hd_stats["tiles_total"]} '
+                              f'mask_mean_delta={hd_stats["mask_mean_delta"]}',
+                              file=sys.stderr, flush=True)
+                    else:
+                        out_detail, hd_stats = job['out'], job['stats']
+                    rdatas[idx]['out_detail'] = out_detail
 
-                restored = tone_mapper.inverse(out_u8, rctx)
-                if rctx.is_hdr:
-                    hdr_cap = min(rctx.hdr_max, 100.0) if rctx.hdr_max > 0.0 else 100.0
-                    restored = np.clip(restored, 0.0, hdr_cap).astype(np.float32)
+            # Fase C — secondo upscale x2plus sul solo riquadro attivo delle regioni HD.
+            self._finish_phase_c_second_upscale(rdatas, opts, reporter,
+                                                skip_upscaler, standard_upscaler)
 
-                patch_rgba = cropper.build_patch_rgba(
-                    restored, crop_mask, is_float=is_float_work,
-                    feather_px=eff_feather)
-
-                frame = region.get('tangent_frame')
-                if frame is not None:
-                    eq_patch, eq_placement = SphericalImageNormalizer().inverse(patch_rgba, frame)
-                    rctx.crop_coords = tuple(int(v) for v in eq_placement['crop_coords'])
-                    region['eq_shift_x'] = int(eq_placement['shift_x'])
-                    patch_rgba = eq_patch
-
-                patches.append(patch_rgba)
+            # Fase D — rifinitura finale per regione a risoluzione target.
+            for rd in rdatas:
+                patches.append(self._finish_region_target(
+                    rd, opts, base_seed, tone_mapper, cropper, is_float_work))
         finally:
             # Schema memoria sequenziale: le sessioni ONNX degli upscaler muoiono qui,
             # non appena tutte le pezze sono processate (zero VRAM residua, come oggi).
@@ -788,6 +860,290 @@ class ImageAIOrchestrator:
             return self._compact_cropped_canvas(canvas, wrap_x=bool(state.get('wrap_x', False)))
 
         return self._compose_canvas(work_img, regions, patches, shift_x)
+
+    @staticmethod
+    def _lanczos_resize_u8(arr, target_wh):
+        """Ridimensiona un array uint8 a target_wh (width, height) con LANCZOS solo se serve."""
+        if arr is None:
+            return None
+        tw, th = int(target_wh[0]), int(target_wh[1])
+        arr = np.asarray(arr)
+        if arr.shape[1] == tw and arr.shape[0] == th:
+            return arr
+        return np.array(Image.fromarray(arr).resize((tw, th), Image.LANCZOS))
+
+    @staticmethod
+    def _resize_bool_mask(mask_bool, target_wh):
+        tw, th = int(target_wh[0]), int(target_wh[1])
+        arr = np.asarray(mask_bool, dtype=bool)
+        if arr.shape == (th, tw):
+            return arr
+        return np.array(Image.fromarray(arr.astype(np.uint8) * 255).resize(
+            (tw, th), Image.NEAREST)) > 127
+
+    @staticmethod
+    def _detail_size_for_target(target_wh, max_side):
+        tw, th = int(target_wh[0]), int(target_wh[1])
+        max_side = max(1, int(max_side))
+        mx = max(tw, th)
+        if mx <= 0:
+            return (1, 1)
+        scale = float(max_side) / float(mx)
+        return (max(1, int(round(tw * scale))), max(1, int(round(th * scale))))
+
+    @staticmethod
+    def _detail_active_bbox(mask_bool, margin=32, align=8):
+        arr = np.asarray(mask_bool, dtype=bool)
+        rows = np.flatnonzero(arr.any(axis=1))
+        cols = np.flatnonzero(arr.any(axis=0))
+        if rows.size == 0 or cols.size == 0:
+            return None
+        h, w = arr.shape[:2]
+        y0 = max(0, int(rows[0]) - int(margin))
+        y1 = min(h, int(rows[-1]) + 1 + int(margin))
+        x0 = max(0, int(cols[0]) - int(margin))
+        x1 = min(w, int(cols[-1]) + 1 + int(margin))
+        if align > 1:
+            y0 = (y0 // align) * align
+            x0 = (x0 // align) * align
+            y1 = min(h, ((y1 + align - 1) // align) * align)
+            x1 = min(w, ((x1 + align - 1) // align) * align)
+        if y1 <= y0 or x1 <= x0:
+            return None
+        return (y0, y1, x0, x1)
+
+    @staticmethod
+    def _is_adaptive_upscaler_default(upscaler):
+        if not isinstance(upscaler, AdaptiveUpscaler):
+            return False
+        return type(upscaler).resize_to_target is AdaptiveUpscaler.resize_to_target
+
+    def _upscale_images_batch(self, chosen, images, reporter):
+        """Upscala piu' immagini in UNA chiamata batch sullo stesso upscaler/sessione."""
+        if not images:
+            return []
+        scale = getattr(chosen, 'scale', '?')
+        if reporter is not None:
+            try:
+                reporter.update(
+                    phase='finishing', stage='upscale',
+                    label=f'Upscaling {scale}x ({len(images)} images)...')
+            except Exception:
+                pass
+        t0 = time.monotonic()
+        batch_fn = getattr(chosen, 'run_tiled_batch', None)
+        if callable(batch_fn):
+            outs = batch_fn(images)
+        else:
+            outs = [chosen.run_tiled(img) for img in images]
+        elapsed = time.monotonic() - t0
+        if reporter is not None:
+            try:
+                reporter.record_timing(f'upscale_{scale}x', elapsed)
+            except Exception:
+                pass
+        model_name = os.path.basename(getattr(chosen, 'model_path', '') or '')
+        print(f'[AdaptiveUpscaler] ONNX {scale}x batch ({len(images)} images) in {elapsed:.2f}s '
+              f'(modello={model_name})', file=sys.stderr, flush=True)
+        return list(outs)
+
+    def _finish_phase_a_upscale(self, rdatas, reporter, skip_upscaler, standard_upscaler):
+        for rd in rdatas:
+            rd['stage_wh'] = rd['detail_wh'] if rd['hd_active'] else rd['target']
+        if skip_upscaler:
+            for rd in rdatas:
+                rd['out_stage'] = self._lanczos_resize_u8(rd['region']['out_u8'], rd['stage_wh'])
+            return
+        if not standard_upscaler:
+            for rd in rdatas:
+                rd['out_stage'] = self.upscaler.resize_to_target(
+                    rd['region']['out_u8'], rd['stage_wh'], reporter=reporter)
+            return
+        up2 = getattr(self.upscaler, 'upscaler_2x', None)
+        up4 = getattr(self.upscaler, 'upscaler_4x', None)
+        groups = []
+        for rd in rdatas:
+            img = rd['region']['out_u8']
+            cur_w, cur_h = int(img.shape[1]), int(img.shape[0])
+            sw, sh = rd['stage_wh']
+            if (cur_w, cur_h) == (sw, sh):
+                rd['out_stage'] = img
+                continue
+            max_stage = max(sw, sh)
+            if max_stage <= 1024:
+                rd['out_stage'] = self._lanczos_resize_u8(img, rd['stage_wh'])
+                continue
+            if max_stage <= 2048:
+                chosen = up2 or up4
+            else:
+                chosen = up4 or up2
+            if chosen is None:
+                rd['out_stage'] = self._lanczos_resize_u8(img, rd['stage_wh'])
+                continue
+            group = None
+            for entry in groups:
+                if entry[0] is chosen:
+                    group = entry
+                    break
+            if group is None:
+                group = (chosen, [])
+                groups.append(group)
+            group[1].append(rd)
+        groups.sort(key=lambda entry: getattr(entry[0], 'scale', 0) or 0)
+        for chosen, items in groups:
+            images = [rd['region']['out_u8'] for rd in items]
+            outs = self._upscale_images_batch(chosen, images, reporter)
+            if len(outs) != len(items):
+                raise RuntimeError(f'upscaler batch: attese {len(items)} immagini, ricevute {len(outs)}')
+            for rd, up_out in zip(items, outs):
+                rd['out_stage'] = self._lanczos_resize_u8(up_out, rd['stage_wh'])
+
+    def _finish_phase_c_second_upscale(self, rdatas, opts, reporter, skip_upscaler,
+                                       standard_upscaler):
+        second_items = []
+        for rd in rdatas:
+            if not rd['hd_active']:
+                rd['out_target'] = rd['out_stage']
+                continue
+            out_detail = rd.get('out_detail')
+            if out_detail is None:
+                job = rd.get('detail_job')
+                out_detail = job['out'] if job is not None else rd['out_stage']
+                rd['out_detail'] = out_detail
+            tw, th = rd['target']
+            dw, dh = int(out_detail.shape[1]), int(out_detail.shape[0])
+            src_u8 = rd['region'].get('src_u8')
+            rd['src_target'] = (self._lanczos_resize_u8(src_u8, (tw, th))
+                                if src_u8 is not None else None)
+            if (dw, dh) == (tw, th):
+                rd['out_target'] = out_detail
+                continue
+            mask_detail = rd.get('full_active_mask_detail')
+            bbox = self._detail_active_bbox(mask_detail) if mask_detail is not None else None
+            if bbox is None:
+                bbox = (0, dh, 0, dw)
+            y0, y1, x0, x1 = bbox
+            sx = float(tw) / float(dw)
+            sy = float(th) / float(dh)
+            tx0 = max(0, min(tw - 1, int(np.floor(x0 * sx))))
+            ty0 = max(0, min(th - 1, int(np.floor(y0 * sy))))
+            tx1 = max(tx0 + 1, min(tw, int(np.ceil(x1 * sx))))
+            ty1 = max(ty0 + 1, min(th, int(np.ceil(y1 * sy))))
+            crop = np.ascontiguousarray(out_detail[y0:y1, x0:x1])
+            if rd['src_target'] is not None and opts.get('force_outside_src', True):
+                base = rd['src_target'].copy()
+            else:
+                base = self._lanczos_resize_u8(out_detail, (tw, th)).copy()
+            rd['out_target'] = base
+            second_items.append({
+                'rd': rd, 'crop': crop, 'window': (tx0, ty0, tx1, ty1),
+            })
+        if not second_items:
+            return
+        if skip_upscaler:
+            for item in second_items:
+                self._place_second_upscale(item, item['crop'])
+            return
+        if not standard_upscaler:
+            for item in second_items:
+                tx0, ty0, tx1, ty1 = item['window']
+                win_wh = (tx1 - tx0, ty1 - ty0)
+                resized = self.upscaler.resize_to_target(item['crop'], win_wh, reporter=reporter)
+                item['rd']['out_target'][ty0:ty1, tx0:tx1] = self._lanczos_resize_u8(resized, win_wh)
+            return
+        up2 = getattr(self.upscaler, 'upscaler_2x', None)
+        up4 = getattr(self.upscaler, 'upscaler_4x', None)
+        chosen = up2 or up4
+        if chosen is None:
+            for item in second_items:
+                self._place_second_upscale(item, item['crop'])
+            return
+        crops = [item['crop'] for item in second_items]
+        outs = self._upscale_images_batch(chosen, crops, reporter)
+        if len(outs) != len(second_items):
+            raise RuntimeError(f'upscaler batch: attese {len(second_items)} immagini, '
+                               f'ricevute {len(outs)}')
+        for item, up_out in zip(second_items, outs):
+            self._place_second_upscale(item, up_out)
+
+    def _place_second_upscale(self, item, upscaled_crop):
+        tx0, ty0, tx1, ty1 = item['window']
+        win_wh = (tx1 - tx0, ty1 - ty0)
+        item['rd']['out_target'][ty0:ty1, tx0:tx1] = self._lanczos_resize_u8(upscaled_crop, win_wh)
+
+    def _finish_region_target(self, rd, opts, base_seed, tone_mapper, cropper, is_float_work):
+        region = rd['region']
+        tw, th = rd['target']
+        target_max = rd['target_max']
+        eff_feather = rd['eff_feather']
+        rctx = region['ctx']
+        out_u8 = rd.get('out_target')
+        if out_u8 is None:
+            out_u8 = rd.get('out_stage')
+        if out_u8 is None:
+            raise RuntimeError('finish_local_inpainting: output regione mancante')
+        if out_u8.shape[1] != tw or out_u8.shape[0] != th:
+            out_u8 = self._lanczos_resize_u8(out_u8, (tw, th))
+        crop_mask_bool = self._resize_bool_mask(rd['crop_mask_raw'], (tw, th))
+        infer_mask_bool = self._resize_bool_mask(rd['infer_mask_raw'], (tw, th))
+        cover_px = min(int(eff_feather), HD_FEATHER_COVER_MAX) if eff_feather > 0 else 0
+        if cover_px > 0:
+            feather_mask_bool = _distance_transform_outward(crop_mask_bool) <= float(cover_px)
+        else:
+            feather_mask_bool = crop_mask_bool
+        full_active_mask = feather_mask_bool | infer_mask_bool
+
+        src_u8 = region.get('src_u8')
+        src_t = rd.get('src_target')
+        if src_t is None and src_u8 is not None:
+            src_t = self._lanczos_resize_u8(src_u8, (tw, th))
+        elif src_t is not None and (src_t.shape[1] != tw or src_t.shape[0] != th):
+            src_t = self._lanczos_resize_u8(src_t, (tw, th))
+        rd['src_target'] = src_t
+
+        if src_t is not None and opts.get('edge_color_blend', True):
+            edge_band_px = int(opts.get('edge_band_px', 64) or 64)
+            band_radius = eff_feather if eff_feather > 0 else edge_band_px
+            band_mask = full_active_mask if rd['hd_active'] else infer_mask_bool
+            out_u8, edge_stats = _apply_edge_band(
+                out_u8, src_t, band_mask, radius=band_radius, clamp=32.0,
+                luma_tol=45.0, tint_tol=25.0, est_blur=16, agg_blur=9)
+            print(f'[edge_band] radius={band_radius} offset_absmax={edge_stats["offset_absmax_levels"]} '
+                  f'gate_frac={edge_stats["gate_frac_boundary"]}',
+                  file=sys.stderr, flush=True)
+        if src_t is not None and opts.get('grain_match', True) and target_max > 1024:
+            grain_seed = ((base_seed + 20011) % 2147483647) or 20011
+            out_u8, grain_stats = _match_grain(
+                out_u8, src_t, crop_mask_bool, seed=grain_seed,
+                max_levels=float(opts.get('grain_match_max_levels', 8.0)),
+                feather_px=eff_feather, exclude_mask=full_active_mask)
+            print(f'[grain_match] std_in={grain_stats["std_in"]} std_out={grain_stats["std_out"]} '
+                  f'applied_std={grain_stats["applied_std"]}', file=sys.stderr, flush=True)
+        if src_t is not None and opts.get('force_outside_src', True):
+            out_u8 = out_u8.copy()
+            if eff_feather > 0:
+                dist_out = _distance_transform_outward(crop_mask_bool)
+                far = dist_out > float(eff_feather)
+                out_u8[far] = src_t[far]
+            else:
+                out_u8[~crop_mask_bool] = src_t[~crop_mask_bool]
+
+        restored = tone_mapper.inverse(out_u8, rctx)
+        if rctx.is_hdr:
+            hdr_cap = min(rctx.hdr_max, 100.0) if rctx.hdr_max > 0.0 else 100.0
+            restored = np.clip(restored, 0.0, hdr_cap).astype(np.float32)
+
+        patch_rgba = cropper.build_patch_rgba(
+            restored, region['crop_mask'], is_float=is_float_work,
+            feather_px=eff_feather)
+
+        frame = region.get('tangent_frame')
+        if frame is not None:
+            eq_patch, eq_placement = SphericalImageNormalizer().inverse(patch_rgba, frame)
+            rctx.crop_coords = tuple(int(v) for v in eq_placement['crop_coords'])
+            region['eq_shift_x'] = int(eq_placement['shift_x'])
+            patch_rgba = eq_patch
+        return patch_rgba
 
     def _compose_canvas(self, work_img, regions, patches, shift_x):
         """Compone la tela RGBA finale nello spazio equirettangolare originale.

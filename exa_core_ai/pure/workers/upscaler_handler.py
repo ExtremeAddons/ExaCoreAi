@@ -36,7 +36,7 @@ class OnnxUpscaler(BaseUpscaler):
         model_path (str): percorso del modello .onnx.
         scale (int | None): fattore dichiarato (2 o 4); usato per i default di tiling.
         provider (str | None): provider ONNX Runtime richiesto; None = scelta automatica.
-        default_tile_size (int): lato nominale dei tile (default 384 per 2x e 4x).
+        default_tile_size (int): lato nominale dei tile (384 per 2x, 256 per 4x).
         default_overlap (int): zona di blending tra tile adiacenti.
     """
 
@@ -47,7 +47,7 @@ class OnnxUpscaler(BaseUpscaler):
         self.provider = provider
         self.sdxl_tuned = bool(sdxl_tuned)
         self._active_session = None
-        self.default_tile_size = int(tile_size or 384)
+        self.default_tile_size = int(tile_size or (384 if scale == 2 else 256))
         self.default_overlap = int(overlap or 32)
 
     def _cache_dir(self):
@@ -64,7 +64,7 @@ class OnnxUpscaler(BaseUpscaler):
                 cache_dir=cache_dir,
                 platform_preferred=True,
                 disable_mem_pattern=True,
-                cudnn_conv_algo='DEFAULT',
+                cudnn_conv_algo='HEURISTIC',
                 arena_shrinkage=True,
             )
         return create_ort_session(self.model_path, provider=self.provider, cache_dir=cache_dir)
@@ -134,6 +134,19 @@ class OnnxUpscaler(BaseUpscaler):
             del sess
             gc.collect()
 
+    def run_tiled_batch(self, images_u8, tile_size=None, overlap=None):
+        """Upscala un gruppo di immagini riusando UNA sola sessione ONNX (open/close attorno al loop)."""
+        ts = int(tile_size or self.default_tile_size)
+        ov = int(overlap or self.default_overlap)
+        had_session = self._active_session is not None
+        self.open_session()
+        try:
+            return [self.run_tiled(np.ascontiguousarray(img), tile_size=ts, overlap=ov)
+                    for img in images_u8]
+        finally:
+            if not had_session:
+                self.close_session()
+
     def open_session(self):
         """Apre e trattiene la sessione ONNX (es. per tutto il loop upscale di un job)."""
         if self._active_session is None:
@@ -169,6 +182,18 @@ class StageUpscaler(BaseUpscaler):
             params['provider'] = self.provider
         res = self.runner.run('onnx_upscaler', inputs={'image_u8': np.ascontiguousarray(img_u8)}, params=params)
         return np.ascontiguousarray(res['outputs']['image_u8'])
+
+    def run_tiled_batch(self, images_u8, tile_size=None, overlap=None):
+        images = list(images_u8)
+        if not images:
+            return []
+        params = {'model_path': self.model_path, 'scale': self.scale, 'image_count': len(images)}
+        if self.provider:
+            params['provider'] = self.provider
+        inputs = {f'image_{i}': np.ascontiguousarray(img) for i, img in enumerate(images)}
+        res = self.runner.run('onnx_upscaler', inputs=inputs, params=params)
+        outputs = res.get('outputs') or {}
+        return [np.ascontiguousarray(outputs[f'image_{i}']) for i in range(len(images))]
 
     def close_session(self):
         return None

@@ -1002,6 +1002,82 @@ def test_onnx_upscaler_session_reuse():
 
 
 
+def test_onnx_upscaler_default_tile_sizes():
+    """OnnxUpscaler: default tile 384 per x2plus, 256 per x4plus, overlap 32 (override rispettato)."""
+    from upscaler_handler import OnnxUpscaler
+
+    up2 = OnnxUpscaler('/tmp/model_x2plus.onnx', scale=2)
+    up4 = OnnxUpscaler('/tmp/model_x4plus.onnx', scale=4)
+    assert up2.default_tile_size == 384, f"x2 tile atteso 384, ottenuto {up2.default_tile_size}"
+    assert up4.default_tile_size == 256, f"x4 tile atteso 256, ottenuto {up4.default_tile_size}"
+    assert up2.default_overlap == 32 and up4.default_overlap == 32
+    custom = OnnxUpscaler('/tmp/model_x4plus.onnx', scale=4, tile_size=128, overlap=16)
+    assert custom.default_tile_size == 128 and custom.default_overlap == 16
+    print("[OK] OnnxUpscaler: default tile 384 (x2) / 256 (x4), overlap 32")
+
+
+def test_base_upscaler_run_tiled_batch_mixed_sizes():
+    """BaseUpscaler.run_tiled_batch: immagini di dimensioni diverse gestite nello stesso batch."""
+    from image_pipeline.upscaler import BaseUpscaler
+
+    class StubUp(BaseUpscaler):
+        def run(self, img_u8):
+            return np.repeat(np.repeat(img_u8, 2, axis=0), 2, axis=1).astype(np.uint8)
+
+    rng = np.random.default_rng(4)
+    imgs = [rng.integers(0, 256, (40, 60, 3), dtype=np.uint8),
+            rng.integers(0, 256, (28, 52, 3), dtype=np.uint8)]
+    outs = StubUp().run_tiled_batch(imgs)
+    assert len(outs) == 2
+    assert outs[0].shape[:2] == (80, 120) and outs[1].shape[:2] == (56, 104)
+    assert np.array_equal(outs[0], np.repeat(np.repeat(imgs[0], 2, axis=0), 2, axis=1))
+    assert np.array_equal(outs[1], np.repeat(np.repeat(imgs[1], 2, axis=0), 2, axis=1))
+    print("[OK] BaseUpscaler.run_tiled_batch: immagini di dimensioni diverse, output esatti")
+
+
+def test_onnx_upscaler_run_tiled_batch_single_session():
+    """OnnxUpscaler.run_tiled_batch: una sola sessione ONNX per immagini di dimensioni diverse."""
+    import upscaler_handler as _uh
+
+    creations = {'n': 0}
+
+    class StubInput:
+        name = 'input'
+        type = 'tensor(float)'
+
+    class StubOutput:
+        name = 'output'
+
+    class StubSession:
+        def get_inputs(self):
+            return [StubInput()]
+
+        def get_outputs(self):
+            return [StubOutput()]
+
+        def run(self, output_names, feeds):
+            return [feeds['input']]
+
+    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
+        creations['n'] += 1
+        return StubSession()
+
+    original = _uh.create_ort_session
+    _uh.create_ort_session = fake_create
+    try:
+        up = _uh.OnnxUpscaler(model_path='/tmp/fake_x2.onnx', scale=2, tile_size=64, overlap=8)
+        rng = np.random.default_rng(5)
+        imgs = [rng.integers(0, 255, (64, 96, 3), dtype=np.uint8),
+                rng.integers(0, 255, (48, 80, 3), dtype=np.uint8)]
+        outs = up.run_tiled_batch(imgs)
+        assert creations['n'] == 1, f"una sola sessione attesa per il gruppo, create {creations['n']}"
+        assert len(outs) == 2 and outs[0].shape == imgs[0].shape and outs[1].shape == imgs[1].shape
+        assert up._active_session is None
+        print("[OK] OnnxUpscaler.run_tiled_batch: una sola sessione per immagini miste")
+    finally:
+        _uh.create_ort_session = original
+
+
 def test_spherical_projection_roundtrip_uv_and_px():
     """uv -> rays -> uv e px -> rays -> px con errore < 1e-6 su equatore, bordi 0/360 e poli."""
     from image_pipeline.spherical_projection import EquirectangularProjection
@@ -1608,7 +1684,7 @@ def test_adaptive_max_tangent_size_12k_16k():
 
 
 def test_hd_detail_tile_refinement_grid_and_mask_only():
-    """Rifinitura HD: griglia compatta 1024+overlap 192, default 20 step / strength 0.28, solo write_mask."""
+    """Rifinitura HD: griglia compatta 1024+overlap 192, default 16 step / strength 0.26, solo write_mask."""
     from image_pipeline.hd_detail import (OVERLAP, HD_FEATHER_COVER_MAX, compact_tile_starts,
                                           compact_tile_grid, active_tile_boxes,
                                           refine_tiles_with_engine)
@@ -1654,7 +1730,7 @@ def test_hd_detail_tile_refinement_grid_and_mask_only():
     call = eng.calls[0]
     assert call['tiles'].shape[1:] == (64, 64, 3) and call['masks'].shape[1:] == (64, 64)
     assert call['prompt'] == 'detail p'
-    assert call['opts'] == {'steps': 20, 'strength': 0.28, 'seed': 77, 'guidance': 5.5}
+    assert call['opts'] == {'steps': 16, 'strength': 0.26, 'seed': 77, 'guidance': 5.5}
     sub_mask = mask[y0:y1, x0:x1]
     tile_in = call['tiles'][0][:y1 - y0, :x1 - x0]
     assert np.array_equal(tile_in[~sub_mask], src[y0:y1, x0:x1][~sub_mask]), \
@@ -1663,7 +1739,7 @@ def test_hd_detail_tile_refinement_grid_and_mask_only():
     assert set(np.unique(call['masks'][0])) <= {0, 255}
     assert np.array_equal(result[~mask], out[~mask]), "fuori maschera l'output resta intatto"
     assert bool(np.all(result[mask] == 180)), "dentro maschera ricomposizione pesata dei tasselli"
-    print("[OK] hd_detail: griglia compatta (overlap 192), default 20 step / strength 0.28, solo write_mask")
+    print("[OK] hd_detail: griglia compatta (overlap 192), default 16 step / strength 0.26, solo write_mask")
 
 
 def test_hd_detail_feather_continuity_and_extra_infer_mask():
@@ -1746,10 +1822,13 @@ def test_finish_hd_detail_activates_above_2048_and_saves_prompt():
             self.last_used_seed = int((kwargs.get('engine_options') or {}).get('seed') or 42)
             return super().infer(image_u8=image_u8, mask_u8=mask_u8, prompt=prompt, **kwargs)
 
-        def infer_tiles(self, tiles, masks, prompt='', engine_options=None, reporter=None):
+        def infer_tiles(self, tiles, masks, prompt='', engine_options=None, reporter=None,
+                        phase='finishing', tile_label='Refining HD details', seeds=None,
+                        update_last_seed=False):
             self.detail_calls.append({
                 'shapes': [t.shape for t in tiles], 'mask_shapes': [m.shape for m in masks],
                 'prompt': prompt, 'opts': dict(engine_options or {}),
+                'phase': phase, 'tile_label': tile_label, 'seeds': None if seeds is None else list(seeds),
             })
             return [np.full((t.shape[0], t.shape[1], 3), 120, np.uint8) for t in tiles]
 
@@ -1781,7 +1860,7 @@ def test_finish_hd_detail_activates_above_2048_and_saves_prompt():
     assert call['prompt'] == 'sharp details'
     assert all(s == (1024, 1024, 3) for s in call['shapes'])
     assert all(s == (1024, 1024) for s in call['mask_shapes'])
-    assert call['opts']['strength'] == 0.28 and call['opts']['steps'] == 20
+    assert call['opts']['strength'] == 0.26 and call['opts']['steps'] == 16
     assert call['opts']['guidance'] == 5.7 and call['opts']['seed'] != 65
     assert any(u.get('label') == 'Refining HD details...' for u in reporter.updates)
 
@@ -1797,6 +1876,224 @@ def test_finish_hd_detail_activates_above_2048_and_saves_prompt():
                                                  'grain_match': False})
     assert not eng.detail_calls, "hd_detail non deve attivarsi fino a 2048 px"
     print("[OK] hd_detail: attivo solo oltre 2048 px, prompt riusato, tasselli forzati 1024x1024")
+
+
+def test_infer_local_inpainting_batches_regions_via_infer_tiles():
+    """Multi-regione con infer_tiles: UNA chiamata batch invece di N infer() separate, used_seed conservato."""
+    from image_pipeline.upscaler import AdaptiveUpscaler
+
+    class BatchInferEngine(StubEngine):
+        def __init__(self):
+            super().__init__(size=(256, 256))
+            self.infer_calls = 0
+            self.tile_batches = []
+            self.last_used_seed = None
+
+        def infer(self, image_u8=None, mask_u8=None, prompt='', **kwargs):
+            self.infer_calls += 1
+            return super().infer(image_u8=image_u8, mask_u8=mask_u8, prompt=prompt, **kwargs)
+
+        def infer_tiles(self, tiles, masks, prompt='', engine_options=None, reporter=None,
+                        phase='finishing', tile_label='Refining HD details', seeds=None,
+                        update_last_seed=False, **kwargs):
+            self.tile_batches.append({
+                'n': len(tiles), 'prompt': prompt, 'phase': phase, 'tile_label': tile_label,
+                'opts': dict(engine_options or {}),
+                'seeds': None if seeds is None else list(seeds),
+            })
+            if update_last_seed:
+                self.last_used_seed = int((engine_options or {}).get('seed') or 0)
+            return [np.asarray(t).copy() for t in tiles]
+
+    h = w = 512
+    img = np.full((h, w, 3), 80, dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[80:140, 80:140] = 255
+    mask[300:360, 300:360] = 255
+    eng = BatchInferEngine()
+    orch = ImageAIOrchestrator(eng, AdaptiveUpscaler())
+    state = orch.prepare_local_inpainting(img, mask, feather_px=0, engine_options={'seed': 0})
+    assert len(state['regions']) == 2, f"attese 2 regioni, ottenute {len(state['regions'])}"
+    orch.infer_local_inpainting(state, prompt='batch prompt', engine_options={'seed': 0})
+    assert eng.infer_calls == 0, "multi-regione con infer_tiles non deve usare infer()"
+    assert len(eng.tile_batches) == 1, f"attesa 1 chiamata batch, ottenute {len(eng.tile_batches)}"
+    call = eng.tile_batches[0]
+    assert call['n'] == 2 and call['prompt'] == 'batch prompt'
+    assert call['phase'] == 'inference' and call['tile_label'] == 'Inpainting'
+    assert call['seeds'] is not None and len(call['seeds']) == 2
+    assert call['seeds'][0] > 0 and call['seeds'][1] == call['seeds'][0] + 1
+    assert call['opts']['seed'] == call['seeds'][0], "seed risolto una sola volta e propagato all'engine"
+    assert state['used_seed'] == call['seeds'][0], "used_seed deve restare valorizzato nel batch"
+    assert all(r['out_u8'] is not None for r in state['regions'])
+    print("[OK] infer_local_inpainting: multi-regione accorpata in 1 chiamata infer_tiles, used_seed ok")
+
+
+def test_finish_multi_region_hd_2048_batched_and_second_upscale():
+    """finish multi-regione >2048: HD a 2048 (meno tasselli), 1 batch infer_tiles, secondo upscale esatto."""
+    from PIL import Image
+    from image_pipeline.orchestrator import ImageAIOrchestrator
+    from image_pipeline.upscaler import AdaptiveUpscaler, BaseUpscaler
+    from image_pipeline.hd_detail import active_tile_boxes
+    from image_pipeline.mask_ops import distance_transform_outward
+
+    class BatchDetailEngine(StubEngine):
+        def __init__(self):
+            super().__init__(size=(1024, 1024))
+            self.tile_calls = []
+            self.last_used_seed = None
+
+        def infer(self, image_u8=None, mask_u8=None, prompt='', **kwargs):
+            self.last_used_seed = int((kwargs.get('engine_options') or {}).get('seed') or 42)
+            return super().infer(image_u8=image_u8, mask_u8=mask_u8, prompt=prompt, **kwargs)
+
+        def infer_tiles(self, tiles, masks, prompt='', engine_options=None, reporter=None,
+                        phase='finishing', tile_label='Refining HD details', seeds=None,
+                        update_last_seed=False, **kwargs):
+            self.tile_calls.append({
+                'phase': phase, 'tile_label': tile_label, 'n': len(tiles),
+                'shapes': [t.shape for t in tiles], 'opts': dict(engine_options or {}),
+                'seeds': None if seeds is None else list(seeds),
+            })
+            if update_last_seed:
+                self.last_used_seed = int((engine_options or {}).get('seed') or 0)
+            fill = 150 if phase == 'finishing' else 120
+            return [np.full((t.shape[0], t.shape[1], 3), fill, np.uint8) for t in tiles]
+
+    class BatchStubUp(BaseUpscaler):
+        def __init__(self, scale):
+            self.scale = scale
+            self.model_path = f'stub_{scale}x.onnx'
+            self.batch_calls = []
+
+        def run(self, img_u8):
+            return np.repeat(np.repeat(img_u8, self.scale, axis=0), self.scale, axis=1).astype(np.uint8)
+
+        def run_tiled_batch(self, images_u8):
+            images = list(images_u8)
+            self.batch_calls.append([im.shape for im in images])
+            return [np.repeat(np.repeat(im, self.scale, axis=0), self.scale, axis=1).astype(np.uint8)
+                    for im in images]
+
+    h = w = 2600
+    img = np.full((h, w, 3), 80, dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[100:1300, 100:1300] = 255
+    mask[1400:2600, 1400:2600] = 255
+    eng = BatchDetailEngine()
+    up2, up4 = BatchStubUp(2), BatchStubUp(4)
+    orch = ImageAIOrchestrator(eng, AdaptiveUpscaler(upscaler_2x=up2, upscaler_4x=up4))
+    state = orch.prepare_local_inpainting(img, mask, feather_px=24)
+    assert len(state['regions']) == 2
+    orch.infer_local_inpainting(state, prompt='hd', engine_options={'seed': 0})
+    assert len(eng.tile_calls) == 1, "infer multi-regione attesa in una sola chiamata batch"
+    out = orch.finish_local_inpainting(
+        state, feather_px=24, return_cropped=False,
+        engine_options={'edge_color_blend': False, 'grain_match': False, 'force_outside_src': True})
+    assert out.shape == (h, w, 4)
+
+    hd_calls = [c for c in eng.tile_calls if c['phase'] == 'finishing']
+    assert len(hd_calls) == 1, f"attesa 1 sola chiamata hd_detail batch, ottenute {len(hd_calls)}"
+    hd_call = hd_calls[0]
+    assert hd_call['opts']['steps'] == 16 and hd_call['opts']['strength'] == 0.26
+    assert hd_call['tile_label'] == 'Refining HD details'
+    assert all(s == (1024, 1024, 3) for s in hd_call['shapes'])
+    assert hd_call['seeds'] is not None and len(hd_call['seeds']) == hd_call['n']
+
+    expected_2048 = 0
+    expected_4096 = 0
+    for r in state['regions']:
+        cm = np.asarray(r['crop_mask']) > 127
+        tw, th = r['ctx'].crop_size
+        target_max = max(int(tw), int(th))
+        eff_feather = int(round(24 * max(1.0, target_max / 1024.0)))
+        detail_wh = ImageAIOrchestrator._detail_size_for_target((int(tw), int(th)), 2048)
+        detail_max = max(detail_wh)
+        eff_detail = (int(round(eff_feather * (detail_max / float(target_max))))
+                      if eff_feather > 0 and target_max > 0 else 0)
+        cover = min(eff_detail, 96) if eff_detail > 0 else 0
+        m2048 = ImageAIOrchestrator._resize_bool_mask(cm, detail_wh)
+        write2048 = (distance_transform_outward(m2048) <= float(cover)) if cover > 0 else m2048
+        expected_2048 += len(active_tile_boxes(write2048))
+        m4096 = ImageAIOrchestrator._resize_bool_mask(cm, (4096, 4096))
+        expected_4096 += len(active_tile_boxes(m4096))
+    assert hd_call['n'] == expected_2048, \
+        f"tasselli attesi a 2048: {expected_2048}, ricevuti {hd_call['n']}"
+    assert expected_2048 < expected_4096, \
+        f"hd_detail a 2048 deve usare meno tasselli di 4096 ({expected_2048} vs {expected_4096})"
+
+    assert len(up2.batch_calls) == 2, \
+        f"attese 2 chiamate batch x2plus (primo + secondo stadio), ottenute {len(up2.batch_calls)}"
+    assert not up4.batch_calls, "x4plus non deve essere usato nel percorso HD"
+    first_call, second_call = up2.batch_calls
+    assert len(first_call) == 2 and all(s[:2] == (1024, 1024) for s in first_call)
+    assert len(second_call) == 2
+    assert all(s[0] < 2048 and s[1] < 2048 for s in second_call), \
+        "secondo upscale sul solo riquadro attivo, non sull'intera tela"
+
+    # Continuita' sul feather: dentro la fascia esterna il contenuto HD e' continuo, oltre resta sorgente.
+    near = int(out[700, 1320, 0])
+    assert abs(near - 150) <= 2, f"dentro la fascia feather atteso contenuto HD (~150), ottenuto {near}"
+    far = int(out[700, 1350, 0])
+    assert far == 80, f"oltre eff_feather attesa la sorgente (80), ottenuto {far}"
+    print(f"[OK] finish multi-regione HD: {hd_call['n']} tasselli a 2048 (< {expected_4096} a 4096), "
+          f"1 batch infer_tiles, secondo x2plus esatto, feather near={near} far={far}")
+
+
+def test_finish_hd_detail_false_single_x4plus_unchanged():
+    """Percorso standard con hd_detail=False: un solo upscale x4plus, nessuna chiamata hd_detail."""
+    from image_pipeline.orchestrator import ImageAIOrchestrator
+    from image_pipeline.upscaler import AdaptiveUpscaler, BaseUpscaler
+
+    class NoDetailEngine(StubEngine):
+        def __init__(self):
+            super().__init__(size=(1024, 1024))
+            self.tile_calls = []
+            self.last_used_seed = None
+
+        def infer(self, image_u8=None, mask_u8=None, prompt='', **kwargs):
+            self.last_used_seed = int((kwargs.get('engine_options') or {}).get('seed') or 42)
+            return super().infer(image_u8=image_u8, mask_u8=mask_u8, prompt=prompt, **kwargs)
+
+        def infer_tiles(self, tiles, masks, prompt='', **kwargs):
+            self.tile_calls.append(len(tiles))
+            return [np.asarray(t).copy() for t in tiles]
+
+    class BatchStubUp(BaseUpscaler):
+        def __init__(self, scale):
+            self.scale = scale
+            self.model_path = f'stub_{scale}x.onnx'
+            self.batch_calls = []
+
+        def run(self, img_u8):
+            return np.repeat(np.repeat(img_u8, self.scale, axis=0), self.scale, axis=1).astype(np.uint8)
+
+        def run_tiled_batch(self, images_u8):
+            images = list(images_u8)
+            self.batch_calls.append([im.shape for im in images])
+            return [np.repeat(np.repeat(im, self.scale, axis=0), self.scale, axis=1).astype(np.uint8)
+                    for im in images]
+
+    h = w = 2200
+    img = np.full((h, w, 3), 80, dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[100:1300, 100:1300] = 255
+    eng = NoDetailEngine()
+    up2, up4 = BatchStubUp(2), BatchStubUp(4)
+    orch = ImageAIOrchestrator(eng, AdaptiveUpscaler(upscaler_2x=up2, upscaler_4x=up4))
+    state = orch.prepare_local_inpainting(img, mask, feather_px=0)
+    orch.infer_local_inpainting(state, engine_options={'seed': 65})
+    out = orch.finish_local_inpainting(
+        state, feather_px=0,
+        engine_options={'hd_detail': False, 'edge_color_blend': False,
+                        'grain_match': False, 'force_outside_src': False})
+    assert out.shape == (h, w, 4)
+    assert not eng.tile_calls, "hd_detail=False non deve invocare infer_tiles"
+    assert not up2.batch_calls, "sopra 2048 il percorso standard usa x4plus"
+    assert len(up4.batch_calls) == 1 and len(up4.batch_calls[0]) == 1, \
+        "atteso un solo upscale x4plus sul singolo crop"
+    assert int(out[700, 700, 0]) == 200 and int(out[700, 700, 3]) == 255, \
+        f"dentro la maschera resta l'output del modello: {out[700, 700]}"
+    print("[OK] finish hd_detail=False: singolo upscale x4plus, nessun tassello HD")
 
 
 def test_grain_match_feather_exclusion_and_binary_isolation():
@@ -2156,7 +2453,7 @@ def test_spherical_tiling_wide_mask_no_cuts_no_steps():
     for r in regions:
         assert 'tangent_frame' in r, "fetta attesa su tela tangente"
         assert not r['tangent_frame'].clipped, "nessuna fetta deve essere tagliata"
-        assert r['tangent_frame'].tan_half_fov <= float(np.tan(0.90)) + 1e-6, "max_half_fov 0.90 rispettato"
+        assert r['tangent_frame'].tan_half_fov <= float(np.tan(1.08)) + 1e-6, "max_half_fov 1.08 rispettato"
     assert regions[0]['slice_overlap_px'] == 0, "prima fetta senza rampa di ingresso"
     assert all(r['slice_overlap_px'] > 0 for r in regions[1:]), "fette successive con overlap"
     assert len({float(r['ctx'].exposure_scale) for r in regions}) == 1, "esposizione condivisa fra le fette"
@@ -2462,6 +2759,9 @@ def main():
         test_component_crop_mask_isolates_component,
         test_orchestrator_multi_region_one_infer_per_mask,
         test_onnx_upscaler_session_reuse,
+        test_onnx_upscaler_default_tile_sizes,
+        test_base_upscaler_run_tiled_batch_mixed_sizes,
+        test_onnx_upscaler_run_tiled_batch_single_session,
         test_spherical_projection_roundtrip_uv_and_px,
         test_spherical_polygon_roundtrip,
         test_spherical_normalizer_south_pole,
@@ -2477,6 +2777,9 @@ def main():
         test_hd_detail_tile_refinement_grid_and_mask_only,
         test_hd_detail_feather_continuity_and_extra_infer_mask,
         test_finish_hd_detail_activates_above_2048_and_saves_prompt,
+        test_infer_local_inpainting_batches_regions_via_infer_tiles,
+        test_finish_multi_region_hd_2048_batched_and_second_upscale,
+        test_finish_hd_detail_false_single_x4plus_unchanged,
         test_grain_match_feather_exclusion_and_binary_isolation,
         test_grain_match_clamp_determinism_and_mask_isolation,
         test_finish_respects_engine_options,

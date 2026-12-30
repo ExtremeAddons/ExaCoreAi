@@ -15,7 +15,7 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
-_TREE_DESC = "hd_detail: griglia compatta tasselli SDXL 1024 con overlap 192, ricomposizione pesata coseno e grain match adattivo."
+_TREE_DESC = "hd_detail: griglia compatta tasselli SDXL 1024 (overlap 192), job/apply riusabili per batch multi-regione e grain match adattivo."
 
 """Rifinitura dettagli HD a tasselli 1024x1024 e adattamento della grana finale.
 
@@ -170,22 +170,12 @@ def _tile_weight_map(y0, y1, x0, x1, top_overlap=0, bottom_overlap=0, left_overl
     return w_map
 
 
-def refine_tiles_with_engine(out_u8, src_t, mask_bool, engine, prompt='', strength=0.28, steps=20,
-                             guidance=None, seed=0, reporter=None, tile=TILE, overlap=OVERLAP,
-                             label='Refining HD details...', feather_px=0, extra_infer_mask=None):
-    """Rifinisce i dettagli dentro mask_bool con tasselli 1024 dall'engine (una sessione per gruppo).
+def prepare_region_detail_job(out_u8, src_t, mask_bool, tile=TILE, overlap=OVERLAP,
+                              feather_px=0, extra_infer_mask=None):
+    """Prepara buffer di lavoro, write_mask/sdxl_mask e tasselli attivi di una regione HD.
 
-    Args:
-        out_u8: output upscalato (H, W, 3) uint8.
-        src_t: sorgente tone-mappata alla stessa dimensione (o None).
-        mask_bool: maschera locale della componente (H, W) bool.
-        feather_px: raggio di sfumatura esterna (px) del compositing; write_mask copre fino a
-            min(feather_px, HD_FEATHER_COVER_MAX) oltre mask_bool.
-        extra_infer_mask: maschera aggiuntiva (es. altri oggetti mascherati nel frame) usata solo
-            come maschera SDXL dei tasselli; non genera tasselli extra fuori da write_mask.
-
-    Returns:
-        tuple[np.ndarray, dict]: output aggiornato (fuori write_mask intatto) e statistiche.
+    Non invoca l'engine: restituisce un job riusabile per concatenare piu' regioni in un'unica
+    chiamata a infer_tiles e ricomporle poi con apply_region_detail_tiles.
     """
     from .mask_ops import distance_transform_outward
 
@@ -207,16 +197,7 @@ def refine_tiles_with_engine(out_u8, src_t, mask_bool, engine, prompt='', streng
     ys, xs = _compact_axis_starts(write_mask, tile, overlap)
     all_boxes = [(y, min(y + tile, h), x, min(x + tile, w)) for y in ys for x in xs]
     boxes = [b for b in all_boxes if bool(write_mask[b[0]:b[1], b[2]:b[3]].any())]
-    total = len(all_boxes)
-    stats = {'tiles_total': total, 'tiles_active': len(boxes), 'mask_mean_delta': 0.0}
-    if not boxes:
-        return out, stats
-
-    if reporter is not None:
-        try:
-            reporter.update(phase='finishing', stage='hd_detail', label=label)
-        except Exception:
-            pass
+    stats = {'tiles_total': len(all_boxes), 'tiles_active': len(boxes), 'mask_mean_delta': 0.0}
 
     src_arr = None
     if src_t is not None:
@@ -224,27 +205,42 @@ def refine_tiles_with_engine(out_u8, src_t, mask_bool, engine, prompt='', streng
         if candidate.shape[:2] == (h, w):
             src_arr = candidate
 
-    work = out.copy()
-    if src_arr is not None:
-        work[~sdxl_mask] = src_arr[~sdxl_mask].astype(out.dtype, copy=False)
-
     tiles = []
     masks = []
-    for y0, y1, x0, x1 in boxes:
-        tiles.append(_pad_tile(work[y0:y1, x0:x1], tile, mode='edge'))
-        tile_mask = np.zeros((tile, tile), dtype=np.uint8)
-        tile_mask[:y1 - y0, :x1 - x0] = sdxl_mask[y0:y1, x0:x1].astype(np.uint8) * 255
-        masks.append(tile_mask)
+    if boxes:
+        work = out.copy()
+        if src_arr is not None:
+            work[~sdxl_mask] = src_arr[~sdxl_mask].astype(out.dtype, copy=False)
+        for y0, y1, x0, x1 in boxes:
+            tiles.append(_pad_tile(work[y0:y1, x0:x1], tile, mode='edge'))
+            tile_mask = np.zeros((tile, tile), dtype=np.uint8)
+            tile_mask[:y1 - y0, :x1 - x0] = sdxl_mask[y0:y1, x0:x1].astype(np.uint8) * 255
+            masks.append(tile_mask)
 
-    detail_opts = {'steps': int(steps), 'strength': float(strength), 'seed': int(seed)}
-    if guidance is not None:
-        detail_opts['guidance'] = guidance
-    results = engine.infer_tiles(tiles, masks, prompt=prompt or '', engine_options=detail_opts,
-                                 reporter=reporter)
+    return {
+        'out': out, 'src_arr': src_arr, 'h': h, 'w': w,
+        'tile': int(tile), 'overlap': int(overlap),
+        'feather_req': feather_req, 'cover_px': cover_px,
+        'dist_out': dist_out, 'write_mask': write_mask,
+        'ys': ys, 'xs': xs, 'boxes': boxes, 'stats': stats,
+        'tiles': tiles, 'masks': masks,
+    }
+
+
+def apply_region_detail_tiles(job, results):
+    """Ricompona i tasselli restituiti da infer_tiles sulla regione preparata dal job."""
+    boxes = job['boxes']
+    stats = job['stats']
+    out = job['out']
+    if not boxes:
+        return out, stats
     if results is None or len(results) != len(boxes):
         raise RuntimeError(f'infer_tiles: attesi {len(boxes)} tasselli, ricevuti '
                            f'{0 if results is None else len(results)}')
 
+    h, w = job['h'], job['w']
+    tile = job['tile']
+    ys, xs = job['ys'], job['xs']
     y_overlaps = dict(zip(ys, _axis_neighbor_overlaps(ys, tile, h)))
     x_overlaps = dict(zip(xs, _axis_neighbor_overlaps(xs, tile, w)))
     acc = np.zeros((h, w, 3), dtype=np.float64)
@@ -264,6 +260,7 @@ def refine_tiles_with_engine(out_u8, src_t, mask_bool, engine, prompt='', streng
         acc[y0:y1, x0:x1] += arr * w_map[..., None]
         wsum[y0:y1, x0:x1] += w_map
 
+    write_mask = job['write_mask']
     refined = write_mask & (wsum > 0.0)
     if bool(refined.any()):
         vals = acc[refined] / np.maximum(wsum[refined], 1e-8)[:, None]
@@ -272,6 +269,10 @@ def refine_tiles_with_engine(out_u8, src_t, mask_bool, engine, prompt='', streng
         out[refined] = vals_u8
         stats['mask_mean_delta'] = round(float(np.abs(vals_u8.astype(np.int16) - before).mean()), 3)
 
+    src_arr = job['src_arr']
+    feather_req = job['feather_req']
+    cover_px = job['cover_px']
+    dist_out = job['dist_out']
     if src_arr is not None and feather_req > cover_px:
         if cover_px > 0:
             lo = 0.65 * float(cover_px)
@@ -288,6 +289,42 @@ def refine_tiles_with_engine(out_u8, src_t, mask_bool, engine, prompt='', streng
         if bool(far.any()):
             out[far] = src_arr[far].astype(out.dtype, copy=False)
     return out, stats
+
+
+def refine_tiles_with_engine(out_u8, src_t, mask_bool, engine, prompt='', strength=0.26, steps=16,
+                             guidance=None, seed=0, reporter=None, tile=TILE, overlap=OVERLAP,
+                             label='Refining HD details...', feather_px=0, extra_infer_mask=None):
+    """Rifinisce i dettagli dentro mask_bool con tasselli 1024 dall'engine (una sessione per gruppo).
+
+    Args:
+        out_u8: output upscalato (H, W, 3) uint8.
+        src_t: sorgente tone-mappata alla stessa dimensione (o None).
+        mask_bool: maschera locale della componente (H, W) bool.
+        feather_px: raggio di sfumatura esterna (px) del compositing; write_mask copre fino a
+            min(feather_px, HD_FEATHER_COVER_MAX) oltre mask_bool.
+        extra_infer_mask: maschera aggiuntiva (es. altri oggetti mascherati nel frame) usata solo
+            come maschera SDXL dei tasselli; non genera tasselli extra fuori da write_mask.
+
+    Returns:
+        tuple[np.ndarray, dict]: output aggiornato (fuori write_mask intatto) e statistiche.
+    """
+    job = prepare_region_detail_job(out_u8, src_t, mask_bool, tile=tile, overlap=overlap,
+                                    feather_px=feather_px, extra_infer_mask=extra_infer_mask)
+    if not job['boxes']:
+        return job['out'], job['stats']
+
+    if reporter is not None:
+        try:
+            reporter.update(phase='finishing', stage='hd_detail', label=label)
+        except Exception:
+            pass
+
+    detail_opts = {'steps': int(steps), 'strength': float(strength), 'seed': int(seed)}
+    if guidance is not None:
+        detail_opts['guidance'] = guidance
+    results = engine.infer_tiles(job['tiles'], job['masks'], prompt=prompt or '',
+                                 engine_options=detail_opts, reporter=reporter)
+    return apply_region_detail_tiles(job, results)
 
 
 def _luma_levels(rgb):

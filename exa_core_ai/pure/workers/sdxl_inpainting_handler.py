@@ -576,19 +576,24 @@ class SdxlInpaintingEngine(BaseAIEngine):
               file=sys.stderr, flush=True)
         return out_u8
 
-    def infer_tiles(self, tiles_u8, masks_u8=None, prompt='', **kwargs):
+    def infer_tiles(self, tiles_u8, masks_u8=None, prompt='', phase='finishing',
+                    tile_label='Refining HD details', seeds=None, update_last_seed=False, **kwargs):
         """Rifinitura a tasselli 1024x1024 con UNA sessione ONNX per stadio (batch 1 per tassello).
 
         Tutti i tasselli sono forzati a 1024x1024 e processati uno alla volta dentro lo stesso
         processo figlio di stadio: il picco VRAM resta quello del caso singolo e i pesi vengono
         caricati una sola volta per tutto il gruppo. Gli embedding del prompt sono calcolati o
         caricati una sola volta e il seed di ogni tassello deriva deterministicamente da quello
-        del job (seed base + indice tassello).
+        del job (seed base + indice tassello) oppure dalla sequenza `seeds`.
 
         Args:
             tiles_u8: sequenza (lista o array N,H,W,C) di tasselli uint8.
             masks_u8: sequenza di maschere uint8 N,H,W (None = tassello intero).
             prompt (str): prompt testuale (riusato per tutti i tasselli).
+            phase (str): fase di progresso (es. 'inference'/'finishing').
+            tile_label (str): etichetta dei tasselli per reporter e stadio UNet.
+            seeds (sequence | None): seed per-tassello espliciti (lunghezza N).
+            update_last_seed (bool): se True aggiorna self.last_used_seed.
             **kwargs: reporter e engine_options (steps, strength, guidance, seed, ...).
 
         Returns:
@@ -603,6 +608,8 @@ class SdxlInpaintingEngine(BaseAIEngine):
         guidance = resolved['guidance']
         strength = resolved['strength']
         seed = resolved['seed']
+        if update_last_seed:
+            self.last_used_seed = int(seed)
 
         if isinstance(tiles_u8, np.ndarray) and tiles_u8.ndim == 4:
             tile_list = [tiles_u8[i] for i in range(tiles_u8.shape[0])]
@@ -648,14 +655,15 @@ class SdxlInpaintingEngine(BaseAIEngine):
         masks_np = np.ascontiguousarray(np.stack(masks, axis=0))
 
         t0 = time.monotonic()
-        self._report(reporter, phase='finishing', stage='sdxl_text_emb', label='Preparing prompt embeddings...',
+        self._report(reporter, phase=phase, stage='sdxl_text_emb',
+                     label=f'{tile_label}: preparing prompt embeddings...',
                      step=1, total_steps=TOTAL_STEPS_UI)
         embeddings = self._get_prompt_embeddings(prompt_text, reporter)
         self._record_timing(reporter, 'sdxl_text_emb', time.monotonic() - t0)
 
         t0 = time.monotonic()
-        self._report(reporter, phase='finishing', stage='sdxl_vae_enc',
-                     label=f'Encoding detail tiles (VAE, {n})...',
+        self._report(reporter, phase=phase, stage='sdxl_vae_enc',
+                     label=f'{tile_label}: encoding {n} tiles (VAE)...',
                      step=2, total_steps=TOTAL_STEPS_UI)
         vae_res = self._stage_runner.run(
             'sdxl_vae_encoder',
@@ -672,11 +680,16 @@ class SdxlInpaintingEngine(BaseAIEngine):
             mask_lat_u8 = np.array(Image.fromarray(mask).resize(LATENT_SIZE, Image.BOX))
             mask_lats.append((mask_lat_u8 > 0).astype(np.float16)[None, :, :])
         mask_lat = np.ascontiguousarray(np.stack(mask_lats, axis=0))
-        seeds = [((int(seed) + i) % 2147483647) or 1 for i in range(n)]
+        if seeds is not None:
+            tile_seeds = [int(s) for s in seeds]
+            if len(tile_seeds) != n:
+                raise ValueError(f'seeds ({len(tile_seeds)}) e tasselli ({n}) hanno lunghezze diverse')
+        else:
+            tile_seeds = [((int(seed) + i) % 2147483647) or 1 for i in range(n)]
 
         t0 = time.monotonic()
-        self._report(reporter, phase='finishing', stage='sdxl_unet',
-                     label=f'Refining HD details ({n} tiles, {steps} steps, CFG {guidance:.1f})...',
+        self._report(reporter, phase=phase, stage='sdxl_unet',
+                     label=f'{tile_label} ({n} tiles, {steps} steps, CFG {guidance:.1f})...',
                      step=UNET_STEP_INDEX_UI, total_steps=TOTAL_STEPS_UI)
         unet_res = self._stage_runner.run(
             'sdxl_unet',
@@ -690,8 +703,8 @@ class SdxlInpaintingEngine(BaseAIEngine):
                 'neg_pooled': embeddings['neg_pooled'],
             },
             params={'model_path': self._unet_path, 'steps': steps, 'guidance': guidance,
-                    'strength': strength, 'seed': seed, 'seeds': seeds, 'tile_count': n,
-                    'tile_label': 'Refining HD details', 'phase': 'finishing',
+                    'strength': strength, 'seed': seed, 'seeds': tile_seeds, 'tile_count': n,
+                    'tile_label': tile_label, 'phase': phase,
                     **self._stage_params(reporter)},
         )
         self._apply_stage_ort_info(reporter, unet_res)
@@ -699,8 +712,8 @@ class SdxlInpaintingEngine(BaseAIEngine):
         self._record_timing(reporter, 'sdxl_unet', time.monotonic() - t0)
 
         t0 = time.monotonic()
-        self._report(reporter, phase='finishing', stage='sdxl_vae_dec',
-                     label=f'Decoding detail tiles (VAE, {n})...',
+        self._report(reporter, phase=phase, stage='sdxl_vae_dec',
+                     label=f'{tile_label}: decoding {n} tiles (VAE)...',
                      step=6, total_steps=TOTAL_STEPS_UI)
         dec_res = self._stage_runner.run(
             'sdxl_vae_decoder',
@@ -720,6 +733,6 @@ class SdxlInpaintingEngine(BaseAIEngine):
                 raise RuntimeError(f'Output VAE decoder inatteso: shape {tile.shape}')
             result.append(np.ascontiguousarray(tile[..., :3].astype(np.uint8)))
         prompt_label = '<default T27>' if not prompt_text.strip() else repr(prompt_text[:120])
-        print(f'[SDXL] detail tiles={n} steps={steps} guidance={guidance:.2f} strength={strength:.3f} '
+        print(f'[SDXL] {tile_label} tiles={n} steps={steps} guidance={guidance:.2f} strength={strength:.3f} '
               f'seed={seed} prompt={prompt_label}', file=sys.stderr, flush=True)
         return result

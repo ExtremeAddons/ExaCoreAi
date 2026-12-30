@@ -95,6 +95,10 @@ class BaseUpscaler:
         safe = np.maximum(weight, 1e-8)
         return np.clip(np.rint(result / safe[..., None]), 0, 255).astype(np.uint8)
 
+    def run_tiled_batch(self, images_u8):
+        """Upscala un gruppo di immagini (default: loop su run_tiled)."""
+        return [self.run_tiled(img) for img in images_u8]
+
 
 class AdaptiveUpscaler:
     """Scelta l'upscaler in base al rapporto di scala e chiude sempre con Lanczos esatto al target."""
