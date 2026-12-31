@@ -1576,8 +1576,10 @@ def test_sdxl_prompt_cache_reused_between_infer_and_infer_tiles():
                     n = inputs['image_latent'].shape[0]
                     return {'outputs': {'latent': np.zeros((n, 4, 128, 128), np.float32)}, 'ort_info': {}}
                 if stage == 'sdxl_vae_decoder':
-                    n = inputs['latent'].shape[0]
-                    return {'outputs': {'image': np.full((n, 1024, 1024, 3), 110, np.uint8)}, 'ort_info': {}}
+                    if params and params.get('batch_tiles'):
+                        n = inputs['latent'].shape[0]
+                        return {'outputs': {'image': np.full((n, 1024, 1024, 3), 110, np.uint8)}, 'ort_info': {}}
+                    return {'outputs': {'image': np.full((1024, 1024, 3), 110, np.uint8)}, 'ort_info': {}}
                 raise AssertionError(stage)
 
         engine._stage_runner = FakeRunner()
@@ -3842,6 +3844,234 @@ def test_split_mask_components_cv2_matches_legacy():
           "concave, isole interne, diagonali e tie-break")
 
 
+def test_exr_codec_none_matches_zip_bit_exact():
+    """ExrCodec: compression='NONE' + half_float=True decodifica pixel identici bit a bit a ZIP
+    su patch RGBA HDR (valori > 1, alpha frazionario, NaN e Inf); default resta ZIP."""
+    from image_pipeline.exr_codec import ExrCodec
+
+    rng = np.random.default_rng(31)
+    rgba = (rng.random((24, 40, 4), dtype=np.float32) * 4.0).astype(np.float32)
+    rgba[..., 3] = np.linspace(0.0, 1.5, 24, dtype=np.float32)[:, None].repeat(40, axis=1)
+    rgba[2, 3, :] = (np.nan, np.inf, -np.inf, 0.25)
+    rgba[7, 9, 0] = 12.5
+
+    zip_bytes = ExrCodec.encode_bytes(rgba, compression='ZIP', half_float=True)
+    none_bytes = ExrCodec.encode_bytes(rgba, compression='NONE', half_float=True)
+    default_bytes = ExrCodec.encode_bytes(rgba, half_float=True)
+    assert default_bytes == zip_bytes, "il default di ExrCodec.encode_bytes deve restare ZIP"
+    assert len(none_bytes) >= len(zip_bytes), "NONE non dovrebbe comprimere più di ZIP"
+
+    got_zip = ExrCodec.decode_bytes(zip_bytes)
+    got_none = ExrCodec.decode_bytes(none_bytes)
+    assert got_none.shape == got_zip.shape == (24, 40, 4)
+    assert got_none.dtype == got_zip.dtype
+    assert np.array_equal(got_none, got_zip), "pixel NONE divergono bit a bit da ZIP"
+    print("[OK] ExrCodec: compression='NONE' decodifica bit a bit identica a ZIP (RGBA HDR + NaN/Inf)")
+
+
+def _run_tiled_f64_reference(up, img_u8, tile_size=512, overlap=64):
+    """Copia della versione precedente di BaseUpscaler.run_tiled (accumulatori float64)."""
+    h, w = img_u8.shape[:2]
+    channels = img_u8.shape[2]
+    scale = getattr(up, 'scale', None)
+    if isinstance(scale, int) and scale > 0:
+        factor_h = factor_w = float(scale)
+        probe_out = None
+    else:
+        probe = img_u8[:min(tile_size, h), :min(tile_size, w)]
+        probe_out = up.run(np.ascontiguousarray(probe))
+        factor_h = probe_out.shape[0] / probe.shape[0]
+        factor_w = probe_out.shape[1] / probe.shape[1]
+    out_h = int(round(h * factor_h))
+    out_w = int(round(w * factor_w))
+    result = np.zeros((out_h, out_w, channels), dtype=np.float64)
+    weight = np.zeros((out_h, out_w), dtype=np.float64)
+    step = max(1, tile_size - overlap)
+    ov_y = int(round(overlap * factor_h))
+    ov_x = int(round(overlap * factor_w))
+    for ty in range(0, h, step):
+        t_y1 = min(ty + tile_size, h)
+        for tx in range(0, w, step):
+            t_x1 = min(tx + tile_size, w)
+            if ty == 0 and tx == 0 and probe_out is not None:
+                tile_out = np.asarray(probe_out).astype(np.float64)
+            else:
+                tile_in = np.ascontiguousarray(img_u8[ty:t_y1, tx:t_x1])
+                tile_out = up.run(tile_in).astype(np.float64)
+            th, tw = tile_out.shape[:2]
+            w_map = np.ones((th, tw), dtype=np.float64)
+            if ty > 0 and ov_y > 0:
+                n = min(ov_y, th)
+                w_map[:n, :] *= (np.arange(1, n + 1, dtype=np.float64) / float(n + 1))[:, None]
+            if t_y1 < h and ov_y > 0:
+                n = min(ov_y, th)
+                w_map[-n:, :] *= np.flip(np.arange(1, n + 1, dtype=np.float64) / float(n + 1))[:, None]
+            if tx > 0 and ov_x > 0:
+                n = min(ov_x, tw)
+                w_map[:, :n] *= (np.arange(1, n + 1, dtype=np.float64) / float(n + 1))[None, :]
+            if t_x1 < w and ov_x > 0:
+                n = min(ov_x, tw)
+                w_map[:, -n:] *= np.flip(np.arange(1, n + 1, dtype=np.float64) / float(n + 1))[None, :]
+            y0 = min(int(round(ty * factor_h)), max(0, out_h - th))
+            x0 = min(int(round(tx * factor_w)), max(0, out_w - tw))
+            result[y0:y0 + th, x0:x0 + tw] += tile_out * w_map[..., None]
+            weight[y0:y0 + th, x0:x0 + tw] += w_map
+    safe = np.maximum(weight, 1e-8)
+    return np.clip(np.rint(result / safe[..., None]), 0, 255).astype(np.uint8)
+
+
+def test_base_upscaler_run_tiled_float32_accumulators():
+    """BaseUpscaler.run_tiled: accumulatori float32 coerenti col riferimento float64 (<=1 livello
+    uint8 sugli overlap, identico byte a byte su tasselli uniformi), forma e dtype uint8."""
+    from image_pipeline.upscaler import BaseUpscaler
+
+    class PatternUp(BaseUpscaler):
+        scale = 2
+
+        def __init__(self, uniform=False):
+            self.uniform = uniform
+
+        def run(self, img_u8):
+            out = np.repeat(np.repeat(img_u8, 2, axis=0), 2, axis=1)
+            if self.uniform:
+                return np.full_like(out, 137)
+            hh, ww = out.shape[:2]
+            ramp = ((np.arange(hh * ww, dtype=np.int64).reshape(hh, ww) * 37 + 11) % 256)
+            return np.clip(out.astype(np.int32) + ramp[..., None] - 128, 0, 255).astype(np.uint8)
+
+    rng = np.random.default_rng(41)
+    img = rng.integers(0, 256, (80, 96, 3), dtype=np.uint8)
+    up = PatternUp()
+    out32 = up.run_tiled(img, tile_size=48, overlap=16)
+    out64 = _run_tiled_f64_reference(up, img, tile_size=48, overlap=16)
+    assert out32.shape == (160, 192, 3) and out32.dtype == np.uint8
+    diff = np.abs(out32.astype(np.int16) - out64.astype(np.int16))
+    assert int(diff.max()) <= 1, f"scarto float32 vs float64 troppo alto: {int(diff.max())}"
+
+    up_uniform = PatternUp(uniform=True)
+    u32 = up_uniform.run_tiled(img, tile_size=48, overlap=16)
+    u64 = _run_tiled_f64_reference(up_uniform, img, tile_size=48, overlap=16)
+    assert np.array_equal(u32, u64), "tasselli uniformi: output float32 deve coincidere byte a byte"
+    assert bool((u32 == 137).all()), "tasselli uniformi: atteso valore costante 137"
+    print("[OK] BaseUpscaler.run_tiled float32: <=1 livello dal riferimento float64, identico su tasselli uniformi")
+
+
+def _cosine_ramp_f64(n):
+    t = np.arange(1, n + 1, dtype=np.float64) / float(n + 1)
+    return 0.5 * (1.0 - np.cos(np.pi * t))
+
+
+def _tile_weight_map_f64(y0, y1, x0, x1, top_overlap=0, bottom_overlap=0, left_overlap=0,
+                         right_overlap=0, tile=1024):
+    th = y1 - y0
+    tw = x1 - x0
+    w_map = np.ones((th, tw), dtype=np.float64)
+    limit = max(0, min(int(tile) // 2, 256))
+    if limit <= 0:
+        return w_map
+    n_top = min(int(top_overlap), limit, th)
+    if n_top > 0:
+        w_map[:n_top, :] *= _cosine_ramp_f64(n_top)[:, None]
+    n_bottom = min(int(bottom_overlap), limit, th)
+    if n_bottom > 0:
+        w_map[-n_bottom:, :] *= np.flip(_cosine_ramp_f64(n_bottom))[:, None]
+    n_left = min(int(left_overlap), limit, tw)
+    if n_left > 0:
+        w_map[:, :n_left] *= _cosine_ramp_f64(n_left)[None, :]
+    n_right = min(int(right_overlap), limit, tw)
+    if n_right > 0:
+        w_map[:, -n_right:] *= np.flip(_cosine_ramp_f64(n_right))[None, :]
+    return w_map
+
+
+def _apply_region_detail_tiles_f64_reference(job, results):
+    """Copia della versione precedente di apply_region_detail_tiles (accumulatori float64)."""
+    from image_pipeline.hd_detail import _axis_neighbor_overlaps
+
+    boxes = job['boxes']
+    out = np.array(job['out'], copy=True)
+    if not boxes:
+        return out, dict(job['stats'])
+    h, w = job['h'], job['w']
+    tile = job['tile']
+    ys, xs = job['ys'], job['xs']
+    y_overlaps = dict(zip(ys, _axis_neighbor_overlaps(ys, tile, h)))
+    x_overlaps = dict(zip(xs, _axis_neighbor_overlaps(xs, tile, w)))
+    acc = np.zeros((h, w, 3), dtype=np.float64)
+    wsum = np.zeros((h, w), dtype=np.float64)
+    for (y0, y1, x0, x1), tile_out in zip(boxes, results):
+        th = y1 - y0
+        tw = x1 - x0
+        arr = np.asarray(tile_out)
+        if arr.shape[0] < th or arr.shape[1] < tw:
+            arr = np.pad(arr, ((0, max(0, th - arr.shape[0])), (0, max(0, tw - arr.shape[1])), (0, 0)),
+                         mode='edge')
+        arr = arr[:th, :tw, :3].astype(np.float64)
+        top_ov, bottom_ov = y_overlaps.get(y0, (0, 0))
+        left_ov, right_ov = x_overlaps.get(x0, (0, 0))
+        w_map = _tile_weight_map_f64(y0, y1, x0, x1, top_overlap=top_ov, bottom_overlap=bottom_ov,
+                                     left_overlap=left_ov, right_overlap=right_ov, tile=tile)
+        acc[y0:y1, x0:x1] += arr * w_map[..., None]
+        wsum[y0:y1, x0:x1] += w_map
+
+    write_mask = job['write_mask']
+    refined = write_mask & (wsum > 0.0)
+    if bool(refined.any()):
+        vals = acc[refined] / np.maximum(wsum[refined], 1e-8)[:, None]
+        vals_u8 = np.clip(np.rint(vals), 0, 255).astype(np.uint8)
+        before = out[refined].astype(np.int16)
+        out[refined] = vals_u8
+    src_arr = job['src_arr']
+    feather_req = job['feather_req']
+    cover_px = job['cover_px']
+    dist_out = job['dist_out']
+    if src_arr is not None and feather_req > cover_px:
+        if cover_px > 0:
+            lo = 0.65 * float(cover_px)
+            hi = float(cover_px)
+            ramp_sel = refined & (dist_out > lo)
+            if bool(ramp_sel.any()):
+                t = np.clip((dist_out[ramp_sel] - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+                alpha = (0.5 * (1.0 + np.cos(np.pi * t))).astype(np.float32)
+                dst_vals = out[ramp_sel].astype(np.float32)
+                src_vals = src_arr[ramp_sel].astype(np.float32)
+                blended = dst_vals * alpha[:, None] + src_vals * (1.0 - alpha[:, None])
+                out[ramp_sel] = np.clip(np.rint(blended), 0, 255).astype(out.dtype)
+        far = dist_out > float(cover_px)
+        if bool(far.any()):
+            out[far] = src_arr[far].astype(out.dtype, copy=False)
+    return out, dict(job['stats'])
+
+
+def test_apply_region_detail_tiles_float32_accumulators():
+    """apply_region_detail_tiles: accumulatori float32 coerenti col riferimento float64
+    (<=1 livello uint8 sugli overlap), identico fuori write_mask."""
+    from image_pipeline.hd_detail import prepare_region_detail_job, apply_region_detail_tiles
+
+    rng = np.random.default_rng(42)
+    out = rng.integers(0, 256, (96, 96, 3), dtype=np.uint8)
+    src = rng.integers(0, 256, (96, 96, 3), dtype=np.uint8)
+    mask = np.zeros((96, 96), dtype=bool)
+    mask[10:86, 10:86] = True
+
+    job_a = prepare_region_detail_job(out, src, mask, tile=32, overlap=8, feather_px=0)
+    assert len(job_a['boxes']) >= 4, f"servono più tasselli con overlap, ottenuti {job_a['boxes']}"
+    results = []
+    for (y0, y1, x0, x1) in job_a['boxes']:
+        results.append(rng.integers(0, 256, (y1 - y0, x1 - x0, 3), dtype=np.uint8))
+    job_b = prepare_region_detail_job(out, src, mask, tile=32, overlap=8, feather_px=0)
+
+    out32, _stats32 = apply_region_detail_tiles(job_a, results)
+    out64, _stats64 = _apply_region_detail_tiles_f64_reference(job_b, results)
+    write_mask = job_b['write_mask']
+    assert out32.shape == out64.shape == out.shape and out32.dtype == np.uint8
+    assert np.array_equal(out32[~write_mask], out64[~write_mask]), "fuori write_mask deve essere identico"
+    assert np.array_equal(out32[~write_mask], out[~write_mask]), "fuori write_mask resta l'originale"
+    diff = np.abs(out32[write_mask].astype(np.int16) - out64[write_mask].astype(np.int16))
+    assert int(diff.max()) <= 1, f"scarto float32 vs float64 troppo alto: {int(diff.max())}"
+    print("[OK] apply_region_detail_tiles float32: <=1 livello dal riferimento float64, identico fuori write_mask")
+
+
 def main():
     tests = [
         test_tone_mapper_hdr_max_rgb_preserves_chroma,
@@ -3937,6 +4167,9 @@ def main():
         test_stage_runner_persistent_daemon_reuse_and_close,
         test_spherical_inverse_1d_trig_matches_meshgrid,
         test_split_mask_components_cv2_matches_legacy,
+        test_exr_codec_none_matches_zip_bit_exact,
+        test_base_upscaler_run_tiled_float32_accumulators,
+        test_apply_region_detail_tiles_float32_accumulators,
     ]
     failures = 0
     for t in tests:

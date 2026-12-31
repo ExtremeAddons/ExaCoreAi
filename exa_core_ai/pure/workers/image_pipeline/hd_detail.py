@@ -126,8 +126,8 @@ def _pad_tile(arr, tile=TILE, mode='edge'):
 
 def _cosine_ramp(n):
     """Rampa coseno crescente con estremi in (0, 1): due rampe specchiate sommano a 1."""
-    t = np.arange(1, n + 1, dtype=np.float64) / float(n + 1)
-    return 0.5 * (1.0 - np.cos(np.pi * t))
+    t = np.arange(1, n + 1, dtype=np.float32) / np.float32(n + 1)
+    return (0.5 * (1.0 - np.cos(np.pi * t))).astype(np.float32)
 
 
 def _axis_neighbor_overlaps(starts, tile, length):
@@ -151,7 +151,7 @@ def _tile_weight_map(y0, y1, x0, x1, top_overlap=0, bottom_overlap=0, left_overl
     """Pesi coseno solo sui lati interni con un tassello adiacente nella griglia compatta."""
     th = y1 - y0
     tw = x1 - x0
-    w_map = np.ones((th, tw), dtype=np.float64)
+    w_map = np.ones((th, tw), dtype=np.float32)
     limit = max(0, min(int(tile) // 2, 256))
     if limit <= 0:
         return w_map
@@ -243,8 +243,8 @@ def apply_region_detail_tiles(job, results):
     ys, xs = job['ys'], job['xs']
     y_overlaps = dict(zip(ys, _axis_neighbor_overlaps(ys, tile, h)))
     x_overlaps = dict(zip(xs, _axis_neighbor_overlaps(xs, tile, w)))
-    acc = np.zeros((h, w, 3), dtype=np.float64)
-    wsum = np.zeros((h, w), dtype=np.float64)
+    acc = np.zeros((h, w, 3), dtype=np.float32)
+    wsum = np.zeros((h, w), dtype=np.float32)
     for (y0, y1, x0, x1), tile_out in zip(boxes, results):
         th = y1 - y0
         tw = x1 - x0
@@ -252,18 +252,19 @@ def apply_region_detail_tiles(job, results):
         if arr.shape[0] < th or arr.shape[1] < tw:
             arr = np.pad(arr, ((0, max(0, th - arr.shape[0])), (0, max(0, tw - arr.shape[1])), (0, 0)),
                          mode='edge')
-        arr = arr[:th, :tw, :3].astype(np.float64)
+        arr = arr[:th, :tw, :3].astype(np.float32, copy=True)
         top_ov, bottom_ov = y_overlaps.get(y0, (0, 0))
         left_ov, right_ov = x_overlaps.get(x0, (0, 0))
         w_map = _tile_weight_map(y0, y1, x0, x1, top_overlap=top_ov, bottom_overlap=bottom_ov,
                                  left_overlap=left_ov, right_overlap=right_ov, tile=tile)
-        acc[y0:y1, x0:x1] += arr * w_map[..., None]
+        arr *= w_map[..., None]
+        acc[y0:y1, x0:x1] += arr
         wsum[y0:y1, x0:x1] += w_map
 
     write_mask = job['write_mask']
     refined = write_mask & (wsum > 0.0)
     if bool(refined.any()):
-        vals = acc[refined] / np.maximum(wsum[refined], 1e-8)[:, None]
+        vals = acc[refined] / np.maximum(wsum[refined], np.float32(0.00000001))[:, None]
         vals_u8 = np.clip(np.rint(vals), 0, 255).astype(np.uint8)
         before = out[refined].astype(np.int16)
         out[refined] = vals_u8

@@ -61,8 +61,8 @@ class BaseUpscaler:
         # Dimensioni finali intere + unico accumulatore ponderato su tutta l'immagine
         out_h = int(round(h * factor_h))
         out_w = int(round(w * factor_w))
-        result = np.zeros((out_h, out_w, channels), dtype=np.float64)
-        weight = np.zeros((out_h, out_w), dtype=np.float64)
+        result = np.zeros((out_h, out_w, channels), dtype=np.float32)
+        weight = np.zeros((out_h, out_w), dtype=np.float32)
 
         step = max(1, tile_size - overlap)
         ov_y = int(round(overlap * factor_h))
@@ -72,37 +72,39 @@ class BaseUpscaler:
             for tx in range(0, w, step):
                 t_x1 = min(tx + tile_size, w)
                 if ty == 0 and tx == 0 and probe_out is not None:
-                    tile_out = np.asarray(probe_out).astype(np.float64)
+                    tile_out = np.asarray(probe_out).astype(np.float32)
                 else:
                     tile_in = np.ascontiguousarray(img_u8[ty:t_y1, tx:t_x1])
-                    tile_out = self.run(tile_in).astype(np.float64)
+                    tile_out = self.run(tile_in).astype(np.float32)
 
                 th, tw = tile_out.shape[:2]
                 # Rampe che partono da ~0 (1/(n+1)) e non da 0.5: due tile sovrapposti
                 # sommano esattamente a 1.0 in ogni riga di giunzione senza discontinuita
                 # tra la zona non sovrapposta (peso 1.0) e il primo pixel di blending.
-                w_map = np.ones((th, tw), dtype=np.float64)
+                w_map = np.ones((th, tw), dtype=np.float32)
                 if ty > 0 and ov_y > 0:
                     n = min(ov_y, th)
-                    w_map[:n, :] *= (np.arange(1, n + 1, dtype=np.float64) / float(n + 1))[:, None]
+                    w_map[:n, :] *= (np.arange(1, n + 1, dtype=np.float32) / np.float32(n + 1))[:, None]
                 if t_y1 < h and ov_y > 0:
                     n = min(ov_y, th)
-                    w_map[-n:, :] *= np.flip(np.arange(1, n + 1, dtype=np.float64) / float(n + 1))[:, None]
+                    w_map[-n:, :] *= np.flip(np.arange(1, n + 1, dtype=np.float32) / np.float32(n + 1))[:, None]
                 if tx > 0 and ov_x > 0:
                     n = min(ov_x, tw)
-                    w_map[:, :n] *= (np.arange(1, n + 1, dtype=np.float64) / float(n + 1))[None, :]
+                    w_map[:, :n] *= (np.arange(1, n + 1, dtype=np.float32) / np.float32(n + 1))[None, :]
                 if t_x1 < w and ov_x > 0:
                     n = min(ov_x, tw)
-                    w_map[:, -n:] *= np.flip(np.arange(1, n + 1, dtype=np.float64) / float(n + 1))[None, :]
+                    w_map[:, -n:] *= np.flip(np.arange(1, n + 1, dtype=np.float32) / np.float32(n + 1))[None, :]
 
                 # Posizionamento del tile alle coordinate di output scalate (con clamping ai limiti)
                 y0 = min(int(round(ty * factor_h)), max(0, out_h - th))
                 x0 = min(int(round(tx * factor_w)), max(0, out_w - tw))
-                result[y0:y0 + th, x0:x0 + tw] += tile_out * w_map[..., None]
+                tile_out *= w_map[..., None]
+                result[y0:y0 + th, x0:x0 + tw] += tile_out
                 weight[y0:y0 + th, x0:x0 + tw] += w_map
 
-        safe = np.maximum(weight, 1e-8)
-        return np.clip(np.rint(result / safe[..., None]), 0, 255).astype(np.uint8)
+        safe = np.maximum(weight, np.float32(0.00000001))
+        result /= safe[..., None]
+        return np.clip(np.rint(result), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
 
     def run_tiled_batch(self, images_u8):
         """Upscala un gruppo di immagini (default: loop su run_tiled)."""

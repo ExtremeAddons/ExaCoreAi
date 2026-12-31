@@ -339,6 +339,8 @@ class ImagePipelineWorker:
                 # EXR patch-only (dimensione = regione inpaintata): il datablock risultato
                 # e' la sola pezza; il posizionamento sulla sfera 360° è compito del
                 # remap UV nel layer (uv_bounds/placement restano nel payload).
+                # ZIP va mantenuto: il lato Blender impacchetta questi byte grezzi come
+                # file immagine del datablock (pack(data=exr_bytes), senza ricomprimerli).
                 exr_bytes = ExrCodec.encode_bytes(patch_rgba, compression='ZIP', half_float=True)
                 exr_shm = write_shm_array(np.frombuffer(exr_bytes, dtype=np.uint8))
                 del exr_bytes, patch_rgba
