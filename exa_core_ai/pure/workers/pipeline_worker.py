@@ -106,6 +106,16 @@ def _normalized_uv_bounds(placement):
     return (u0, v0, u_span, v_span)
 
 
+def _close_engine_stage_worker(engine):
+    """Chiama close_stage_worker() sull'engine se presente e chiamabile (ignora errori)."""
+    closer = getattr(engine, 'close_stage_worker', None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:
+            pass
+
+
 class ImagePipelineWorker:
     """Entry-point istanziabile via bridge.instantiate: esegue la pipeline completa su buffer byte.
 
@@ -152,6 +162,10 @@ class ImagePipelineWorker:
         if type(self.engine).__name__ == 'SdxlInpaintingEngine':
             return 7
         return 3
+
+    def _close_stage_worker(self):
+        """Termina il processo figlio persistente dell'engine (se l'engine lo espone)."""
+        _close_engine_stage_worker(self.engine)
 
     def _rebuild_arrays(self, image_bytes, mask_bytes, image_dtype, shape,
                         image_shm=None, mask_shm=None, shm_stack=None):
@@ -204,70 +218,78 @@ class ImagePipelineWorker:
         image_shm/mask_shm (dict {name, shape, dtype}: trasferimento primario in RAM) oppure
         image_bytes/mask_bytes (byte grezzi, solo per unit test / immagini piccole).
         """
-        if progress_file or log_path:
-            if progress_file:
-                self.reporter.progress_file = progress_file
-            self.reporter.log_path = str(log_path or '')
-            self.reporter.state['log_path'] = self.reporter.log_path
-
-        with ExitStack() as shm_stack:
-            image_arr, mask_arr = self._rebuild_arrays(image_bytes, mask_bytes, image_dtype, shape,
-                                                        image_shm=image_shm, mask_shm=mask_shm,
-                                                        shm_stack=shm_stack)
-            if image_arr is None:
-                raise ValueError("prepare_step richiede un'immagine sorgente (inpainting locale).")
-
-            h, w = image_arr.shape[0], image_arr.shape[1]
-            info = str(input_info or '') or f'{w}x{h} {image_arr.dtype.name}'
-            self.reporter.reset(keep_ort=bool(getattr(self.engine, '_ort_info', None)))
-            self.reporter.update(phase='preparing', stage='prep', label='Preparing crop & tone map...',
-                                 step=1, total_steps=self._total_steps(), input_info=info)
-
-            t0 = time.monotonic()
-            state = self.orchestrator.prepare_local_inpainting(
-                image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px,
-                engine_options=engine_options, projection=projection)
-            # crop_mask può essere una vista su mask_arr: si rende indipendente prima di
-            # chiudere qualsiasi SharedMemory (evita BufferError).
-            if state.get('crop_mask') is not None:
-                state['crop_mask'] = np.array(state['crop_mask'], copy=True)
-            if state.get('infer_crop_mask') is not None:
-                state['infer_crop_mask'] = np.array(state['infer_crop_mask'], copy=True)
-        self._job_state = state
-
-        ctx = state.get('ctx')
-        crop_parts = []
         try:
-            crop_size = getattr(ctx, 'crop_size', None)
-            in_img = state.get('in_img')
-            if crop_size:
-                cw, ch = crop_size
-                crop_parts.append(f'{cw}x{ch}')
-                if in_img is not None:
-                    iw, ih = int(in_img.shape[1]), int(in_img.shape[0])
-                    if (cw, ch) != (iw, ih):
-                        crop_parts.append(f'-> {iw}x{ih}')
+            if progress_file or log_path:
+                if progress_file:
+                    self.reporter.progress_file = progress_file
+                self.reporter.log_path = str(log_path or '')
+                self.reporter.state['log_path'] = self.reporter.log_path
+
+            with ExitStack() as shm_stack:
+                image_arr, mask_arr = self._rebuild_arrays(image_bytes, mask_bytes, image_dtype, shape,
+                                                            image_shm=image_shm, mask_shm=mask_shm,
+                                                            shm_stack=shm_stack)
+                if image_arr is None:
+                    raise ValueError("prepare_step richiede un'immagine sorgente (inpainting locale).")
+
+                h, w = image_arr.shape[0], image_arr.shape[1]
+                info = str(input_info or '') or f'{w}x{h} {image_arr.dtype.name}'
+                self.reporter.reset(keep_ort=bool(getattr(self.engine, '_ort_info', None)))
+                self.reporter.update(phase='preparing', stage='prep', label='Preparing crop & tone map...',
+                                     step=1, total_steps=self._total_steps(), input_info=info)
+
+                t0 = time.monotonic()
+                state = self.orchestrator.prepare_local_inpainting(
+                    image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px,
+                    engine_options=engine_options, projection=projection)
+                # crop_mask può essere una vista su mask_arr: si rende indipendente prima di
+                # chiudere qualsiasi SharedMemory (evita BufferError).
+                if state.get('crop_mask') is not None:
+                    state['crop_mask'] = np.array(state['crop_mask'], copy=True)
+                if state.get('infer_crop_mask') is not None:
+                    state['infer_crop_mask'] = np.array(state['infer_crop_mask'], copy=True)
+            self._job_state = state
+
+            ctx = state.get('ctx')
+            crop_parts = []
+            try:
+                crop_size = getattr(ctx, 'crop_size', None)
+                in_img = state.get('in_img')
+                if crop_size:
+                    cw, ch = crop_size
+                    crop_parts.append(f'{cw}x{ch}')
+                    if in_img is not None:
+                        iw, ih = int(in_img.shape[1]), int(in_img.shape[0])
+                        if (cw, ch) != (iw, ih):
+                            crop_parts.append(f'-> {iw}x{ih}')
+            except Exception:
+                pass
+            self.reporter.update(
+                input_info=(info + ' HDR') if getattr(ctx, 'is_hdr', False) else info,
+                crop_info=' '.join(crop_parts))
+            self.reporter.record_timing('prep', time.monotonic() - t0)
+            return True
         except Exception:
-            pass
-        self.reporter.update(
-            input_info=(info + ' HDR') if getattr(ctx, 'is_hdr', False) else info,
-            crop_info=' '.join(crop_parts))
-        self.reporter.record_timing('prep', time.monotonic() - t0)
-        return True
+            self._close_stage_worker()
+            raise
 
     def infer_step(self, prompt="", engine_options=None, **kwargs):
         """Fase 2 (inference GPU): esegue il passo lungo usando lo stato di prepare_step."""
-        if self._job_state is None:
-            raise ValueError("infer_step senza prepare_step: nessun job in corso.")
-        self.orchestrator.infer_local_inpainting(self._job_state, prompt=prompt, reporter=self.reporter,
-                                                 engine_options=engine_options, **kwargs)
-        ort_info = getattr(self.engine, '_ort_info', None)
-        if isinstance(ort_info, dict) and ort_info:
-            try:
-                self.reporter.publish_ort_info(ort_info)
-            except Exception:
-                pass
-        return True
+        try:
+            if self._job_state is None:
+                raise ValueError("infer_step senza prepare_step: nessun job in corso.")
+            self.orchestrator.infer_local_inpainting(self._job_state, prompt=prompt, reporter=self.reporter,
+                                                     engine_options=engine_options, **kwargs)
+            ort_info = getattr(self.engine, '_ort_info', None)
+            if isinstance(ort_info, dict) and ort_info:
+                try:
+                    self.reporter.publish_ort_info(ort_info)
+                except Exception:
+                    pass
+            return True
+        except Exception:
+            self._close_stage_worker()
+            raise
 
     def finish_step(self, target_size=None, feather_px=16, return_cropped=False, engine_options=None):
         """Fase 3 (postprocess): upscale/inverse tone map/stitch. Pulisce lo stato del job.
@@ -297,6 +319,7 @@ class ImagePipelineWorker:
                 reporter=self.reporter, return_cropped=return_cropped, engine_options=engine_options)
         finally:
             self._job_state = None
+            self._close_stage_worker()
             gc.collect()
 
         self.reporter.record_timing('post', time.monotonic() - t0)

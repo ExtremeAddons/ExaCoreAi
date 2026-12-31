@@ -260,8 +260,19 @@ class SdxlInpaintingEngine(BaseAIEngine):
         return NATIVE_SIZE
 
     def release_models(self):
-        """Nessuna sessione residente: ogni stadio gira in un processo figlio che termina subito."""
+        """Nessuna sessione residente nel processo Blender (gli stadi vivono nel figlio).
+
+        Non distrugge il processo figlio persistente: il figlio resta attivo durante il
+        singolo job (tra infer e upscaler/finish) e viene chiuso da close_stage_worker().
+        """
         return None
+
+    def close_stage_worker(self):
+        """Termina fisicamente il processo figlio ONNX (rilascia al driver il 100% della VRAM)."""
+        try:
+            self._stage_runner.close()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ option / prompt
     @staticmethod

@@ -29,7 +29,9 @@ docs/inpaint_lab/.
 import gc
 import json
 import os
+import pickle
 import sys
+import tempfile
 import time
 import traceback
 
@@ -458,17 +460,32 @@ def run_sdxl_unet(request):
                 iobinding_enabled = False
                 gpu_const = None
 
-        def _run_unet_pass(hidden_np, pooled_np, ov_hidden, ov_pooled, timestep_arr):
-            nonlocal session, iobinding_enabled
-            if iobinding_enabled:
-                try:
-                    io_binding = session.io_binding()
+        # IOBinding riusati per tutto il loop: i 3 input costanti (hidden/pooled/time_ids)
+        # restano legati una sola volta; per step si lega solo sample9 + timestep.
+        io_u = io_c = None
+        timestep_buf = None
+        if iobinding_enabled:
+            try:
+                io_u = session.io_binding()
+                io_c = session.io_binding()
+                for io_binding, ov_hidden, ov_pooled in (
+                        (io_u, gpu_const['neg_hidden'], gpu_const['neg_pooled']),
+                        (io_c, gpu_const['pos_hidden'], gpu_const['pos_pooled'])):
                     io_binding.bind_ortvalue_input(hidden_inp.name, ov_hidden)
                     io_binding.bind_ortvalue_input(embeds_inp.name, ov_pooled)
                     io_binding.bind_ortvalue_input(time_ids_inp.name, gpu_const['time_ids'])
-                    io_binding.bind_cpu_input(sample_inp.name, sample9)
-                    io_binding.bind_cpu_input(timestep_inp.name, timestep_arr)
                     io_binding.bind_output(main_out_name, 'cpu')
+                timestep_buf = np.empty((1,), dtype=_ORT_TYPE_TO_NP.get(timestep_inp.type, np.int64))
+            except Exception:
+                iobinding_enabled = False
+                gpu_const = None
+                io_u = io_c = None
+                timestep_buf = None
+
+        def _run_unet_pass(io_binding, hidden_np, pooled_np, timestep_arr):
+            nonlocal session, iobinding_enabled
+            if iobinding_enabled and io_binding is not None:
+                try:
                     session.run_with_iobinding(io_binding)
                     return io_binding.copy_outputs_to_cpu()
                 except Exception as err:
@@ -503,20 +520,22 @@ def run_sdxl_unet(request):
 
             for i, t_val in enumerate(timesteps):
                 sample9[:, 0:4] = _cast_input(latents, sample_inp)
-                timestep_cast = _cast_input(np.array([int(t_val)], dtype=np.int64), timestep_inp)
+                if iobinding_enabled:
+                    timestep_buf[0] = int(t_val)
+                    ov_sample = ort.OrtValue.ortvalue_from_numpy(sample9, iobinding_device, 0)
+                    ov_timestep = ort.OrtValue.ortvalue_from_numpy(timestep_buf, iobinding_device, 0)
+                    io_u.bind_ortvalue_input(sample_inp.name, ov_sample)
+                    io_u.bind_ortvalue_input(timestep_inp.name, ov_timestep)
+                    io_c.bind_ortvalue_input(sample_inp.name, ov_sample)
+                    io_c.bind_ortvalue_input(timestep_inp.name, ov_timestep)
+                    timestep_cast = timestep_buf
+                else:
+                    timestep_cast = _cast_input(np.array([int(t_val)], dtype=np.int64), timestep_inp)
 
-                outs_u = _run_unet_pass(
-                    neg_hidden_in, neg_pooled_in,
-                    gpu_const['neg_hidden'] if iobinding_enabled else None,
-                    gpu_const['neg_pooled'] if iobinding_enabled else None,
-                    timestep_cast)
+                outs_u = _run_unet_pass(io_u, neg_hidden_in, neg_pooled_in, timestep_cast)
                 eps_uncond = _extract_unet_eps(outs_u)
 
-                outs_c = _run_unet_pass(
-                    pos_hidden_in, pos_pooled_in,
-                    gpu_const['pos_hidden'] if iobinding_enabled else None,
-                    gpu_const['pos_pooled'] if iobinding_enabled else None,
-                    timestep_cast)
+                outs_c = _run_unet_pass(io_c, pos_hidden_in, pos_pooled_in, timestep_cast)
                 eps_cond = _extract_unet_eps(outs_c)
 
                 eps = (eps_uncond + guidance_h * (eps_cond - eps_uncond)).astype(np.float16)
@@ -649,9 +668,90 @@ def _save_outputs(outputs, out_dir, use_shm=False):
     return meta
 
 
+_IPC_CHUNK = 16 * 1024 * 1024
+
+
+def _read_exact(stream, size):
+    """Legge esattamente `size` byte dal flusso a blocchi (None su EOF)."""
+    chunks = []
+    remaining = int(size)
+    while remaining > 0:
+        chunk = stream.read(min(remaining, _IPC_CHUNK))
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks)
+
+
+def _read_frame(stream):
+    """Legge un frame binario: 8 byte uint64 big-endian di lunghezza + payload pickle."""
+    header = _read_exact(stream, 8)
+    if header is None:
+        return None, True
+    length = int.from_bytes(header, 'big', signed=False)
+    if length <= 0:
+        return None, False
+    payload = _read_exact(stream, length)
+    if payload is None:
+        return None, True
+    return pickle.loads(payload), False
+
+
+def _write_frame(stream, header_bytes, payload):
+    """Scrive un frame binario a blocchi (8 byte lunghezza big-endian + payload) e fa flush."""
+    stream.write(header_bytes)
+    for offset in range(0, len(payload), _IPC_CHUNK):
+        stream.write(payload[offset:offset + _IPC_CHUNK])
+    stream.flush()
+
+
+def _run_daemon():
+    """Modalita' persistente: un solo processo figlio per job, un frame per stadio su stdin/stdout.
+
+    Il protocollo binario vive su stdout.buffer: sys.stdout viene rediretto su stderr così
+    eventuali print degli handler non corrompono i frame di risposta.
+    """
+    ipc_out = sys.stdout.buffer
+    ipc_in = sys.stdin.buffer
+    sys.stdout = sys.stderr
+    while True:
+        try:
+            payload, eof = _read_frame(ipc_in)
+        except Exception as err:
+            print(f'[SDXL daemon] lettura frame fallita: {err}', file=sys.stderr, flush=True)
+            return 0
+        if eof:
+            return 0
+        if not isinstance(payload, dict) or payload.get('action') == 'shutdown':
+            return 0
+        stage = payload.get('stage')
+        try:
+            handler = _STAGE_HANDLERS.get(stage)
+            if handler is None:
+                raise ValueError(f"Stadio sconosciuto: {stage}")
+            outputs, info = handler(payload)
+            out_dir = payload.get('out_dir') or os.path.join(
+                tempfile.gettempdir(), 'ExaCoreAi', 'sdxl_stage')
+            meta = _save_outputs(outputs, out_dir, use_shm=True)
+            response = {'ok': True, 'outputs': meta, 'ort_info': info or {}}
+        except Exception as err:
+            response = {'ok': False, 'error': str(err), 'trace': traceback.format_exc()[-2000:]}
+        body = pickle.dumps(response, protocol=pickle.HIGHEST_PROTOCOL)
+        header = len(body).to_bytes(8, 'big', signed=False)
+        try:
+            _write_frame(ipc_out, header, body)
+        except Exception as err:
+            print(f'[SDXL daemon] scrittura risposta fallita: {err}', file=sys.stderr, flush=True)
+            return 0
+
+
 def main(argv):
+    if len(argv) >= 2 and argv[1] == 'daemon':
+        return _run_daemon()
     if len(argv) < 2:
-        print('Uso: sdxl_stage_worker.py <request.json>', file=sys.stderr, flush=True)
+        print('Uso: sdxl_stage_worker.py <request.json> | sdxl_stage_worker.py daemon',
+              file=sys.stderr, flush=True)
         return 2
     request_path = argv[1]
     with open(request_path, 'r', encoding='utf-8') as fp:

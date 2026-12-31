@@ -81,24 +81,36 @@ class ImageAIOrchestrator:
     # Flusso A — Generazione intera (senza maschera)
     # ------------------------------------------------------------------
     def _run_full_generation(self, image_arr, prompt, target_size, **kwargs):
-        ctx = PipelineContext()
-        img_u8 = None
-        if image_arr is not None:
-            ctx.original_shape = image_arr.shape
-            img_u8 = ToneMapper().forward(image_arr, ctx)
-            native = self.engine.native_size
-            if native and (img_u8.shape[1], img_u8.shape[0]) != (native[0], native[1]):
-                img_u8 = np.array(Image.fromarray(img_u8).resize((native[0], native[1]), Image.LANCZOS))
+        try:
+            ctx = PipelineContext()
+            img_u8 = None
+            if image_arr is not None:
+                ctx.original_shape = image_arr.shape
+                img_u8 = ToneMapper().forward(image_arr, ctx)
+                native = self.engine.native_size
+                if native and (img_u8.shape[1], img_u8.shape[0]) != (native[0], native[1]):
+                    img_u8 = np.array(Image.fromarray(img_u8).resize((native[0], native[1]), Image.LANCZOS))
 
-        out_u8 = self.engine.infer(image_u8=img_u8, mask_u8=None, prompt=prompt, **kwargs)
+            out_u8 = self.engine.infer(image_u8=img_u8, mask_u8=None, prompt=prompt, **kwargs)
 
-        if target_size is None:
-            target = (out_u8.shape[1], out_u8.shape[0])
-        else:
-            target = (int(target_size[0]), int(target_size[1]))
-        out_u8 = self.upscaler.resize_to_target(out_u8, target)
+            if target_size is None:
+                target = (out_u8.shape[1], out_u8.shape[0])
+            else:
+                target = (int(target_size[0]), int(target_size[1]))
+            out_u8 = self.upscaler.resize_to_target(out_u8, target)
 
-        return ToneMapper().inverse(out_u8, ctx)
+            return ToneMapper().inverse(out_u8, ctx)
+        finally:
+            self._close_stage_worker()
+
+    def _close_stage_worker(self):
+        """Termina il processo figlio persistente dell'engine (se presente e chiamabile)."""
+        closer = getattr(self.engine, 'close_stage_worker', None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Flusso B — Inpainting / generazione locale (con maschera), in 3 fasi:
@@ -108,11 +120,14 @@ class ImageAIOrchestrator:
     # ------------------------------------------------------------------
     def _run_local_inpainting(self, image_arr, mask_arr, prompt, target_size, wrap_x, feather_px,
                               engine_options=None, projection=None, **kwargs):
-        state = self.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px,
-                                              engine_options=engine_options, projection=projection)
-        self.infer_local_inpainting(state, prompt=prompt, engine_options=engine_options, **kwargs)
-        return self.finish_local_inpainting(state, target_size=target_size, feather_px=feather_px,
-                                            engine_options=engine_options)
+        try:
+            state = self.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px,
+                                                  engine_options=engine_options, projection=projection)
+            self.infer_local_inpainting(state, prompt=prompt, engine_options=engine_options, **kwargs)
+            return self.finish_local_inpainting(state, target_size=target_size, feather_px=feather_px,
+                                                engine_options=engine_options)
+        finally:
+            self._close_stage_worker()
 
     def prepare_local_inpainting(self, image_arr, mask_arr, wrap_x=False, feather_px=16, engine_options=None,
                                  projection=None):

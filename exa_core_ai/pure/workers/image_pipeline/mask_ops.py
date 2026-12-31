@@ -15,7 +15,7 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
-_TREE_DESC = 'mask_ops: distance transform (cv2), dilatazione e alpha feather esterna; componenti connesse in puro NumPy.'
+_TREE_DESC = 'mask_ops: distance transform (cv2), dilatazione e alpha feather esterna; componenti connesse via cv2.connectedComponentsWithStats.'
 import cv2
 import numpy as np
 
@@ -80,14 +80,13 @@ def build_outward_alpha(mask_u8: np.ndarray, feather_px: int, precomputed_dist_o
 
 
 def split_mask_components(mask_u8):
-    """Etichetta le componenti connesse 4 di una maschera (RLE per riga + union-find).
+    """Etichetta le componenti connesse 4 di una maschera (cv2.connectedComponentsWithStats).
 
-    Puro NumPy/Python (nessuna dipendenza cv2/scipy): opera su run-length per riga, non
-    su singoli pixel — veloce anche su maschere 8K. La connessità è 4 (orthogonale):
-    due blob che si toccano solo in diagonale restano componenti distinte.
-
-    Split puro: nessuna fusione per vicinanza e nessun tetto al numero di componenti.
-    Tracci N lassi -> ottieni N componenti, ognuna con il proprio crop.
+    La connessità è 4 (ortogonale, identica alla versione RLE precedente): due blob che
+    si toccano solo in diagonale restano componenti distinte. Le bbox arrivano dagli stats
+    C++ di OpenCV; i run (y, x0, x1) vengono estratti solo dentro la bbox stretta di ogni
+    componente. Split puro: nessuna fusione per vicinanza e nessun tetto al numero di
+    componenti.
 
     Args:
         mask_u8: maschera HxW (o HxWx1); foreground = pixel > 0.
@@ -102,72 +101,34 @@ def split_mask_components(mask_u8):
         arr = arr[..., 0]
     if arr.ndim != 2 or arr.size == 0:
         return []
-    mask = arr > 0
-    if not bool(mask.any()):
+    mask_u8_in = np.ascontiguousarray((arr > 0).astype(np.uint8))
+    if not bool(mask_u8_in.any()):
         return []
-    h, w = mask.shape
+    num_labels, labels, stats, _centroids = cv2.connectedComponentsWithStats(mask_u8_in, connectivity=4)
+    if num_labels <= 1:
+        return []
 
-    # Run-length per riga + union-find sui run verticalmente adiacenti
-    parent = []
-
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    def union(a, b):
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            if ra < rb:
-                parent[rb] = ra
-            else:
-                parent[ra] = rb
-
-    row_runs = []  # per riga: lista di (run_id, x0, x1) con x1 end-exclusive
-    for y in range(h):
-        idx = np.flatnonzero(mask[y])
+    components = []
+    for label_id in range(1, num_labels):
+        x0 = int(stats[label_id, cv2.CC_STAT_LEFT])
+        y0 = int(stats[label_id, cv2.CC_STAT_TOP])
+        bw = int(stats[label_id, cv2.CC_STAT_WIDTH])
+        bh = int(stats[label_id, cv2.CC_STAT_HEIGHT])
+        x1 = x0 + bw
+        y1 = y0 + bh
+        sub = labels[y0:y1, x0:x1] == label_id
         runs = []
-        if idx.size:
+        for dy in range(bh):
+            idx = np.flatnonzero(sub[dy])
+            if idx.size == 0:
+                continue
             breaks = np.flatnonzero(np.diff(idx) > 1)
             starts = np.concatenate(([0], breaks + 1))
             ends = np.concatenate((breaks + 1, [idx.size]))
+            y = y0 + dy
             for s, e in zip(starts, ends):
-                runs.append((len(parent), int(idx[s]), int(idx[e - 1]) + 1))
-                parent.append(len(parent))
-        row_runs.append(runs)
-
-    # Unione dei run verticalmente adiacenti (two-pointer su due righe consecutive)
-    for y in range(h - 1):
-        upper, lower = row_runs[y], row_runs[y + 1]
-        i = j = 0
-        while i < len(upper) and j < len(lower):
-            _, au0, au1 = upper[i]
-            _, bu0, bu1 = lower[j]
-            if au1 <= bu0:
-                i += 1
-            elif bu1 <= au0:
-                j += 1
-            else:
-                union(upper[i][0], lower[j][0])
-                if au1 <= bu1:
-                    i += 1
-                else:
-                    j += 1
-
-    # Raggruppa i run per radice -> componenti
-    groups = {}
-    for y in range(h):
-        for run_id, x0, x1 in row_runs[y]:
-            groups.setdefault(find(run_id), []).append((y, x0, x1))
-
-    components = []
-    for runs in groups.values():
-        runs = tuple(sorted(runs))
-        ys = [r[0] for r in runs]
-        bbox = (min(ys), max(ys) + 1,
-                min(r[1] for r in runs), max(r[2] for r in runs))
-        components.append({'bbox': bbox, 'runs': runs})
+                runs.append((y, x0 + int(idx[s]), x0 + int(idx[e - 1]) + 1))
+        components.append({'bbox': (y0, y1, x0, x1), 'runs': tuple(runs)})
 
     # Ordine deterministico: area decrescente, tie-break top-left
     components.sort(key=lambda c: (-(c['bbox'][1] - c['bbox'][0]) * (c['bbox'][3] - c['bbox'][2]),

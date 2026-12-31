@@ -63,9 +63,9 @@ class OnnxUpscaler(BaseUpscaler):
                 provider=self.provider,
                 cache_dir=cache_dir,
                 platform_preferred=True,
-                disable_mem_pattern=True,
+                disable_mem_pattern=False,
                 cudnn_conv_algo='HEURISTIC',
-                arena_shrinkage=True,
+                arena_shrinkage=False,
             )
         return create_ort_session(self.model_path, provider=self.provider, cache_dir=cache_dir)
 

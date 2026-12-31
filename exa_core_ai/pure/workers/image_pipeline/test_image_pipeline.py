@@ -3361,6 +3361,487 @@ def test_shm_open_array_unlink_and_stage_runner():
     print("[OK] shm_utils + StageRunner: open/unlink senza leak, trasferimento SHM, figlio terminato, segmenti ripuliti")
 
 
+_STUB_DAEMON_STAGE_WORKER = """
+import json
+import os
+import pickle
+import sys
+
+sys.path.insert(0, __WORKERS_DIR__)
+import numpy as np
+from shm_utils import read_shm_array, write_shm_array
+
+_IPC_CHUNK = 16 * 1024 * 1024
+
+
+def _read_exact(stream, size):
+    chunks = []
+    remaining = int(size)
+    while remaining > 0:
+        chunk = stream.read(min(remaining, _IPC_CHUNK))
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks)
+
+
+def _read_frame(stream):
+    header = _read_exact(stream, 8)
+    if header is None:
+        return None, True
+    length = int.from_bytes(header, 'big', signed=False)
+    payload = _read_exact(stream, length)
+    if payload is None:
+        return None, True
+    return pickle.loads(payload), False
+
+
+def _write_frame(stream, obj):
+    body = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    stream.write(len(body).to_bytes(8, 'big', signed=False))
+    stream.write(body)
+    stream.flush()
+
+
+if len(sys.argv) >= 2 and sys.argv[1] == 'daemon':
+    ipc_out = sys.stdout.buffer
+    ipc_in = sys.stdin.buffer
+    sys.stdout = sys.stderr
+    while True:
+        request, eof = _read_frame(ipc_in)
+        if eof or not isinstance(request, dict) or request.get('action') == 'shutdown':
+            break
+        inputs = request['inputs']
+        loaded = {}
+        for name, entry in inputs.items():
+            if not isinstance(entry, dict) or not entry.get('name'):
+                raise AssertionError('atteso descrittore SharedMemory, ricevuto: %r' % (entry,))
+            loaded[name] = read_shm_array(entry, copy=True)
+        out = {'sum': np.ascontiguousarray((loaded['a'] + loaded['b']).astype(np.float32))}
+        meta = {}
+        for name, arr in out.items():
+            info = write_shm_array(arr)
+            meta[name] = {'shm': info, 'shape': list(arr.shape), 'dtype': str(arr.dtype)}
+        with open(request['params']['trace'], 'a', encoding='utf-8') as fp:
+            json.dump({'pid': os.getpid(),
+                       'input_names': [e['name'] for e in inputs.values()],
+                       'output_names': [m['shm']['name'] for m in meta.values()],
+                       'use_shm': request.get('use_shm')}, fp)
+            fp.write('\\n')
+        _write_frame(ipc_out, {'ok': True, 'outputs': meta, 'ort_info': {}})
+    sys.exit(0)
+raise SystemExit('stub daemon: atteso argomento daemon')
+"""
+
+
+def _pid_alive(pid):
+    if os.name == 'nt':
+        return True
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _wait_pid_dead(pid, timeout=3.0):
+    import time
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.02)
+    return not _pid_alive(pid)
+
+
+def test_stage_runner_persistent_daemon_reuse_and_close():
+    """StageRunner persistente: stesso PID tra stadi consecutivi, nessun leak SHM, close() fisico,
+    nuovo PID al job successivo, chiusura garantita anche da ImagePipelineWorker.finish_step."""
+    import json
+    import shutil
+    import tempfile
+    from shm_utils import read_shm_array
+    from sdxl_stage_runner import StageRunner
+    from pipeline_worker import ImagePipelineWorker
+    from image_pipeline.upscaler import AdaptiveUpscaler
+    from progress_reporter import ProgressReporter
+
+    tmp = tempfile.mkdtemp()
+    runner = None
+    try:
+        worker = os.path.join(tmp, 'stub_daemon_worker.py')
+        with open(worker, 'w', encoding='utf-8') as fp:
+            fp.write(_STUB_DAEMON_STAGE_WORKER.replace('__WORKERS_DIR__', repr(_WORKERS_DIR)))
+        trace = os.path.join(tmp, 'trace.jsonl')
+
+        assert StageRunner().persistent is True, "worker integrato: persistente di default"
+        assert StageRunner(worker_script=worker).persistent is False, "worker_script custom: one-shot di default"
+        runner = StageRunner(worker_script=worker, timeout=60, persistent=True)
+        assert runner.persistent is True
+
+        a = np.arange(12, dtype=np.float32).reshape(3, 4)
+        b = np.ones((3, 4), dtype=np.float32)
+        res1 = runner.run('stub_shm', inputs={'a': a, 'b': b}, params={'trace': trace})
+        res2 = runner.run('stub_shm', inputs={'a': a, 'b': b}, params={'trace': trace})
+        assert np.array_equal(res1['outputs']['sum'], a + b)
+        assert np.array_equal(res2['outputs']['sum'], a + b)
+        with open(trace, 'r', encoding='utf-8') as fp:
+            recs = [json.loads(line) for line in fp if line.strip()]
+        assert len(recs) == 2
+        pid1, pid2 = int(recs[0]['pid']), int(recs[1]['pid'])
+        assert pid1 != os.getpid() and pid1 == pid2, "il figlio persistente deve essere riutilizzato tra stadi"
+        if os.name != 'nt':
+            assert _pid_alive(pid1), "il figlio persistente deve restare vivo tra uno stadio e l'altro"
+        for rec in recs:
+            for name in list(rec['input_names']) + list(rec['output_names']):
+                try:
+                    read_shm_array({'name': name, 'shape': [1], 'dtype': 'uint8'})
+                    raise AssertionError(f'segmento SharedMemory non ripulito: {name}')
+                except FileNotFoundError:
+                    pass
+
+        runner.close()
+        assert runner._proc is None
+        if os.name != 'nt':
+            assert _wait_pid_dead(pid1), "close() deve terminare fisicamente il processo figlio"
+
+        res3 = runner.run('stub_shm', inputs={'a': a, 'b': b}, params={'trace': trace})
+        assert np.array_equal(res3['outputs']['sum'], a + b)
+        with open(trace, 'r', encoding='utf-8') as fp:
+            recs = [json.loads(line) for line in fp if line.strip()]
+        pid3 = int(recs[-1]['pid'])
+        assert pid3 != pid1, "dopo close() il job successivo deve ripartire con un nuovo PID"
+        runner.close()
+        if os.name != 'nt':
+            assert _wait_pid_dead(pid3)
+
+        class RunnerEngine(StubEngine):
+            def __init__(self, stage_runner):
+                super().__init__(size=(256, 256))
+                self.stage_runner = stage_runner
+                self.closed = 0
+
+            def infer(self, image_u8=None, mask_u8=None, prompt="", **kwargs):
+                self.stage_runner.run(
+                    'stub_shm',
+                    inputs={'a': np.zeros((2, 2), np.float32), 'b': np.ones((2, 2), np.float32)},
+                    params={'trace': trace})
+                return super().infer(image_u8, mask_u8, prompt, **kwargs)
+
+            def close_stage_worker(self):
+                self.closed += 1
+                self.stage_runner.close()
+
+        engine = RunnerEngine(runner)
+        img = np.zeros((256, 256, 3), dtype=np.uint8)
+        mask = np.zeros((256, 256), dtype=np.uint8)
+        mask[100:120, 100:120] = 255
+
+        class WorkerStub(ImagePipelineWorker):
+            def __init__(self):
+                self.model_path = 'stub'
+                self.engine = engine
+                self.orchestrator = ImageAIOrchestrator(engine, AdaptiveUpscaler())
+                self._job_state = None
+                self.reporter = ProgressReporter()
+
+        w2 = WorkerStub()
+        w2.prepare_step(img.tobytes(), mask.tobytes(), shape=(256, 256, 3))
+        w2.infer_step(prompt='p')
+        with open(trace, 'r', encoding='utf-8') as fp:
+            child_pid = int([json.loads(l) for l in fp if l.strip()][-1]['pid'])
+        if os.name != 'nt':
+            assert _pid_alive(child_pid), "il figlio deve restare vivo durante il job (infer -> finish)"
+        w2.finish_step()
+        assert engine.closed == 1, f"finish_step deve chiamare close_stage_worker (chiamate: {engine.closed})"
+        if os.name != 'nt':
+            assert _wait_pid_dead(child_pid), "finish_step deve terminare fisicamente il processo figlio"
+        assert runner._proc is None
+        print("[OK] StageRunner persistente: PID riusato tra stadi, SHM senza leak, close/finish_step "
+              "terminano il figlio, nuovo PID al job successivo")
+    finally:
+        if runner is not None:
+            try:
+                runner.close()
+            except Exception:
+                pass
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _inverse_meshgrid_reference(normalizer, patch_rgba, frame):
+    """Copia della proiezione precedente (meshgrid 2D + trigonometria 2D) come riferimento bit-level."""
+    from image_pipeline.spherical_projection import EquirectangularProjection, _bilinear_sample
+
+    h, w = frame.orig_hw
+    out = frame.out_size
+    t = frame.tan_half_fov
+    patch = np.asarray(patch_rgba)
+    if patch.ndim == 2:
+        patch = patch[..., None]
+
+    edge = np.linspace(-t, t, 16, dtype=np.float64)
+    top = np.stack([edge, np.full_like(edge, t)], axis=-1)
+    bot = np.stack([edge, np.full_like(edge, -t)], axis=-1)
+    left = np.stack([np.full_like(edge, -t), edge], axis=-1)
+    right = np.stack([np.full_like(edge, t), edge], axis=-1)
+    pts = np.concatenate([top, bot, left, right], axis=0)
+
+    cand_rays = EquirectangularProjection.unproject_tangent_to_rays(pts[:, 0], pts[:, 1], frame)
+    cand_u, cand_v = EquirectangularProjection.rays_to_uv(cand_rays)
+    v_min = float(cand_v.min())
+    v_max = float(cand_v.max())
+
+    touches_pole = False
+    for pole_ray, pole_v in ((np.array([0.0, 0.0, 1.0]), 1.0), (np.array([0.0, 0.0, -1.0]), 0.0)):
+        _uu, _vv, valid = EquirectangularProjection.project_rays_to_tangent(pole_ray[None, :], frame)
+        if bool(valid[0]):
+            touches_pole = True
+            v_min = min(v_min, pole_v)
+            v_max = max(v_max, pole_v)
+
+    y_min_f = (1.0 - v_max) * float(h) - 0.5
+    y_max_f = (1.0 - v_min) * float(h) - 0.5
+    margin = 2
+    y0 = int(np.clip(int(np.floor(y_min_f)) - margin, 0, h))
+    y1 = int(np.clip(int(np.ceil(y_max_f)) + margin, 0, h))
+    if y1 <= y0:
+        y0, y1 = 0, h
+    if y0 == 0 or y1 == h:
+        touches_pole = True
+
+    if touches_pole:
+        cols_cand = np.arange(w, dtype=np.int64)
+        crosses_hint = False
+    else:
+        u_sorted = np.sort(cand_u)
+        gaps = np.diff(np.concatenate([u_sorted, [u_sorted[0] + 1.0]]))
+        max_gap_idx = int(np.argmax(gaps))
+        u_start = float(u_sorted[(max_gap_idx + 1) % len(u_sorted)])
+        u_end = float(u_sorted[max_gap_idx])
+        if u_end < u_start:
+            u_end += 1.0
+        span_u = u_end - u_start
+        if span_u >= 0.48:
+            cols_cand = np.arange(w, dtype=np.int64)
+            crosses_hint = False
+        else:
+            cx0 = int(np.floor(u_start * w)) - margin
+            cx1 = int(np.ceil(u_end * w)) + margin
+            cols_cand = np.mod(np.arange(cx0, cx1 + 1, dtype=np.int64), w)
+            crosses_hint = (cx0 < 0) or (cx1 >= w)
+
+    ys = np.arange(y0, y1, dtype=np.float32)
+    xs = cols_cand.astype(np.float32)
+    xs_g, ys_g = np.meshgrid(xs, ys)
+
+    u_g = (xs_g + np.float32(0.5)) / np.float32(w)
+    v_g = np.float32(1.0) - (ys_g + np.float32(0.5)) / np.float32(h)
+    theta_g = u_g * np.float32(2.0 * np.pi)
+    phi_g = (v_g - np.float32(0.5)) * np.float32(np.pi)
+    cos_phi = np.cos(phi_g)
+    rx = cos_phi * np.cos(theta_g)
+    ry = cos_phi * np.sin(theta_g)
+    rz = np.sin(phi_g)
+
+    f = frame.forward.astype(np.float32)
+    r = frame.right.astype(np.float32)
+    u_vec = frame.up.astype(np.float32)
+    dot = rx * f[0] + ry * f[1] + rz * f[2]
+    safe_dot = np.where(dot > np.float32(1e-6), dot, np.float32(1.0))
+    u_tan = (rx * r[0] + ry * r[1] + rz * r[2]) / safe_dot
+    v_tan = (rx * u_vec[0] + ry * u_vec[1] + rz * u_vec[2]) / safe_dot
+    t32 = np.float32(t)
+    in_frustum = (dot > np.float32(0.05)) & (np.abs(u_tan) <= t32) & (np.abs(v_tan) <= t32)
+
+    px = (u_tan / t32 + np.float32(1.0)) * np.float32(0.5 * (out - 1))
+    py = (np.float32(1.0) - v_tan / t32) * np.float32(0.5 * (out - 1))
+
+    valid_cols_local = in_frustum.any(axis=0)
+    local_idx = np.flatnonzero(valid_cols_local)
+    if local_idx.size == 0:
+        x0, x1, shift_x = 0, w, 0
+        eq_patch = np.zeros((y1 - y0, w, patch.shape[2]), dtype=patch.dtype)
+        return eq_patch, {'crop_coords': (x0, y0, x1, y1), 'shift_x': shift_x, 'full_shape': (h, w)}
+
+    if touches_pole or local_idx.size > w * 0.5:
+        x0, x1, shift_x = 0, w, 0
+        sub_idx = np.arange(w, dtype=np.int64)
+    else:
+        valid_global = cols_cand[local_idx]
+        crosses = crosses_hint and (not touches_pole) and (local_idx.size <= w * 0.5)
+        if not crosses and local_idx.size <= w * 0.5:
+            if (0 in valid_global) and ((w - 1) in valid_global):
+                crosses = True
+        if crosses:
+            shift_x = w // 2
+            shifted_valid = (valid_global + shift_x) % w
+            x0 = int(shifted_valid.min())
+            x1 = int(shifted_valid.max()) + 1
+            target_global = (np.arange(x0, x1, dtype=np.int64) - shift_x) % w
+            lut = {int(g): i for i, g in enumerate(cols_cand)}
+            sub_idx = np.array([lut[int(g)] for g in target_global], dtype=np.int64)
+        else:
+            shift_x = 0
+            x0 = int(valid_global.min())
+            x1 = int(valid_global.max()) + 1
+            lut = {int(g): i for i, g in enumerate(cols_cand)}
+            sub_idx = np.array([lut[int(g)] for g in range(x0, x1)], dtype=np.int64)
+
+    eq_patch = _bilinear_sample(patch, px[:, sub_idx], py[:, sub_idx], wrap_x=False)
+    eq_patch = eq_patch.copy()
+    eq_patch[~in_frustum[:, sub_idx]] = 0
+    return eq_patch, {'crop_coords': (x0, y0, x1, y1), 'shift_x': shift_x, 'full_shape': (h, w)}
+
+
+def test_spherical_inverse_1d_trig_matches_meshgrid():
+    """SphericalImageNormalizer.inverse con trigonometria 1D: stessa proiezione della versione
+    meshgrid (entro 1e-6) su equatore, wrap 0/360 e polo sud."""
+    from image_pipeline.spherical_projection import EquirectangularProjection, SphericalImageNormalizer
+
+    h, w = 512, 1024
+    rng = np.random.default_rng(23)
+    patch = rng.random((256, 256, 4)).astype(np.float32)
+    normalizer = SphericalImageNormalizer()
+
+    cases = {}
+    eq_mask = np.zeros((h, w), dtype=np.uint8)
+    eq_mask[240:280, 480:540] = 255
+    cases['equatore'] = eq_mask
+    wrap_mask = np.zeros((h, w), dtype=np.uint8)
+    wrap_mask[240:280, 0:40] = 255
+    wrap_mask[240:280, w - 40:w] = 255
+    cases['wrap_0_360'] = wrap_mask
+    pole_mask = np.zeros((h, w), dtype=np.uint8)
+    pole_mask[h - 30:h - 2, 300:700] = 255
+    cases['polo_sud'] = pole_mask
+
+    for label, mask in cases.items():
+        ys, xs = np.where(mask > 0)
+        frame = EquirectangularProjection.fit_tangent_frame(xs, ys, w, h, out_size=256)
+        eq_new, place_new = normalizer.inverse(patch, frame)
+        eq_old, place_old = _inverse_meshgrid_reference(normalizer, patch, frame)
+        assert place_new == place_old, f"{label}: placement diverge ({place_new} vs {place_old})"
+        assert eq_new.shape == eq_old.shape and eq_new.dtype == eq_old.dtype
+        assert np.allclose(eq_new, eq_old, rtol=1e-6, atol=1e-6), \
+            f"{label}: inverse 1D diverge dalla proiezione 2D (max {float(np.abs(eq_new - eq_old).max())})"
+    print("[OK] SphericalImageNormalizer.inverse 1D: identico alla proiezione meshgrid su equatore, "
+          "wrap 0/360 e polo sud")
+
+
+def _split_mask_components_legacy(mask_u8):
+    """Copia della versione precedente (RLE per riga + union-find) come riferimento esatto."""
+    arr = np.asarray(mask_u8)
+    if arr.ndim == 3:
+        arr = arr[..., 0]
+    if arr.ndim != 2 or arr.size == 0:
+        return []
+    mask = arr > 0
+    if not bool(mask.any()):
+        return []
+    h, w = mask.shape
+    parent = []
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    row_runs = []
+    for y in range(h):
+        idx = np.flatnonzero(mask[y])
+        runs = []
+        if idx.size:
+            breaks = np.flatnonzero(np.diff(idx) > 1)
+            starts = np.concatenate(([0], breaks + 1))
+            ends = np.concatenate((breaks + 1, [idx.size]))
+            for s, e in zip(starts, ends):
+                runs.append((len(parent), int(idx[s]), int(idx[e - 1]) + 1))
+                parent.append(len(parent))
+        row_runs.append(runs)
+
+    for y in range(h - 1):
+        upper, lower = row_runs[y], row_runs[y + 1]
+        i = j = 0
+        while i < len(upper) and j < len(lower):
+            _, au0, au1 = upper[i]
+            _, bu0, bu1 = lower[j]
+            if au1 <= bu0:
+                i += 1
+            elif bu1 <= au0:
+                j += 1
+            else:
+                union(upper[i][0], lower[j][0])
+                if au1 <= bu1:
+                    i += 1
+                else:
+                    j += 1
+
+    groups = {}
+    for y in range(h):
+        for run_id, x0, x1 in row_runs[y]:
+            groups.setdefault(find(run_id), []).append((y, x0, x1))
+
+    components = []
+    for runs in groups.values():
+        runs = tuple(sorted(runs))
+        ys = [r[0] for r in runs]
+        bbox = (min(ys), max(ys) + 1, min(r[1] for r in runs), max(r[2] for r in runs))
+        components.append({'bbox': bbox, 'runs': runs})
+    components.sort(key=lambda c: (-(c['bbox'][1] - c['bbox'][0]) * (c['bbox'][3] - c['bbox'][2]),
+                                   c['bbox'][0], c['bbox'][2]))
+    return components
+
+
+def test_split_mask_components_cv2_matches_legacy():
+    """split_mask_components con cv2.connectedComponentsWithStats: bbox/runs/ordine identici
+    alla versione precedente su componenti multiple, concave, con isole interne e diagonali."""
+    from image_pipeline.mask_ops import split_mask_components
+
+    # Componente concava con buco (isola interna) + blob separati + pixel diagonali
+    mask = np.zeros((64, 80), dtype=np.uint8)
+    mask[2:60, 2:76] = 255
+    mask[14:48, 14:64] = 0          # foro interno
+    mask[24:34, 24:34] = 255        # isola interna (componente separata)
+    mask[38:44, 46:58] = 255        # seconda isola interna
+    mask[18:52, 30:31] = 0          # spacco verticale che apre la concavità
+    mask[0, 79] = 255               # pixel angolare (diagonale rispetto al contorno)
+    mask[63, 0] = 255
+    comps = split_mask_components(mask)
+    legacy = _split_mask_components_legacy(mask)
+    assert comps == legacy, "bbox/runs/ordine divergono dalla versione precedente"
+    assert comps == split_mask_components(mask), "ordering non deterministico"
+    for c in comps:
+        y0, y1, x0, x1 = c['bbox']
+        assert c['runs'] == tuple(sorted(c['runs']))
+        assert all(y0 <= ry < y1 and x0 <= rx0 < rx1 <= x1 for ry, rx0, rx1 in c['runs'])
+
+    # Diagonali separate (4-connettività) + tie-break top-left a parità di area
+    diag = np.zeros((24, 32), dtype=np.uint8)
+    diag[4, 4] = 255
+    diag[5, 5] = 255
+    diag[4, 20] = 255
+    diag[5, 21] = 255
+    diag_comps = split_mask_components(diag)
+    assert len(diag_comps) == 4
+    assert diag_comps == _split_mask_components_legacy(diag)
+    assert diag_comps == split_mask_components(diag)
+    assert split_mask_components(np.zeros((8, 8), dtype=np.uint8)) == []
+    print("[OK] split_mask_components (cv2): bbox/runs/ordine identici alla versione RLE su componenti "
+          "concave, isole interne, diagonali e tie-break")
+
+
 def main():
     tests = [
         test_tone_mapper_hdr_max_rgb_preserves_chroma,
@@ -3453,6 +3934,9 @@ def main():
         test_precomputed_dist_out_match_grain_and_build_patch_rgba_identical,
         test_prepare_local_inpainting_no_full_copy_and_independent_crops,
         test_shm_open_array_unlink_and_stage_runner,
+        test_stage_runner_persistent_daemon_reuse_and_close,
+        test_spherical_inverse_1d_trig_matches_meshgrid,
+        test_split_mask_components_cv2_matches_legacy,
     ]
     failures = 0
     for t in tests:

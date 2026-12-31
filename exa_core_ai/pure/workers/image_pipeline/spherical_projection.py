@@ -297,21 +297,20 @@ def _bilinear_sample(img, xs, ys, wrap_x=True):
     xf = np.floor(xs)
     if wrap_x:
         fx = (xs - xf).astype(np.float32)
-        x0 = xf.astype(np.int64)
-        x0i = np.mod(x0, w)
-        x1i = np.mod(x0 + 1, w)
+        x0i = np.mod(xf.astype(np.int32), np.int32(w))
+        x1i = np.mod(x0i + np.int32(1), np.int32(w))
     else:
         xs_c = np.clip(xs, 0.0, float(w - 1))
         xf = np.floor(xs_c)
         fx = (xs_c - xf).astype(np.float32)
-        x0i = xf.astype(np.int64)
-        x1i = np.minimum(x0i + 1, w - 1)
+        x0i = xf.astype(np.int32)
+        x1i = np.minimum(x0i + np.int32(1), np.int32(w - 1))
 
     ys_c = np.clip(ys, 0.0, float(h - 1))
     yf = np.floor(ys_c)
     fy = (ys_c - yf).astype(np.float32)
-    y0i = yf.astype(np.int64)
-    y1i = np.minimum(y0i + 1, h - 1)
+    y0i = yf.astype(np.int32)
+    y1i = np.minimum(y0i + np.int32(1), np.int32(h - 1))
 
     y_lo = max(0, int(yf.min()))
     y_hi = min(h - 1, max(int(np.ceil(float(ys_c.max()))), int(y1i.max())))
@@ -320,30 +319,36 @@ def _bilinear_sample(img, xs, ys, wrap_x=True):
         strip = np.ascontiguousarray(strip)
 
     map_x0 = np.ascontiguousarray(x0i.astype(np.float32))
-    map_y0 = np.ascontiguousarray((y0i - y_lo).astype(np.float32))
+    map_y0 = np.ascontiguousarray((y0i - np.int32(y_lo)).astype(np.float32))
     map_x1 = np.ascontiguousarray(x1i.astype(np.float32))
-    map_y1 = np.ascontiguousarray((y1i - y_lo).astype(np.float32))
+    map_y1 = np.ascontiguousarray((y1i - np.int32(y_lo)).astype(np.float32))
 
     w00 = ((np.float32(1.0) - fx) * (np.float32(1.0) - fy))
     w10 = (fx * (np.float32(1.0) - fy))
     w01 = ((np.float32(1.0) - fx) * fy)
     w11 = (fx * fy)
 
-    def _weighted(arr, weight):
-        if arr.ndim == 3:
-            weight = weight[..., None]
-        term = arr.astype(np.float32)
-        term *= weight
-        return term
+    # Accumulatore float32 + un solo buffer temporaneo riutilizzato (stessa formula
+    # e stesso ordine di somma: bit a bit identico al campionamento analitico).
+    if src.ndim == 3:
+        out = np.empty(fx.shape + (src.shape[2],), dtype=np.float32)
+    else:
+        out = np.empty(fx.shape, dtype=np.float32)
+    tmp = np.empty_like(out)
 
-    out = _weighted(cv2.remap(strip, map_x0, map_y0, cv2.INTER_NEAREST,
-                              borderMode=cv2.BORDER_REPLICATE), w00)
-    out += _weighted(cv2.remap(strip, map_x1, map_y0, cv2.INTER_NEAREST,
-                               borderMode=cv2.BORDER_REPLICATE), w10)
-    out += _weighted(cv2.remap(strip, map_x0, map_y1, cv2.INTER_NEAREST,
-                               borderMode=cv2.BORDER_REPLICATE), w01)
-    out += _weighted(cv2.remap(strip, map_x1, map_y1, cv2.INTER_NEAREST,
-                               borderMode=cv2.BORDER_REPLICATE), w11)
+    def _add_term(map_x, map_y, weight, target):
+        remapped = cv2.remap(strip, map_x, map_y, cv2.INTER_NEAREST,
+                             borderMode=cv2.BORDER_REPLICATE)
+        w = weight[..., None] if remapped.ndim == 3 else weight
+        np.multiply(remapped, w, out=target)
+
+    _add_term(map_x0, map_y0, w00, out)
+    _add_term(map_x1, map_y0, w10, tmp)
+    out += tmp
+    _add_term(map_x0, map_y1, w01, tmp)
+    out += tmp
+    _add_term(map_x1, map_y1, w11, tmp)
+    out += tmp
 
     if src_dtype == np.float32:
         result = out.astype(np.float32)
@@ -453,18 +458,22 @@ class SphericalImageNormalizer:
                 crosses_hint = (cx0 < 0) or (cx1 >= w)
 
         # 3) Proiezione in float32 sulla sola finestra [y0:y1, cols_cand].
+        # Trigonometria solo su due vettori 1D: rx/ry nascono per broadcasting, rz resta
+        # vettoriale (nessuna matrice 2D rz allocata; stesso risultato float32).
         ys = np.arange(y0, y1, dtype=np.float32)
         xs = cols_cand.astype(np.float32)
-        xs_g, ys_g = np.meshgrid(xs, ys)
+        u_1d = (xs + np.float32(0.5)) / np.float32(w)
+        v_1d = np.float32(1.0) - (ys + np.float32(0.5)) / np.float32(h)
+        theta_1d = u_1d * np.float32(2.0 * np.pi)
+        phi_1d = (v_1d - np.float32(0.5)) * np.float32(np.pi)
+        cos_theta = np.cos(theta_1d)
+        sin_theta = np.sin(theta_1d)
+        cos_phi = np.cos(phi_1d)
+        sin_phi = np.sin(phi_1d)
 
-        u_g = (xs_g + np.float32(0.5)) / np.float32(w)
-        v_g = np.float32(1.0) - (ys_g + np.float32(0.5)) / np.float32(h)
-        theta_g = u_g * np.float32(2.0 * np.pi)
-        phi_g = (v_g - np.float32(0.5)) * np.float32(np.pi)
-        cos_phi = np.cos(phi_g)
-        rx = cos_phi * np.cos(theta_g)
-        ry = cos_phi * np.sin(theta_g)
-        rz = np.sin(phi_g)
+        rx = cos_phi[:, None] * cos_theta[None, :]
+        ry = cos_phi[:, None] * sin_theta[None, :]
+        rz = sin_phi[:, None]
 
         f = frame.forward.astype(np.float32)
         r = frame.right.astype(np.float32)
