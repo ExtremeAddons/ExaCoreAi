@@ -47,6 +47,16 @@ except ImportError:
     from ..projection import resolve_projection, resolve_spherical_options
 
 
+def _hardware_policy():
+    """ExecutionPolicy dal profilo hardware (delega a ort_session.resolve_hardware_policy)."""
+    try:
+        from ort_session import resolve_hardware_policy
+    except ImportError:
+        from ..ort_session import resolve_hardware_policy
+    _profile, policy = resolve_hardware_policy()
+    return policy
+
+
 class ImageAIOrchestrator:
     """Orchestrazione completa: HDR, crop & stitch, downscale/upscale e inference del modello."""
 
@@ -321,11 +331,11 @@ class ImageAIOrchestrator:
 
     @staticmethod
     def _adaptive_max_tangent_size(engine_options, height):
-        """Tetto max_tangent_size: esplicito se passato, altrimenti 4096 per tutte le risoluzioni."""
+        """Tetto max_tangent_size: esplicito se passato, altrimenti quello della policy hardware."""
         explicit = (engine_options or {}).get('max_tangent_size')
         if explicit:
             return int(explicit)
-        return 4096
+        return int(_hardware_policy().max_tangent_size)
 
     def _component_region_specs(self, comp, cfg):
         """Specifiche di lavorazione (crop/maschera/frame) per UNA componente.

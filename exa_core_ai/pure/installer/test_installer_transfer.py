@@ -47,11 +47,18 @@ if _PARENT_ROOT not in sys.path:
 from exa_core_ai.pure.installer import (  # noqa: E402
     config_reader,
     dependency_manager,
+    dependency_registry,
     downloader,
     extractor,
+    graphic_scanner,
     http_client,
     local_config_writer,
     orchestrator,
+)
+from exa_core_ai.pure.installer.graphic_scanner import (  # noqa: E402
+    HardwareProfile,
+    ProGraphicScanner,
+    resolve_execution_policy,
 )
 from exa_core_ai.pure.installer.http_client import (  # noqa: E402
     DnsResolutionError,
@@ -2152,6 +2159,446 @@ class ExtractorTests(unittest.TestCase):
             [name for name in os.listdir(self.tmp_dir) if name.startswith(".staging_")],
             [],
         )
+
+
+class HardwareScannerPolicyTests(unittest.TestCase):
+    """Profilo hardware multipiattaforma, ExecutionPolicy e pin dipendenze per piattaforma."""
+
+    def setUp(self):
+        ProGraphicScanner.clear_cache()
+
+    def tearDown(self):
+        ProGraphicScanner.clear_cache()
+
+    def test_hardware_profile_positional_backcompat_and_to_dict(self):
+        profile = HardwareProfile('linux', 'cpu')
+        self.assertEqual(profile.os_type, 'linux')
+        self.assertEqual(profile.compute_backend, 'cpu')
+        data = profile.to_dict()
+        self.assertEqual(data['arch'], 'unknown')
+        self.assertFalse(data['unified_memory'])
+        self.assertEqual(data['device_id'], 0)
+
+    def test_windows_registry_vram_map_qword_and_binary(self):
+        import types
+
+        subkeys = ['Properties', '0000', '0001', '0002', '0003']
+        values = {
+            ('0000', 'DriverDesc'): 'Intel(R) UHD Graphics',
+            ('0000', 'HardwareInformation.qwMemorySize'): 1073741824,
+            ('0001', 'DriverDesc'): 'AMD Radeon RX 6800 XT',
+            ('0001', 'HardwareInformation.qwMemorySize'): (16384 * 1024 * 1024).to_bytes(8, 'little'),
+            ('0002', 'DriverDesc'): 'Zero VRAM GPU',
+            ('0002', 'HardwareInformation.qwMemorySize'): 0,
+            ('0003', 'DriverDesc'): 'No Size GPU',
+        }
+        fake = types.ModuleType('winreg')
+        fake.HKEY_LOCAL_MACHINE = object()
+        fake.KEY_READ = 1
+        fake.OpenKey = lambda key, sub, reserved=0, access=0: (key, sub)
+        fake.CloseKey = lambda key: None
+
+        def _enum_key(key, index):
+            if index >= len(subkeys):
+                raise OSError('no more subkeys')
+            return subkeys[index]
+
+        def _query_value(key, name):
+            sub = key[1].split('\\')[-1]
+            if (sub, name) in values:
+                return values[(sub, name)], 1
+            raise OSError('missing value')
+
+        fake.EnumKey = _enum_key
+        fake.QueryValueEx = _query_value
+        with mock.patch.dict(sys.modules, {'winreg': fake}):
+            vram_map = ProGraphicScanner._windows_registry_vram_map()
+        self.assertEqual(vram_map, {
+            'intel(r) uhd graphics': 1024,
+            'amd radeon rx 6800 xt': 16384,
+        })
+
+    def test_windows_powershell_json_multigpu_selects_discrete(self):
+        payload = json.dumps([
+            {'Name': 'Intel(R) UHD Graphics 620', 'AdapterRAM': 1073741824},
+            {'Name': 'AMD Radeon RX 6600', 'AdapterRAM': 8 * 1024 * 1024 * 1024},
+            {'Name': 'Microsoft Basic Display Adapter', 'AdapterRAM': 0},
+        ])
+        gpus = ProGraphicScanner._parse_windows_gpu_json(payload)
+        self.assertEqual([g['name'] for g in gpus], [
+            'Intel(R) UHD Graphics 620',
+            'AMD Radeon RX 6600',
+        ])
+        self.assertEqual(gpus[1]['vram_mb'], 8192)
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='AMD64'), \
+             mock.patch.object(ProGraphicScanner, '_windows_ram_mb', return_value=16384), \
+             mock.patch.object(ProGraphicScanner, '_get_cuda_driver_version', return_value=0), \
+             mock.patch.object(ProGraphicScanner, '_windows_registry_vram_map', return_value={}), \
+             mock.patch.object(ProGraphicScanner, '_run_system_query', return_value=payload):
+            profile = ProGraphicScanner._scan_windows()
+        self.assertEqual(profile.os_type, 'windows')
+        self.assertEqual(profile.compute_backend, 'directml')
+        self.assertEqual(profile.device_id, 1)
+        self.assertEqual(profile.vram_total_mb, 8192)
+        self.assertEqual(profile.ram_total_mb, 16384)
+        self.assertIn('Radeon', profile.primary_gpu_name)
+        policy = resolve_execution_policy(profile)
+        self.assertEqual(policy.preferred_providers[0], 'DmlExecutionProvider')
+        self.assertEqual(policy.device_id, 1)
+        self.assertTrue(policy.disable_mem_pattern)
+        self.assertFalse(policy.persistent_stage_worker)
+        self.assertEqual(policy.max_tangent_size, 2048)
+
+        # AMD 16 GB con AdapterRAM troncato a 4095 MB: la VRAM reale arriva dal registro.
+        payload_truncated = json.dumps([
+            {'Name': 'Intel(R) UHD Graphics 620', 'AdapterRAM': 1073741824},
+            {'Name': 'AMD Radeon RX 6800 XT', 'AdapterRAM': 4095 * 1024 * 1024},
+        ])
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='AMD64'), \
+             mock.patch.object(ProGraphicScanner, '_windows_ram_mb', return_value=32768), \
+             mock.patch.object(ProGraphicScanner, '_get_cuda_driver_version', return_value=0), \
+             mock.patch.object(ProGraphicScanner, '_windows_registry_vram_map',
+                               return_value={'amd radeon rx 6800': 16384}), \
+             mock.patch.object(ProGraphicScanner, '_run_system_query', return_value=payload_truncated):
+            profile = ProGraphicScanner._scan_windows()
+        self.assertEqual(profile.compute_backend, 'directml')
+        self.assertEqual(profile.device_id, 1)
+        self.assertEqual(profile.vram_total_mb, 16384)
+        policy = resolve_execution_policy(profile)
+        self.assertEqual(policy.max_tangent_size, 4096)
+
+    def test_windows_cuda_valid_parses_vram_and_prefers_nvidia(self):
+        # AdapterRAM uint32 troncato a 4095 MB; Intel a indice 0, NVIDIA RTX a indice 1.
+        payload = json.dumps([
+            {'Name': 'Intel(R) UHD Graphics', 'AdapterRAM': 1073741824},
+            {'Name': 'NVIDIA GeForce RTX 4080', 'AdapterRAM': 4095 * 1024 * 1024},
+        ])
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='AMD64'), \
+             mock.patch.object(ProGraphicScanner, '_windows_ram_mb', return_value=32768), \
+             mock.patch.object(ProGraphicScanner, '_get_cuda_driver_version', return_value=13000), \
+             mock.patch.object(ProGraphicScanner, '_windows_registry_vram_map', return_value={}), \
+             mock.patch.object(ProGraphicScanner, '_query_nvidia_vram_mb', return_value=16384), \
+             mock.patch.object(ProGraphicScanner, '_run_system_query', return_value=payload):
+            profile = ProGraphicScanner._scan_windows()
+        self.assertEqual(profile.compute_backend, 'cuda13')
+        self.assertEqual(profile.arch, 'x86_64')
+        self.assertEqual(profile.device_id, 0)
+        self.assertEqual(profile.vram_total_mb, 16384)
+        self.assertIn('RTX', profile.primary_gpu_name)
+        policy = resolve_execution_policy(profile)
+        self.assertEqual(policy.preferred_providers[0], 'CUDAExecutionProvider')
+        self.assertTrue(policy.persistent_stage_worker)
+        self.assertFalse(policy.arena_shrinkage)
+        self.assertEqual(policy.max_tangent_size, 4096)
+
+        # Stessa GPU senza nvidia-smi ma con VRAM dal registro di Windows.
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='AMD64'), \
+             mock.patch.object(ProGraphicScanner, '_windows_ram_mb', return_value=32768), \
+             mock.patch.object(ProGraphicScanner, '_get_cuda_driver_version', return_value=13000), \
+             mock.patch.object(ProGraphicScanner, '_windows_registry_vram_map',
+                               return_value={'nvidia geforce rtx 4080': 16384}), \
+             mock.patch.object(ProGraphicScanner, '_query_nvidia_vram_mb', return_value=0), \
+             mock.patch.object(ProGraphicScanner, '_run_system_query', return_value=payload):
+            profile = ProGraphicScanner._scan_windows()
+        self.assertEqual(profile.device_id, 0)
+        self.assertEqual(profile.vram_total_mb, 16384)
+        self.assertEqual(resolve_execution_policy(profile).max_tangent_size, 4096)
+
+    @staticmethod
+    def _mac_query(rosetta='0', mem_bytes=0, displays_json=''):
+        def query(cmd, timeout=4.0):
+            joined = ' '.join(str(part) for part in cmd)
+            if 'sysctl.proc_translated' in joined:
+                return rosetta + '\n'
+            if 'hw.memsize' in joined:
+                return str(mem_bytes) + '\n'
+            if 'SPDisplaysDataType' in joined:
+                return displays_json
+            return ''
+        return query
+
+    def test_macos_apple_silicon_profile_and_policy(self):
+        displays = json.dumps({'SPDisplaysDataType': [
+            {'sppci_model': 'Apple M2 Pro', 'sppci_vendor': 'Apple'},
+        ]})
+        query = self._mac_query('0', 32 * 1024 * 1024 * 1024, displays)
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='arm64'), \
+             mock.patch.object(graphic_scanner.platform, 'mac_ver',
+                               return_value=('14.5', ('', '', ''), '')), \
+             mock.patch.object(ProGraphicScanner, '_run_system_query', side_effect=query):
+            profile = ProGraphicScanner._scan_macos()
+        self.assertEqual(profile.compute_backend, 'silicon')
+        self.assertEqual(profile.arch, 'arm64')
+        self.assertTrue(profile.unified_memory)
+        self.assertFalse(profile.is_rosetta)
+        self.assertEqual(profile.ram_total_mb, 32 * 1024)
+        self.assertEqual(profile.vram_total_mb, int(32 * 1024 * 0.65))
+        self.assertIn('Apple', profile.primary_gpu_name)
+        policy = resolve_execution_policy(profile)
+        self.assertEqual(policy.preferred_providers[0], 'CoreMLExecutionProvider')
+        self.assertEqual(policy.coreml_compute_units, 'CPUAndGPU')
+        self.assertTrue(policy.persistent_stage_worker)
+        self.assertEqual(policy.max_tangent_size, 4096)
+        self.assertEqual((policy.upscaler_tile_2x, policy.upscaler_tile_4x), (384, 256))
+
+    def test_macos_rosetta_reports_arm64_silicon(self):
+        displays = json.dumps({'SPDisplaysDataType': [
+            {'sppci_model': 'Apple M1', 'sppci_vendor': 'Apple'},
+        ]})
+        query = self._mac_query('1', 16 * 1024 * 1024 * 1024, displays)
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='x86_64'), \
+             mock.patch.object(graphic_scanner.platform, 'mac_ver',
+                               return_value=('14.0', ('', '', ''), '')), \
+             mock.patch.object(ProGraphicScanner, '_run_system_query', side_effect=query):
+            profile = ProGraphicScanner._scan_macos()
+        self.assertEqual(profile.compute_backend, 'silicon')
+        self.assertEqual(profile.arch, 'arm64')
+        self.assertTrue(profile.is_rosetta)
+        self.assertTrue(profile.unified_memory)
+        self.assertEqual(profile.ram_total_mb, 16 * 1024)
+        self.assertEqual(profile.vram_total_mb, int(16 * 1024 * 0.65))
+        policy = resolve_execution_policy(profile)
+        self.assertEqual(policy.preferred_providers[0], 'CoreMLExecutionProvider')
+        self.assertFalse(policy.persistent_stage_worker)
+        self.assertEqual(policy.max_tangent_size, 2048)
+        self.assertEqual((policy.upscaler_tile_2x, policy.upscaler_tile_4x), (256, 192))
+
+    def test_macos_intel_amd_coreml_and_nvidia_cpu(self):
+        amd_displays = json.dumps({'SPDisplaysDataType': [
+            {'sppci_model': 'AMD Radeon Pro 5500M', 'sppci_vendor': 'AMD', 'spdisplays_vram': '4 GB'},
+        ]})
+        query = self._mac_query('0', 16 * 1024 * 1024 * 1024, amd_displays)
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='x86_64'), \
+             mock.patch.object(graphic_scanner.platform, 'mac_ver',
+                               return_value=('13.6', ('', '', ''), '')), \
+             mock.patch.object(ProGraphicScanner, '_run_system_query', side_effect=query):
+            profile = ProGraphicScanner._scan_macos()
+        self.assertEqual(profile.compute_backend, 'coreml')
+        self.assertEqual(profile.arch, 'x86_64')
+        self.assertFalse(profile.unified_memory)
+        self.assertEqual(profile.vram_total_mb, 4096)
+        policy = resolve_execution_policy(profile)
+        self.assertEqual(policy.preferred_providers[0], 'CoreMLExecutionProvider')
+        self.assertEqual(policy.coreml_compute_units, 'CPUAndGPU')
+        self.assertFalse(policy.persistent_stage_worker)
+        self.assertEqual(policy.max_tangent_size, 2048)
+
+        nvidia_displays = json.dumps({'SPDisplaysDataType': [
+            {'sppci_model': 'NVIDIA GeForce GT 750M', 'sppci_vendor': 'NVIDIA'},
+        ]})
+        query = self._mac_query('0', 8 * 1024 * 1024 * 1024, nvidia_displays)
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='x86_64'), \
+             mock.patch.object(graphic_scanner.platform, 'mac_ver',
+                               return_value=('13.6', ('', '', ''), '')), \
+             mock.patch.object(ProGraphicScanner, '_run_system_query', side_effect=query):
+            profile = ProGraphicScanner._scan_macos()
+        self.assertEqual(profile.compute_backend, 'cpu')
+        policy = resolve_execution_policy(profile)
+        self.assertEqual(policy.preferred_providers, ['CPUExecutionProvider'])
+        self.assertFalse(policy.persistent_stage_worker)
+        self.assertEqual(policy.max_tangent_size, 2048)
+        self.assertEqual((policy.upscaler_tile_2x, policy.upscaler_tile_4x), (256, 192))
+
+        # AMD su macOS < 12: niente CoreML, si ricade su CPU.
+        query = self._mac_query('0', 16 * 1024 * 1024 * 1024, amd_displays)
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='x86_64'), \
+             mock.patch.object(graphic_scanner.platform, 'mac_ver',
+                               return_value=('11.7', ('', '', ''), '')), \
+             mock.patch.object(ProGraphicScanner, '_run_system_query', side_effect=query):
+            profile = ProGraphicScanner._scan_macos()
+        self.assertEqual(profile.compute_backend, 'cpu')
+
+    def test_linux_nvidia_cuda_vram(self):
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='x86_64'), \
+             mock.patch.object(ProGraphicScanner, '_linux_ram_mb', return_value=32768), \
+             mock.patch.object(ProGraphicScanner, '_linux_gpus', return_value=[
+                 {'name': 'Intel', 'vendor': 'intel', 'vram_mb': 0},
+                 {'name': 'Nvidia', 'vendor': 'nvidia', 'vram_mb': 0}]), \
+             mock.patch.object(ProGraphicScanner, '_get_cuda_driver_version', return_value=12000), \
+             mock.patch.object(ProGraphicScanner, '_query_nvidia_vram_mb', return_value=24576):
+            profile = ProGraphicScanner._scan_linux()
+        self.assertEqual(profile.os_type, 'linux')
+        self.assertEqual(profile.compute_backend, 'cuda12')
+        self.assertEqual(profile.device_id, 0)  # indice ordinale tra le sole GPU NVIDIA
+        self.assertEqual(profile.vram_total_mb, 24576)
+        self.assertEqual(profile.ram_total_mb, 32768)
+        policy = resolve_execution_policy(profile)
+        self.assertEqual(policy.preferred_providers[0], 'CUDAExecutionProvider')
+        self.assertTrue(policy.persistent_stage_worker)
+        self.assertEqual(policy.max_tangent_size, 4096)
+
+        with mock.patch.object(ProGraphicScanner, '_run_system_query', return_value=''):
+            self.assertEqual(ProGraphicScanner._linux_nvidia_vram_mb(), 0)
+        with mock.patch.object(ProGraphicScanner, '_run_system_query', return_value='16384\n'):
+            self.assertEqual(ProGraphicScanner._linux_nvidia_vram_mb(), 16384)
+
+    def test_linux_rocm_and_openvino(self):
+        gpus = [
+            {'name': 'Intel', 'vendor': 'intel', 'vram_mb': 512},
+            {'name': 'AMD', 'vendor': 'amd', 'vram_mb': 16384},
+        ]
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='x86_64'), \
+             mock.patch.object(ProGraphicScanner, '_linux_ram_mb', return_value=32768), \
+             mock.patch.object(ProGraphicScanner, '_linux_gpus', return_value=gpus), \
+             mock.patch.object(ProGraphicScanner, '_get_cuda_driver_version', return_value=0), \
+             mock.patch.object(ProGraphicScanner, '_has_linux_rocm', return_value=True):
+            profile = ProGraphicScanner._scan_linux()
+        self.assertEqual(profile.compute_backend, 'rocm')
+        self.assertEqual(profile.device_id, 0)
+        self.assertEqual(profile.vram_total_mb, 16384)
+        policy = resolve_execution_policy(profile)
+        self.assertEqual(policy.preferred_providers[0], 'ROCMExecutionProvider')
+        self.assertEqual(policy.device_id, 0)
+        self.assertTrue(policy.persistent_stage_worker)
+        self.assertEqual(policy.max_tangent_size, 4096)
+
+        # Due AMD: sceglie quella con piu' VRAM; device_id e' l'indice ordinale tra le AMD.
+        two_amd = [
+            {'name': 'Intel', 'vendor': 'intel', 'vram_mb': 512},
+            {'name': 'AMD', 'vendor': 'amd', 'vram_mb': 8192},
+            {'name': 'AMD', 'vendor': 'amd', 'vram_mb': 16384},
+        ]
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='x86_64'), \
+             mock.patch.object(ProGraphicScanner, '_linux_ram_mb', return_value=32768), \
+             mock.patch.object(ProGraphicScanner, '_linux_gpus', return_value=two_amd), \
+             mock.patch.object(ProGraphicScanner, '_get_cuda_driver_version', return_value=0), \
+             mock.patch.object(ProGraphicScanner, '_has_linux_rocm', return_value=True):
+            profile = ProGraphicScanner._scan_linux()
+        self.assertEqual(profile.compute_backend, 'rocm')
+        self.assertEqual(profile.device_id, 1)
+        self.assertEqual(profile.vram_total_mb, 16384)
+
+        with mock.patch.object(graphic_scanner.platform, 'machine', return_value='aarch64'), \
+             mock.patch.object(ProGraphicScanner, '_linux_ram_mb', return_value=8192), \
+             mock.patch.object(ProGraphicScanner, '_linux_gpus', return_value=[
+                 {'name': 'Intel', 'vendor': 'intel', 'vram_mb': 512}]), \
+             mock.patch.object(ProGraphicScanner, '_get_cuda_driver_version', return_value=0):
+            profile = ProGraphicScanner._scan_linux()
+        self.assertEqual(profile.compute_backend, 'openvino')
+        self.assertEqual(profile.arch, 'arm64')
+        policy = resolve_execution_policy(profile)
+        self.assertEqual(policy.preferred_providers[0], 'OpenVINOExecutionProvider')
+        self.assertFalse(policy.persistent_stage_worker)
+        self.assertEqual(policy.max_tangent_size, 2048)
+
+    def test_execution_policy_matrix(self):
+        cuda_high = resolve_execution_policy(
+            HardwareProfile('windows', 'cuda12', vram_total_mb=12288, device_id=1))
+        self.assertEqual(cuda_high.preferred_providers[0], 'CUDAExecutionProvider')
+        self.assertEqual(cuda_high.device_id, 1)
+        self.assertTrue(cuda_high.persistent_stage_worker)
+        self.assertFalse(cuda_high.arena_shrinkage)
+        self.assertEqual(cuda_high.max_tangent_size, 4096)
+        self.assertEqual((cuda_high.upscaler_tile_2x, cuda_high.upscaler_tile_4x), (384, 256))
+
+        cuda_unknown = resolve_execution_policy(HardwareProfile('linux', 'cuda13', vram_total_mb=0))
+        self.assertTrue(cuda_unknown.persistent_stage_worker)
+        self.assertEqual(cuda_unknown.max_tangent_size, 4096)
+
+        cuda_low = resolve_execution_policy(
+            HardwareProfile('windows', 'cuda12', vram_total_mb=6144, device_id=1))
+        self.assertFalse(cuda_low.persistent_stage_worker)
+        self.assertTrue(cuda_low.arena_shrinkage)
+        self.assertEqual(cuda_low.max_tangent_size, 2048)
+        self.assertEqual((cuda_low.upscaler_tile_2x, cuda_low.upscaler_tile_4x), (256, 192))
+
+        dml_high = resolve_execution_policy(
+            HardwareProfile('windows', 'directml', vram_total_mb=12000, device_id=2))
+        self.assertEqual(dml_high.preferred_providers[0], 'DmlExecutionProvider')
+        self.assertEqual(dml_high.device_id, 2)
+        self.assertTrue(dml_high.disable_mem_pattern)
+        self.assertFalse(dml_high.persistent_stage_worker)
+        self.assertEqual(dml_high.max_tangent_size, 4096)
+        dml_low = resolve_execution_policy(
+            HardwareProfile('windows', 'directml', vram_total_mb=4096, device_id=2))
+        self.assertEqual(dml_low.max_tangent_size, 2048)
+        self.assertEqual((dml_low.upscaler_tile_2x, dml_low.upscaler_tile_4x), (256, 192))
+
+        coreml = resolve_execution_policy(HardwareProfile('macos', 'coreml', ram_total_mb=32768))
+        self.assertEqual(coreml.preferred_providers[0], 'CoreMLExecutionProvider')
+        self.assertEqual(coreml.coreml_compute_units, 'CPUAndGPU')
+        self.assertFalse(coreml.persistent_stage_worker)
+        self.assertEqual(coreml.max_tangent_size, 2048)
+        self.assertEqual((coreml.upscaler_tile_2x, coreml.upscaler_tile_4x), (256, 192))
+
+        rocm_low = resolve_execution_policy(
+            HardwareProfile('linux', 'rocm', vram_total_mb=8192, device_id=1))
+        self.assertEqual(rocm_low.preferred_providers[0], 'ROCMExecutionProvider')
+        self.assertEqual(rocm_low.device_id, 1)
+        self.assertFalse(rocm_low.persistent_stage_worker)
+        self.assertEqual(rocm_low.max_tangent_size, 2048)
+
+        openvino = resolve_execution_policy(HardwareProfile('linux', 'openvino', device_id=1))
+        self.assertEqual(openvino.preferred_providers, [
+            'OpenVINOExecutionProvider', 'CPUExecutionProvider'])
+        self.assertFalse(openvino.persistent_stage_worker)
+        self.assertEqual(openvino.max_tangent_size, 2048)
+
+        cpu = resolve_execution_policy(HardwareProfile('macos', 'cpu'))
+        self.assertEqual(cpu.preferred_providers, ['CPUExecutionProvider'])
+        self.assertFalse(cpu.persistent_stage_worker)
+        self.assertEqual(cpu.max_tangent_size, 2048)
+        self.assertEqual((cpu.upscaler_tile_2x, cpu.upscaler_tile_4x), (256, 192))
+
+    def test_dependency_registry_platform_specific_onnxruntime(self):
+        registry = dependency_registry.DependencyRegistry
+        mac_intel = HardwareProfile('macos', 'coreml', arch='x86_64', is_rosetta=False)
+        self.assertEqual(
+            registry.get_install_instructions(mac_intel, 'onnxruntime')['pkg'],
+            'onnxruntime<=1.19.2',
+        )
+        mac_intel_cpu = HardwareProfile('macos', 'cpu', arch='x86_64', is_rosetta=False)
+        self.assertEqual(
+            registry.get_install_instructions(mac_intel_cpu, 'onnxruntime')['pkg'],
+            'onnxruntime<=1.19.2',
+        )
+        mac_rosetta = HardwareProfile('macos', 'silicon', arch='arm64', is_rosetta=True)
+        self.assertEqual(
+            registry.get_install_instructions(mac_rosetta, 'onnxruntime')['pkg'],
+            'onnxruntime',
+        )
+        mac_arm = HardwareProfile('macos', 'silicon', arch='arm64', is_rosetta=False)
+        self.assertEqual(
+            registry.get_install_instructions(mac_arm, 'onnxruntime')['pkg'],
+            'onnxruntime',
+        )
+        mac_coreml_key = HardwareProfile('macos', 'coreml', arch='arm64', is_rosetta=True)
+        self.assertEqual(
+            registry.get_install_instructions(mac_coreml_key, 'onnxruntime')['pkg'],
+            'onnxruntime',
+        )
+
+        win_arm_cuda = HardwareProfile('windows', 'cuda12', arch='arm64')
+        self.assertEqual(
+            registry.get_install_instructions(win_arm_cuda, 'onnxruntime')['pkg'],
+            'onnxruntime',
+        )
+        win_arm_dml = HardwareProfile('windows', 'directml', arch='arm64')
+        self.assertEqual(
+            registry.get_install_instructions(win_arm_dml, 'onnxruntime')['pkg'],
+            'onnxruntime-directml',
+        )
+        win_x64_cuda = HardwareProfile('windows', 'cuda12', arch='x86_64')
+        self.assertTrue(
+            registry.get_install_instructions(win_x64_cuda, 'onnxruntime')['pkg']
+            .startswith('onnxruntime-gpu'),
+        )
+
+    def test_scanner_profile_cache_and_clear(self):
+        with mock.patch.object(graphic_scanner.platform, 'system', return_value='Linux'), \
+             mock.patch.object(graphic_scanner.platform, 'machine', return_value='x86_64'), \
+             mock.patch.object(ProGraphicScanner, '_scan_linux',
+                               return_value=HardwareProfile('linux', 'cpu')) as scan:
+            first = ProGraphicScanner.get_system_profile()
+            second = ProGraphicScanner.get_system_profile()
+            self.assertIs(first, second)
+            self.assertEqual(scan.call_count, 1)
+            forced = ProGraphicScanner.get_system_profile(force_preference='directml')
+            self.assertEqual(forced.compute_backend, 'directml')
+            self.assertEqual(scan.call_count, 1)
+            graphic_scanner.clear_cache()
+            ProGraphicScanner.get_system_profile()
+            self.assertEqual(scan.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -979,7 +979,8 @@ def test_onnx_upscaler_session_reuse():
         def run(self, output_names, feeds):
             return [feeds['input']]  # identità NCHW
 
-    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
+    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None,
+                device_id=0, coreml_compute_units='CPUAndGPU', **kwargs):
         creations['n'] += 1
         return StubSession()
 
@@ -1003,17 +1004,20 @@ def test_onnx_upscaler_session_reuse():
 
 
 def test_onnx_upscaler_default_tile_sizes():
-    """OnnxUpscaler: default tile 384 per x2plus, 256 per x4plus, overlap 32 (override rispettato)."""
-    from upscaler_handler import OnnxUpscaler
+    """OnnxUpscaler: default tile dalla ExecutionPolicy (x2/x4), overlap 32 (override rispettato)."""
+    from upscaler_handler import OnnxUpscaler, _resolve_hardware_policy
 
+    _profile, policy = _resolve_hardware_policy()
     up2 = OnnxUpscaler('/tmp/model_x2plus.onnx', scale=2)
     up4 = OnnxUpscaler('/tmp/model_x4plus.onnx', scale=4)
-    assert up2.default_tile_size == 384, f"x2 tile atteso 384, ottenuto {up2.default_tile_size}"
-    assert up4.default_tile_size == 256, f"x4 tile atteso 256, ottenuto {up4.default_tile_size}"
+    assert up2.default_tile_size == policy.upscaler_tile_2x, \
+        f"x2 tile atteso {policy.upscaler_tile_2x}, ottenuto {up2.default_tile_size}"
+    assert up4.default_tile_size == policy.upscaler_tile_4x, \
+        f"x4 tile atteso {policy.upscaler_tile_4x}, ottenuto {up4.default_tile_size}"
     assert up2.default_overlap == 32 and up4.default_overlap == 32
     custom = OnnxUpscaler('/tmp/model_x4plus.onnx', scale=4, tile_size=128, overlap=16)
     assert custom.default_tile_size == 128 and custom.default_overlap == 16
-    print("[OK] OnnxUpscaler: default tile 384 (x2) / 256 (x4), overlap 32")
+    print("[OK] OnnxUpscaler: default tile x2/x4 dalla policy hardware, overlap 32")
 
 
 def test_base_upscaler_run_tiled_batch_mixed_sizes():
@@ -1059,7 +1063,8 @@ def test_onnx_upscaler_run_tiled_batch_single_session():
             inp = feeds['input']
             return [np.repeat(np.repeat(inp, 2, axis=2), 2, axis=3)]
 
-    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
+    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None,
+                device_id=0, coreml_compute_units='CPUAndGPU', **kwargs):
         creations['n'] += 1
         return StubSession()
 
@@ -1107,7 +1112,8 @@ def test_onnx_upscaler_pads_to_multiple_of_4():
             received.append(tuple(inp.shape[2:]))
             return [np.repeat(np.repeat(inp, 2, axis=2), 2, axis=3)]
 
-    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
+    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None,
+                device_id=0, coreml_compute_units='CPUAndGPU', **kwargs):
         return StubSession()
 
     original = _uh.create_ort_session
@@ -1758,14 +1764,15 @@ def test_adaptive_upscaler_t27_thresholds():
 
 
 def test_adaptive_max_tangent_size_12k_16k():
-    """Tetto max_tangent_size: default 4096 per tutte le risoluzioni, override esplicito rispettato."""
-    from image_pipeline.orchestrator import ImageAIOrchestrator
+    """Tetto max_tangent_size: default dalla policy hardware, override esplicito rispettato."""
+    from image_pipeline.orchestrator import ImageAIOrchestrator, _hardware_policy
 
+    expected = int(_hardware_policy().max_tangent_size)
     for height in (2048, 4096, 6144, 8192, 12288, 16384):
-        assert ImageAIOrchestrator._adaptive_max_tangent_size({}, height) == 4096
+        assert ImageAIOrchestrator._adaptive_max_tangent_size({}, height) == expected
     assert ImageAIOrchestrator._adaptive_max_tangent_size({'max_tangent_size': 3072}, 8192) == 3072
     assert ImageAIOrchestrator._adaptive_max_tangent_size({'max_tangent_size': 8192}, 16384) == 8192
-    print("[OK] max_tangent_size: default 4096 a ogni risoluzione (override esplicito rispettato)")
+    print(f"[OK] max_tangent_size: default policy {expected} a ogni risoluzione (override esplicito rispettato)")
 
 
 def test_hd_detail_tile_refinement_grid_and_mask_only():
@@ -4072,6 +4079,195 @@ def test_apply_region_detail_tiles_float32_accumulators():
     print("[OK] apply_region_detail_tiles float32: <=1 livello dal riferimento float64, identico fuori write_mask")
 
 
+
+def test_shm_keeper_handles_and_release():
+    """ShmKeeper: handle trattenuti finche' aperti, release singolo/idempotente, release_all, write_shm_array."""
+    from shm_utils import ShmKeeper, read_shm_array, unlink_shm, write_shm_array
+
+    arr = np.arange(12, dtype=np.float32).reshape(3, 4)
+    keeper = ShmKeeper()
+    infos = []
+    try:
+        for i in range(2):
+            info = keeper.write(arr + i)
+            infos.append(info)
+            assert np.array_equal(read_shm_array(info), arr + i)
+        assert len(keeper) == 2
+        keeper.release(infos[0])
+        assert len(keeper) == 1
+        keeper.release(infos[0])  # idempotente
+        keeper.release_all()
+        assert len(keeper) == 0
+        keeper.release_all()
+        legacy = write_shm_array(arr)
+        assert np.array_equal(read_shm_array(legacy), arr)
+        unlink_shm(legacy)
+    finally:
+        keeper.release_all()
+        for info in infos:
+            unlink_shm(info)
+    print("[OK] ShmKeeper: handle trattenuti, release singolo/release_all, write_shm_array retrocompatibile")
+
+
+def test_ort_session_cross_platform_options_and_oom_markers():
+    """ort_session: OpenVINO su Linux, device_id per provider, arena_shrinkage solo CUDA/ROCm, OOM estesi."""
+    import inspect
+    import sys as _sys
+    from unittest import mock
+    import ort_session
+
+    with mock.patch.object(_sys, 'platform', 'linux'):
+        providers = ort_session.platform_preferred_providers()
+    assert 'OpenVINOExecutionProvider' in providers, providers
+    assert providers[-1] == 'CPUExecutionProvider'
+
+    cuda = ort_session._build_provider_entry('CUDAExecutionProvider', device_id=2)
+    assert cuda[0] == 'CUDAExecutionProvider' and cuda[1]['device_id'] == 2
+    dml = ort_session._build_provider_entry('DmlExecutionProvider', device_id=1)
+    assert dml[0] == 'DmlExecutionProvider' and dml[1]['device_id'] == 1
+    rocm = ort_session._build_provider_entry('ROCMExecutionProvider', device_id=3)
+    assert rocm[0] == 'ROCMExecutionProvider' and rocm[1]['device_id'] == 3
+    openvino = ort_session._build_provider_entry('OpenVINOExecutionProvider')
+    assert openvino == ('OpenVINOExecutionProvider', {'device_type': 'GPU'})
+    coreml = ort_session._build_provider_entry('CoreMLExecutionProvider')
+    assert coreml[1]['MLComputeUnits'] == 'CPUAndGPU'
+    coreml_all = ort_session._build_provider_entry(
+        'CoreMLExecutionProvider', coreml_compute_units='CPUAndNeuralEngine')
+    assert coreml_all[1]['MLComputeUnits'] == 'CPUAndNeuralEngine'
+
+    class FakeOptions:
+        def __init__(self):
+            self.entries = {}
+
+        def add_session_config_entry(self, key, value):
+            self.entries[key] = value
+
+    with mock.patch.object(ort_session.ort, 'SessionOptions', FakeOptions):
+        opts_cuda = ort_session._build_session_options(
+            0, ['CUDAExecutionProvider', 'CPUExecutionProvider'], arena_shrinkage=True, device_id=2)
+        assert opts_cuda.entries.get('memory.enable_memory_arena_shrinkage') == 'gpu:2'
+        opts_rocm = ort_session._build_session_options(
+            0, ['ROCMExecutionProvider'], arena_shrinkage=True, device_id=1)
+        assert opts_rocm.entries.get('memory.enable_memory_arena_shrinkage') == 'gpu:1'
+        opts_cpu = ort_session._build_session_options(
+            0, ['CPUExecutionProvider'], arena_shrinkage=True, device_id=0)
+        assert 'memory.enable_memory_arena_shrinkage' not in opts_cpu.entries
+        opts_dml = ort_session._build_session_options(
+            0, ['DmlExecutionProvider'], arena_shrinkage=True, device_id=1)
+        assert 'memory.enable_memory_arena_shrinkage' not in opts_dml.entries
+        assert opts_dml.enable_mem_pattern is False
+        opts_off = ort_session._build_session_options(
+            0, ['CUDAExecutionProvider'], arena_shrinkage=False, device_id=2)
+        assert 'memory.enable_memory_arena_shrinkage' not in opts_off.entries
+
+    for message in ('CUDA failure: failed to allocate memory',
+                    'Dml: E_OUTOFMEMORY',
+                    'DXGI_ERROR_DEVICE_REMOVED',
+                    'device_hung',
+                    '887a0006',
+                    'kIOReturnNoMemory',
+                    'MPSGraph execution failed',
+                    'CoreML prediction failed'):
+        assert ort_session.is_oom_error(RuntimeError(message)), message
+    assert not ort_session.is_oom_error(RuntimeError('invalid input shape'))
+
+    sig = inspect.signature(ort_session.create_ort_session)
+    assert sig.parameters['device_id'].default == 0
+    assert sig.parameters['coreml_compute_units'].default == 'CPUAndGPU'
+    print("[OK] ort_session: OpenVINO Linux, device_id provider, arena_shrinkage CUDA/ROCm, marker OOM estesi")
+
+
+def test_execution_policy_propagation_upscaler_sam2_and_stage():
+    """Policy propagata in OnnxUpscaler/Sam2Worker._create_session e provider_getter in StageUpscaler."""
+    from types import SimpleNamespace
+    from unittest import mock
+    import upscaler_handler as _uh
+    import sam2_worker as _sw
+
+    policy = SimpleNamespace(
+        preferred_providers=['DmlExecutionProvider', 'CPUExecutionProvider'],
+        disable_mem_pattern=True,
+        arena_shrinkage=True,
+        device_id=3,
+        coreml_compute_units='CPUAndNeuralEngine',
+        upscaler_tile_2x=320,
+        upscaler_tile_4x=224,
+    )
+    captured = {}
+
+    def fake_create(*args, **kwargs):
+        captured.update(kwargs)
+        captured['args'] = args
+        return object()
+
+    with mock.patch.object(_uh, '_resolve_hardware_policy', return_value=(None, policy)), \
+         mock.patch.object(_uh, 'create_ort_session', side_effect=fake_create):
+        up = _uh.OnnxUpscaler('/tmp/model_x2.onnx', scale=2)
+        assert up.default_tile_size == 320
+        up._create_session()
+    assert captured['preferred'] == ['DmlExecutionProvider', 'CPUExecutionProvider']
+    assert captured['disable_mem_pattern'] is True
+    assert captured['arena_shrinkage'] is True
+    assert captured['device_id'] == 3
+    assert captured['coreml_compute_units'] == 'CPUAndNeuralEngine'
+
+    captured.clear()
+    with mock.patch.object(_uh, '_resolve_hardware_policy', return_value=(None, policy)), \
+         mock.patch.object(_uh, 'create_ort_session', side_effect=fake_create):
+        up_sdxl = _uh.OnnxUpscaler(
+            '/tmp/model_x4.onnx', scale=4, provider='CUDAExecutionProvider', sdxl_tuned=True)
+        assert up_sdxl.default_tile_size == 224
+        up_sdxl._create_session()
+    assert captured['provider'] == 'CUDAExecutionProvider'
+    assert captured['preferred'] == ['DmlExecutionProvider', 'CPUExecutionProvider']
+    assert captured['disable_mem_pattern'] is True
+    assert captured['arena_shrinkage'] is True
+    assert captured['device_id'] == 3
+    assert captured['coreml_compute_units'] == 'CPUAndNeuralEngine'
+
+    captured.clear()
+    worker = _sw.Sam2Worker.__new__(_sw.Sam2Worker)
+    worker._provider = None
+    worker._execution_policy = policy
+    worker._cache_dir = '/tmp/sam_cache'
+    with mock.patch.object(_sw, 'create_ort_session', side_effect=fake_create):
+        worker._create_session('/tmp/encoder.onnx', {'info': True})
+    assert captured['provider'] is None
+    assert captured['preferred'] == ['DmlExecutionProvider', 'CPUExecutionProvider']
+    assert captured['disable_mem_pattern'] is True
+    assert captured['arena_shrinkage'] is True
+    assert captured['device_id'] == 3
+    assert captured['coreml_compute_units'] == 'CPUAndNeuralEngine'
+    assert captured['cache_dir'] == '/tmp/sam_cache'
+
+    class _FakeRunner:
+        def __init__(self):
+            self.calls = []
+
+        def run(self, stage, inputs=None, params=None):
+            self.calls.append((stage, dict(params or {})))
+            img = (inputs or {}).get('image_u8')
+            if img is None:
+                count = int((params or {}).get('image_count') or 0)
+                return {'outputs': {f'image_{i}': np.zeros((4, 4, 3), np.uint8) for i in range(count)}}
+            return {'outputs': {'image_u8': np.zeros((4, 4, 3), np.uint8)}}
+
+    runner = _FakeRunner()
+    provider_box = {'value': 'CUDAExecutionProvider'}
+    stage_up = _uh.StageUpscaler(
+        '/tmp/m.onnx', 2, runner, provider_getter=lambda: provider_box['value'])
+    stage_up.run_tiled(np.zeros((4, 4, 3), np.uint8))
+    assert runner.calls[-1][1].get('provider') == 'CUDAExecutionProvider'
+    provider_box['value'] = 'DmlExecutionProvider'
+    stage_up.run_tiled_batch([np.zeros((4, 4, 3), np.uint8)])
+    assert runner.calls[-1][1].get('provider') == 'DmlExecutionProvider'
+    explicit = _uh.StageUpscaler(
+        '/tmp/m.onnx', 2, runner, provider='ROCMExecutionProvider',
+        provider_getter=lambda: 'CUDAExecutionProvider')
+    explicit.run_tiled(np.zeros((4, 4, 3), np.uint8))
+    assert runner.calls[-1][1].get('provider') == 'ROCMExecutionProvider'
+    print("[OK] ExecutionPolicy: propagazione OnnxUpscaler/Sam2Worker + provider_getter StageUpscaler")
+
 def main():
     tests = [
         test_tone_mapper_hdr_max_rgb_preserves_chroma,
@@ -4170,6 +4366,9 @@ def main():
         test_exr_codec_none_matches_zip_bit_exact,
         test_base_upscaler_run_tiled_float32_accumulators,
         test_apply_region_detail_tiles_float32_accumulators,
+        test_shm_keeper_handles_and_release,
+        test_ort_session_cross_platform_options_and_oom_markers,
+        test_execution_policy_propagation_upscaler_sam2_and_stage,
     ]
     failures = 0
     for t in tests:

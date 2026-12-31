@@ -39,11 +39,19 @@ import uuid
 
 import numpy as np
 
-from shm_utils import read_shm_array, unlink_shm, write_shm_array
+from shm_utils import ShmKeeper, read_shm_array, unlink_shm
 
 _IPC_CHUNK = 16 * 1024 * 1024
 
 _ACTIVE_CHILDREN = set()
+
+
+def _no_window_flags():
+    """Su Windows evita la finestra di console del processo figlio."""
+    if os.name != 'nt':
+        return {}
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    return {'creationflags': flags} if flags else {}
 
 
 def _terminate_child(proc):
@@ -170,6 +178,7 @@ class StageRunner:
             cwd=os.path.dirname(self.worker_script),
             env=env,
             preexec_fn=_pdeathsig_preexec(),
+            **_no_window_flags(),
         )
         _ACTIVE_CHILDREN.add(proc)
         self._proc = proc
@@ -222,12 +231,13 @@ class StageRunner:
 
     def _run_persistent(self, stage, inputs=None, params=None):
         with self._ipc_lock:
+            keeper = ShmKeeper()
             created_shms = []
             result = {}
             try:
                 input_info = {}
                 for name, arr in (inputs or {}).items():
-                    info = write_shm_array(arr)
+                    info = keeper.write(arr)
                     created_shms.append(info)
                     input_info[name] = info
                 request = {
@@ -259,6 +269,7 @@ class StageRunner:
             finally:
                 for info in created_shms:
                     unlink_shm(info)
+                keeper.release_all()
                 if result:
                     self._unlink_output_shms(result)
 
@@ -306,12 +317,13 @@ class StageRunner:
         result_path = os.path.join(work_dir, 'result.json')
         out_dir = os.path.join(work_dir, 'out')
         os.makedirs(out_dir, exist_ok=True)
+        keeper = ShmKeeper()
         created_shms = []
         result = {}
         try:
             input_info = {}
             for name, arr in (inputs or {}).items():
-                info = write_shm_array(arr)
+                info = keeper.write(arr)
                 created_shms.append(info)
                 input_info[name] = info
             request = {
@@ -320,7 +332,9 @@ class StageRunner:
                 'params': dict(params or {}),
                 'out_dir': out_dir,
                 'result_path': result_path,
-                'use_shm': True,
+                # Su Windows il figlio oneshot chiude gli handle all'uscita: gli output
+                # viaggiano come .npy in out_dir (rimossa insieme a work_dir).
+                'use_shm': os.name != 'nt',
             }
             with open(request_path, 'w', encoding='utf-8') as fp:
                 json.dump(request, fp)
@@ -337,6 +351,7 @@ class StageRunner:
                 cwd=os.path.dirname(self.worker_script),
                 env=env,
                 preexec_fn=_pdeathsig_preexec(),
+                **_no_window_flags(),
             )
             _ACTIVE_CHILDREN.add(proc)
             try:
@@ -370,6 +385,7 @@ class StageRunner:
         finally:
             for info in created_shms:
                 unlink_shm(info)
+            keeper.release_all()
             if not result:
                 result = self._read_result(result_path)
             self._unlink_output_shms(result)

@@ -28,7 +28,7 @@ from image_pipeline.exr_codec import ExrCodec
 from image_pipeline.orchestrator import ImageAIOrchestrator
 from image_pipeline.upscaler import AdaptiveUpscaler
 from progress_reporter import ProgressReporter
-from shm_utils import open_shm_array, read_shm_array, write_shm_array
+from shm_utils import ShmKeeper, open_shm_array, read_shm_array
 from upscaler_handler import StageUpscaler, discover_upscalers
 
 
@@ -134,6 +134,7 @@ class ImagePipelineWorker:
             upscaler_paths (list | dict | None): percorsi espliciti dei modelli di upscaling.
         """
         self.model_path = model_path
+        self._output_shm_keeper = ShmKeeper()
         self.engine = select_engine(model_path)
         up_model_root = model_path.get('unet') if isinstance(model_path, dict) else model_path
         up_2x, up_4x = discover_upscalers(up_model_root, upscaler_paths=upscaler_paths)
@@ -141,9 +142,13 @@ class ImagePipelineWorker:
         if runner is not None:
             # Ogni stadio pesante (incluso l'upscaler) gira in un processo figlio isolato.
             if up_2x is not None:
-                up_2x = StageUpscaler(up_2x.model_path, up_2x.scale, runner)
+                up_2x = StageUpscaler(
+                    up_2x.model_path, up_2x.scale, runner,
+                    provider_getter=lambda: getattr(self.engine, '_provider', None))
             if up_4x is not None:
-                up_4x = StageUpscaler(up_4x.model_path, up_4x.scale, runner)
+                up_4x = StageUpscaler(
+                    up_4x.model_path, up_4x.scale, runner,
+                    provider_getter=lambda: getattr(self.engine, '_provider', None))
         self.orchestrator = ImageAIOrchestrator(
             self.engine,
             AdaptiveUpscaler(upscaler_2x=up_2x, upscaler_4x=up_4x),
@@ -156,6 +161,26 @@ class ImagePipelineWorker:
                 self.reporter.publish_ort_info(ort_info)
             except Exception:
                 pass
+
+    def _shm_keeper(self):
+        """ShmKeeper lazy: sopravvive anche a sottoclassi di test che non chiamano __init__."""
+        keeper = getattr(self, '_output_shm_keeper', None)
+        if keeper is None:
+            keeper = ShmKeeper()
+            self._output_shm_keeper = keeper
+        return keeper
+
+    def release_output_shm(self):
+        """Rilascia gli handle SharedMemory degli output di finish_step (Windows-safe)."""
+        keeper = getattr(self, '_output_shm_keeper', None)
+        if keeper is not None:
+            keeper.release_all()
+
+    def __del__(self):
+        try:
+            self.release_output_shm()
+        except Exception:
+            pass
 
     def _total_steps(self):
         """Numero totale di step della UI: 7 per lo stadio SDXL (text/VAE/UNet/decoder), 3 per il resto."""
@@ -218,6 +243,7 @@ class ImagePipelineWorker:
         image_shm/mask_shm (dict {name, shape, dtype}: trasferimento primario in RAM) oppure
         image_bytes/mask_bytes (byte grezzi, solo per unit test / immagini piccole).
         """
+        self.release_output_shm()
         try:
             if progress_file or log_path:
                 if progress_file:
@@ -342,7 +368,7 @@ class ImagePipelineWorker:
                 # ZIP va mantenuto: il lato Blender impacchetta questi byte grezzi come
                 # file immagine del datablock (pack(data=exr_bytes), senza ricomprimerli).
                 exr_bytes = ExrCodec.encode_bytes(patch_rgba, compression='ZIP', half_float=True)
-                exr_shm = write_shm_array(np.frombuffer(exr_bytes, dtype=np.uint8))
+                exr_shm = self._shm_keeper().write(np.frombuffer(exr_bytes, dtype=np.uint8))
                 del exr_bytes, patch_rgba
                 gc.collect()
                 return {'patch_shm': None, 'exr_shm': exr_shm,
@@ -350,7 +376,7 @@ class ImagePipelineWorker:
                         'shape': (int(patch_h), int(patch_w), 4),
                         'placement': placement, 'uv_bounds': uv_bounds,
                         'used_seed': used_seed}
-            shm_info = write_shm_array(patch_rgba)
+            shm_info = self._shm_keeper().write(patch_rgba)
             return {'patch_shm': shm_info, 'exr_shm': None, 'dtype': patch_dtype_str,
                     'shape': tuple(patch_rgba.shape), 'placement': placement,
                     'uv_bounds': uv_bounds, 'used_seed': used_seed}

@@ -115,6 +115,7 @@ class DependencyRegistry:
                 },
                 'macos': {
                     'silicon': {'pkg': 'onnxruntime', 'extra_args': []},
+                    'coreml': {'pkg': 'onnxruntime', 'extra_args': []},
                     'cpu': {'pkg': 'onnxruntime', 'extra_args': []}
                 }
             },
@@ -140,7 +141,24 @@ class DependencyRegistry:
             }
         }
 
-        os_data = registry.get(dependency_base_name, {}).get(profile.os_type, {})
-        result = os_data.get(profile.compute_backend, os_data.get("cpu"))
+        os_type = getattr(profile, 'os_type', '')
+        backend = getattr(profile, 'compute_backend', 'cpu')
+        arch = getattr(profile, 'arch', '')
+        if not isinstance(arch, str):
+            arch = ''
+        is_rosetta = bool(getattr(profile, 'is_rosetta', False))
+
+        # Windows ARM64: le ruote CUDA non esistono, si ricade sulla variante CPU.
+        if dependency_base_name == 'onnxruntime' and os_type == 'windows' and arch == 'arm64':
+            if backend not in ('directml', 'cpu'):
+                backend = 'cpu'
+
+        os_data = registry.get(dependency_base_name, {}).get(os_type, {})
+        result = os_data.get(backend, os_data.get("cpu"))
+
+        # macOS Intel (non Rosetta): ultima serie con wheel binarie macosx_x86_64 su PyPI.
+        if (dependency_base_name == 'onnxruntime' and os_type == 'macos'
+                and arch == 'x86_64' and not is_rosetta and result):
+            result = {'pkg': 'onnxruntime<=1.19.2', 'extra_args': list(result.get('extra_args', []))}
 
         return result

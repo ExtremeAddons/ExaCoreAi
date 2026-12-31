@@ -5,6 +5,7 @@
       <sourceFolder url="file://$MODULE_DIR$" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/exa_core_ai" isTestSource="false" />
       <sourceFolder url="file://$MODULE_DIR$/exa_core_ai/pure/workers" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/exa_core_ai/pure" isTestSource="false" />
       <excludeFolder url="file://$MODULE_DIR$/.venv" />
     </content>
     <orderEntry type="jdk" jdkName="Python 3.12 (ExaAiCore)" jdkType="Python SDK" />

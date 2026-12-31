@@ -123,12 +123,8 @@ def read_shm_array(shm_info, copy=True):
     return out
 
 
-def write_shm_array(arr):
-    """Copia l'array in un nuovo segmento SharedMemory e ne ritorna il descrittore.
-
-    Returns:
-        dict: {'name': shm.name, 'shape': tuple, 'dtype': str} serializzabile via bridge.
-    """
+def _write_new_shm(arr):
+    """Crea un segmento SharedMemory, ci copia `arr` e ritorna (handle aperto, descrittore)."""
     arr = np.ascontiguousarray(arr)
     try:
         shm = _shm.SharedMemory(create=True, size=arr.nbytes, track=False)
@@ -152,5 +148,66 @@ def write_shm_array(arr):
         raise
     finally:
         del view
+    return shm, {'name': shm.name, 'shape': tuple(arr.shape), 'dtype': arr.dtype.str}
+
+
+def write_shm_array(arr):
+    """Copia l'array in un nuovo segmento SharedMemory e ne ritorna il descrittore.
+
+    Chiude subito l'handle del creatore (su Windows il segmento sopravvive solo finche'
+    un handle resta aperto: usare `ShmKeeper` quando il destinatario legge piu tardi).
+
+    Returns:
+        dict: {'name': shm.name, 'shape': tuple, 'dtype': str} serializzabile via bridge.
+    """
+    shm, info = _write_new_shm(arr)
+    try:
         shm.close()
-    return {'name': shm.name, 'shape': tuple(arr.shape), 'dtype': arr.dtype.str}
+    except Exception:
+        pass
+    return info
+
+
+class ShmKeeper:
+    """Tiene aperti gli handle SharedMemory creati con `write()` finche' non rilasciati.
+
+    Su Windows il kernel distrugge il segmento quando l'ultimo handle viene chiuso:
+    il processo creatore deve conservarlo finche' il ricevente non ha letto i dati.
+    `release(info)` chiude un singolo segmento, `release_all()` chiude tutti gli handle.
+    """
+
+    def __init__(self):
+        self._handles = {}
+        self._names = []
+
+    def write(self, arr):
+        """Crea un segmento, copia `arr` e conserva l'handle aperto; ritorna il descrittore."""
+        shm, info = _write_new_shm(arr)
+        name = info['name']
+        self._handles[name] = shm
+        self._names.append(name)
+        return info
+
+    def release(self, info):
+        """Chiude l'handle del segmento descritto da `info` (idempotente)."""
+        name = info.get('name') if isinstance(info, dict) else str(info or '')
+        shm = self._handles.pop(name, None)
+        try:
+            self._names.remove(name)
+        except ValueError:
+            pass
+        if shm is not None:
+            try:
+                shm.close()
+            except Exception:
+                pass
+
+    def release_all(self):
+        """Chiude tutti gli handle ancora aperti (idempotente)."""
+        for name in list(self._names):
+            self.release({'name': name})
+        self._handles.clear()
+        self._names.clear()
+
+    def __len__(self):
+        return len(self._handles)

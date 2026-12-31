@@ -28,6 +28,21 @@ import onnxruntime as ort
 _LARGE_MODEL_BYTES = 200 * 1024 * 1024
 
 
+def resolve_hardware_policy():
+    """Restituisce (HardwareProfile, ExecutionPolicy) usando la cache di processo dello scanner."""
+    try:
+        from exa_core_ai.pure.installer import graphic_scanner
+    except Exception:
+        pure_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if os.path.basename(pure_dir) == 'workers':
+            pure_dir = os.path.dirname(pure_dir)
+        if pure_dir not in sys.path:
+            sys.path.insert(0, pure_dir)
+        from installer import graphic_scanner
+    profile = graphic_scanner.ProGraphicScanner.get_system_profile()
+    return profile, graphic_scanner.resolve_execution_policy(profile)
+
+
 def resolve_ort_cache_dir(model_path):
     """Cartella cache ORT/CoreML isolata per profilo runtime (EXA_ORT_CACHE_DIR) e per modello.
 
@@ -101,30 +116,39 @@ def ensure_gpu_dlls():
 
 
 def platform_preferred_providers():
-    """Provider order per piattaforma (Windows CUDA/DirectML, Linux CUDA/ROCm, macOS CoreML, CPU)."""
+    """Provider order per piattaforma (Windows CUDA/DirectML, Linux CUDA/ROCm/OpenVINO, macOS CoreML, CPU)."""
     if sys.platform.startswith('win'):
         order = ['CUDAExecutionProvider', 'DmlExecutionProvider']
     elif sys.platform == 'darwin':
         order = ['CoreMLExecutionProvider']
     else:
-        order = ['CUDAExecutionProvider', 'ROCMExecutionProvider']
+        order = ['CUDAExecutionProvider', 'ROCMExecutionProvider', 'OpenVINOExecutionProvider']
     order.append('CPUExecutionProvider')
     return order
 
 
-def _build_provider_entry(provider_name, cache_dir=None, cudnn_conv_algo='HEURISTIC'):
+def _build_provider_entry(provider_name, cache_dir=None, cudnn_conv_algo='HEURISTIC',
+                          device_id=0, coreml_compute_units='CPUAndGPU'):
+    device_id = int(device_id or 0)
     if provider_name == 'CUDAExecutionProvider':
         return (
             'CUDAExecutionProvider',
             {
                 'arena_extend_strategy': 'kSameAsRequested',
                 'cudnn_conv_algo_search': cudnn_conv_algo,
+                'device_id': device_id,
             },
         )
+    if provider_name == 'DmlExecutionProvider':
+        return ('DmlExecutionProvider', {'device_id': device_id})
+    if provider_name == 'ROCMExecutionProvider':
+        return ('ROCMExecutionProvider', {'device_id': device_id})
+    if provider_name == 'OpenVINOExecutionProvider':
+        return ('OpenVINOExecutionProvider', {'device_type': 'GPU'})
     if provider_name == 'CoreMLExecutionProvider':
         opts = {
             'ModelFormat': 'MLProgram',
-            'MLComputeUnits': 'ALL',
+            'MLComputeUnits': coreml_compute_units or 'CPUAndGPU',
         }
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
@@ -133,14 +157,18 @@ def _build_provider_entry(provider_name, cache_dir=None, cudnn_conv_algo='HEURIS
     return provider_name
 
 
-def _build_session_options(opt_level, chosen, disable_mem_pattern=False, arena_shrinkage=False):
+def _build_session_options(opt_level, chosen, disable_mem_pattern=False, arena_shrinkage=False,
+                           device_id=0):
     sess_options = ort.SessionOptions()
     sess_options.graph_optimization_level = opt_level
     if disable_mem_pattern or 'DmlExecutionProvider' in chosen:
         sess_options.enable_mem_pattern = False
-    if arena_shrinkage:
+    primary = chosen[0] if chosen else ''
+    if arena_shrinkage and primary in ('CUDAExecutionProvider', 'ROCMExecutionProvider'):
         try:
-            sess_options.add_session_config_entry('memory.enable_memory_arena_shrinkage', 'gpu:0')
+            sess_options.add_session_config_entry(
+                'memory.enable_memory_arena_shrinkage', f'gpu:{int(device_id or 0)}'
+            )
         except Exception as err:
             print(f'[ExaCoreAi] enable_memory_arena_shrinkage non supportato: {err}', file=sys.stderr, flush=True)
     if 'DmlExecutionProvider' in chosen:
@@ -150,7 +178,8 @@ def _build_session_options(opt_level, chosen, disable_mem_pattern=False, arena_s
 
 def create_ort_session(model_path, provider=None, preferred=None, cache_dir=None, info_out=None,
                        platform_preferred=False, disable_mem_pattern=False,
-                       cudnn_conv_algo='HEURISTIC', arena_shrinkage=False):
+                       cudnn_conv_algo='HEURISTIC', arena_shrinkage=False,
+                       device_id=0, coreml_compute_units='CPUAndGPU'):
     """Crea la InferenceSession con il miglior provider disponibile e fallback CPU.
 
     Se info_out è un dict, viene popolato con ort_version, available_providers,
@@ -186,10 +215,14 @@ def create_ort_session(model_path, provider=None, preferred=None, cache_dir=None
     cpu_opt_level = (ort.GraphOptimizationLevel.ORT_ENABLE_BASIC if large
                      else ort.GraphOptimizationLevel.ORT_ENABLE_ALL)
 
-    sess_options = _build_session_options(opt_level, chosen, disable_mem_pattern, arena_shrinkage)
+    sess_options = _build_session_options(opt_level, chosen, disable_mem_pattern, arena_shrinkage,
+                                          device_id=device_id)
 
-    providers = [_build_provider_entry(p, cache_dir=cache_dir, cudnn_conv_algo=cudnn_conv_algo)
-                 for p in chosen]
+    providers = [
+        _build_provider_entry(p, cache_dir=cache_dir, cudnn_conv_algo=cudnn_conv_algo,
+                              device_id=device_id, coreml_compute_units=coreml_compute_units)
+        for p in chosen
+    ]
 
     print(f'[ExaCoreAi] ORT {ort.__version__} | available={available} | chosen={chosen}', file=sys.stderr, flush=True)
 
@@ -212,7 +245,8 @@ def create_ort_session(model_path, provider=None, preferred=None, cache_dir=None
                 flush=True,
             )
             basic_opts = _build_session_options(
-                ort.GraphOptimizationLevel.ORT_ENABLE_BASIC, chosen, disable_mem_pattern, arena_shrinkage)
+                ort.GraphOptimizationLevel.ORT_ENABLE_BASIC, chosen, disable_mem_pattern, arena_shrinkage,
+                device_id=device_id)
             try:
                 session = ort.InferenceSession(
                     model_path,
@@ -273,7 +307,11 @@ def create_ort_session(model_path, provider=None, preferred=None, cache_dir=None
     return session
 
 
-_OOM_MARKERS = ('failed to allocate memory', 'allocation failed', 'bad allocation', 'bad_alloc', 'out of memory')
+_OOM_MARKERS = (
+    'failed to allocate memory', 'allocation failed', 'bad allocation', 'bad_alloc', 'out of memory',
+    'e_outofmemory', '8007000e', 'dxgi_error', 'device removed', 'device_hung', '887a0005', '887a0006',
+    'kioreturnnomemory', 'mpsgraph', 'command buffer', 'mlprogram', 'coreml',
+)
 
 
 def is_oom_error(err):

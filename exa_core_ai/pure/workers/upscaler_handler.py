@@ -25,7 +25,15 @@ import sys
 import numpy as np
 
 from image_pipeline.upscaler import BaseUpscaler
-from ort_session import create_ort_session, resolve_ort_cache_dir, run_oom_safe
+from ort_session import (
+    create_ort_session,
+    resolve_hardware_policy,
+    resolve_ort_cache_dir,
+    run_oom_safe,
+)
+
+# Alias storico mantenuto per i test e i chiamanti esistenti.
+_resolve_hardware_policy = resolve_hardware_policy
 
 
 class OnnxUpscaler(BaseUpscaler):
@@ -47,7 +55,16 @@ class OnnxUpscaler(BaseUpscaler):
         self.provider = provider
         self.sdxl_tuned = bool(sdxl_tuned)
         self._active_session = None
-        self.default_tile_size = int(tile_size or (384 if scale == 2 else 256))
+        self._hardware_profile, self._execution_policy = _resolve_hardware_policy()
+        if tile_size:
+            default_tile = int(tile_size)
+        elif scale == 2:
+            default_tile = int(self._execution_policy.upscaler_tile_2x)
+        elif scale == 4:
+            default_tile = int(self._execution_policy.upscaler_tile_4x)
+        else:
+            default_tile = 256
+        self.default_tile_size = default_tile
         self.default_overlap = int(overlap or 32)
 
     def _cache_dir(self):
@@ -57,17 +74,24 @@ class OnnxUpscaler(BaseUpscaler):
 
     def _create_session(self):
         cache_dir = self._cache_dir()
+        policy = self._execution_policy
+        common_kwargs = {
+            'provider': self.provider,
+            'preferred': list(policy.preferred_providers),
+            'cache_dir': cache_dir,
+            'disable_mem_pattern': bool(policy.disable_mem_pattern),
+            'arena_shrinkage': bool(policy.arena_shrinkage),
+            'device_id': int(policy.device_id),
+            'coreml_compute_units': policy.coreml_compute_units,
+        }
         if self.sdxl_tuned:
             return create_ort_session(
                 self.model_path,
-                provider=self.provider,
-                cache_dir=cache_dir,
                 platform_preferred=True,
-                disable_mem_pattern=False,
                 cudnn_conv_algo='HEURISTIC',
-                arena_shrinkage=False,
+                **common_kwargs,
             )
-        return create_ort_session(self.model_path, provider=self.provider, cache_dir=cache_dir)
+        return create_ort_session(self.model_path, **common_kwargs)
 
     def _run_with_session(self, session, img_u8):
         """Esegue un tile (o l'immagine intera) sulla sessione fornita e restituisce uint8 HxWxC."""
@@ -181,19 +205,28 @@ class StageUpscaler(BaseUpscaler):
     close_session/model_path/scale) ma delega l'esecuzione allo StageRunner SDXL.
     """
 
-    def __init__(self, model_path, scale, runner, provider=None):
+    def __init__(self, model_path, scale, runner, provider=None, provider_getter=None):
         self.model_path = model_path
         self.scale = int(scale)
         self.runner = runner
         self.provider = provider
+        self._provider_getter = provider_getter
+
+    def _active_provider(self):
+        if self.provider:
+            return self.provider
+        if callable(self._provider_getter):
+            return self._provider_getter()
+        return None
 
     def run(self, img_u8):
         return self.run_tiled(img_u8)
 
     def run_tiled(self, img_u8, tile_size=None, overlap=None):
         params = {'model_path': self.model_path, 'scale': self.scale}
-        if self.provider:
-            params['provider'] = self.provider
+        active_provider = self._active_provider()
+        if active_provider:
+            params['provider'] = active_provider
         res = self.runner.run('onnx_upscaler', inputs={'image_u8': np.ascontiguousarray(img_u8)}, params=params)
         return np.ascontiguousarray(res['outputs']['image_u8'])
 
@@ -202,8 +235,9 @@ class StageUpscaler(BaseUpscaler):
         if not images:
             return []
         params = {'model_path': self.model_path, 'scale': self.scale, 'image_count': len(images)}
-        if self.provider:
-            params['provider'] = self.provider
+        active_provider = self._active_provider()
+        if active_provider:
+            params['provider'] = active_provider
         inputs = {f'image_{i}': np.ascontiguousarray(img) for i, img in enumerate(images)}
         res = self.runner.run('onnx_upscaler', inputs=inputs, params=params)
         outputs = res.get('outputs') or {}

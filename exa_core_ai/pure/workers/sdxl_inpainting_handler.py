@@ -41,6 +41,7 @@ import time
 import numpy as np
 
 from image_pipeline.base_engine import BaseAIEngine
+from ort_session import resolve_hardware_policy
 from sdxl_stage_runner import StageRunner
 from sdxl_tokenizer import ClipBpeTokenizer
 
@@ -233,7 +234,8 @@ class SdxlInpaintingEngine(BaseAIEngine):
         self._tok1_dir = os.path.join(self.bundle['text_encoders'], 'tokenizer')
         self._tok2_dir = os.path.join(self.bundle['text_encoders'], 'tokenizer_2')
         self._provider = provider
-        self._stage_runner = StageRunner()
+        self._hardware_profile, self._execution_policy = resolve_hardware_policy()
+        self._stage_runner = StageRunner(persistent=self._execution_policy.persistent_stage_worker)
         self._ort_info = None
         self._prompt_cache = None
         self._encoded_prompt_cache = None
@@ -390,6 +392,15 @@ class SdxlInpaintingEngine(BaseAIEngine):
                 params['log_path'] = log_path
         if self._provider:
             params['provider'] = self._provider
+        policy = getattr(self, '_execution_policy', None)
+        if policy is not None:
+            params.update({
+                'preferred_providers': list(policy.preferred_providers),
+                'device_id': int(policy.device_id),
+                'coreml_compute_units': policy.coreml_compute_units,
+                'disable_mem_pattern': bool(policy.disable_mem_pattern),
+                'arena_shrinkage': bool(policy.arena_shrinkage),
+            })
         params.update(extra)
         return params
 

@@ -27,7 +27,7 @@ import time
 
 import numpy as np
 
-from ort_session import create_ort_session, resolve_ort_cache_dir, run_oom_safe
+from ort_session import create_ort_session, resolve_hardware_policy, resolve_ort_cache_dir, run_oom_safe
 from projection import resolve_projection
 from shm_utils import read_shm_array
 from sam2_geometry import (
@@ -83,6 +83,7 @@ class Sam2Worker:
             raise FileNotFoundError(f'Modello decoder SAM 2.1 assente: {self._decoder_path}')
 
         self._provider = provider
+        self._hardware_profile, self._execution_policy = resolve_hardware_policy()
         self._cache_dir = resolve_ort_cache_dir(self.model_dir)
         # Nessuna sessione nel costruttore: caricamento dentro encode_image.
         self._encoder_sess = None
@@ -94,6 +95,21 @@ class Sam2Worker:
         self._decoder_sess = None
         self._wrap_x = False
         self._projection = 'flat'
+
+    def _create_session(self, model_path, info_out):
+        """Apre una sessione ORT con la policy hardware corrente (cache dir SAM)."""
+        policy = self._execution_policy
+        return create_ort_session(
+            model_path,
+            provider=self._provider,
+            preferred=list(policy.preferred_providers),
+            cache_dir=self._cache_dir,
+            info_out=info_out,
+            disable_mem_pattern=bool(policy.disable_mem_pattern),
+            arena_shrinkage=bool(policy.arena_shrinkage),
+            device_id=int(policy.device_id),
+            coreml_compute_units=policy.coreml_compute_units,
+        )
 
     # ------------------------------------------------------------------ encode
 
@@ -126,9 +142,7 @@ class Sam2Worker:
         gc.collect()
 
         enc_info = {}
-        enc_sess = create_ort_session(
-            self._encoder_path, provider=self._provider, cache_dir=self._cache_dir, info_out=enc_info
-        )
+        enc_sess = self._create_session(self._encoder_path, enc_info)
         feeds = {'pixel_values': preprocess_encoder_input(compact)}
         del compact
         outs, sess_used, fell_back = run_oom_safe(self._encoder_path, enc_sess, feeds)
@@ -146,9 +160,7 @@ class Sam2Worker:
         gc.collect()
 
         dec_info = {}
-        self._decoder_sess = create_ort_session(
-            self._decoder_path, provider=self._provider, cache_dir=self._cache_dir, info_out=dec_info
-        )
+        self._decoder_sess = self._create_session(self._decoder_path, dec_info)
 
         self._wrap_x = bool(wrap_x)
         self._projection = projection
@@ -175,9 +187,7 @@ class Sam2Worker:
         rolled = np.ascontiguousarray(np.roll(self._rgb_u8, half_w, axis=1))
         enc_info = {}
         if self._encoder_sess is None:
-            enc_sess = create_ort_session(
-                self._encoder_path, provider=self._provider, cache_dir=self._cache_dir, info_out=enc_info
-            )
+            enc_sess = self._create_session(self._encoder_path, enc_info)
         else:
             enc_sess = self._encoder_sess
         feeds = {'pixel_values': preprocess_encoder_input(rolled)}
@@ -535,9 +545,7 @@ class Sam2Worker:
             del crop
             enc_info = {}
             if self._encoder_sess is None:
-                enc_sess = create_ort_session(
-                    self._encoder_path, provider=self._provider, cache_dir=self._cache_dir, info_out=enc_info
-                )
+                enc_sess = self._create_session(self._encoder_path, enc_info)
             else:
                 enc_sess = self._encoder_sess
             feeds = {'pixel_values': preprocess_encoder_input(compact)}

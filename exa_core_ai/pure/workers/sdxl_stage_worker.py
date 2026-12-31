@@ -40,7 +40,9 @@ import onnxruntime as ort
 
 from ort_session import create_ort_session, is_oom_error, resolve_ort_cache_dir, run_oom_safe
 from sdxl_scheduler import DPMpp2MKarrasScheduler, DPMSolverState
-from shm_utils import read_shm_array, write_shm_array
+from shm_utils import ShmKeeper, read_shm_array, write_shm_array
+
+_OUTPUT_SHM_KEEPER = ShmKeeper()
 
 _ORT_TYPE_TO_NP = {
     'tensor(float16)': np.float16,
@@ -85,18 +87,22 @@ def _pick_name(names, exact, substrings):
     return None
 
 
-def _create_session(model_path, info_out, provider=None):
+def _create_session(model_path, info_out, provider=None, params=None):
     """Apre una sessione ONNX con le opzioni SDXL (VRAM/piattaforma) e chiude il processo a fine stadio."""
+    params = params or {}
     cache_dir = resolve_ort_cache_dir(model_path)
     return create_ort_session(
         model_path,
         provider=provider,
+        preferred=params.get('preferred_providers'),
         cache_dir=cache_dir,
         info_out=info_out,
         platform_preferred=True,
-        disable_mem_pattern=False,
+        disable_mem_pattern=bool(params.get('disable_mem_pattern', False)),
         cudnn_conv_algo='HEURISTIC',
-        arena_shrinkage=False,
+        arena_shrinkage=bool(params.get('arena_shrinkage', False)),
+        device_id=int(params.get('device_id') or 0),
+        coreml_compute_units=str(params.get('coreml_compute_units') or 'CPUAndGPU'),
     )
 
 
@@ -217,7 +223,7 @@ def run_text_encoder_1(request):
     model_path = params['model_path']
     input_ids = _load_input(request['inputs']['input_ids'])
     info_out = {}
-    session = _create_session(model_path, info_out, provider=_stage_provider(params))
+    session = _create_session(model_path, info_out, provider=_stage_provider(params), params=params)
     reporter = _make_progress_reporter(params)
     _publish_ort_info(info_out, params, reporter)
     try:
@@ -235,7 +241,7 @@ def run_text_encoder_2(request):
     model_path = params['model_path']
     input_ids = _load_input(request['inputs']['input_ids'])
     info_out = {}
-    session = _create_session(model_path, info_out, provider=_stage_provider(params))
+    session = _create_session(model_path, info_out, provider=_stage_provider(params), params=params)
     reporter = _make_progress_reporter(params)
     _publish_ort_info(info_out, params, reporter)
     try:
@@ -307,7 +313,7 @@ def run_vae_encoder(request):
         mask_u8 = mask_u8[..., 0]
     batched = image_u8.ndim == 4
     info_out = {}
-    session = _create_session(model_path, info_out, provider=_stage_provider(params))
+    session = _create_session(model_path, info_out, provider=_stage_provider(params), params=params)
     reporter = _make_progress_reporter(params)
     _publish_ort_info(info_out, params, reporter)
     try:
@@ -403,7 +409,7 @@ def run_sdxl_unet(request):
 
     info_out = {}
     reporter = _make_progress_reporter(params)
-    session = _create_session(model_path, info_out, provider=_stage_provider(params))
+    session = _create_session(model_path, info_out, provider=_stage_provider(params), params=params)
     _publish_ort_info(info_out, params, reporter)
     total_steps = int(params.get('total_steps') or 7)
     unet_step_index = int(params.get('unet_step_index') or 4)
@@ -439,15 +445,16 @@ def run_sdxl_unet(request):
             iobinding_device = 'cuda'
         elif active_provider == 'ROCMExecutionProvider':
             iobinding_device = 'rocm'
+        iobinding_device_id = int(params.get('device_id') or 0)
         gpu_const = None
         if iobinding_device and hasattr(getattr(ort, 'OrtValue', None), 'ortvalue_from_numpy'):
             try:
                 gpu_const = {
-                    'neg_hidden': ort.OrtValue.ortvalue_from_numpy(neg_hidden_in, iobinding_device, 0),
-                    'neg_pooled': ort.OrtValue.ortvalue_from_numpy(neg_pooled_in, iobinding_device, 0),
-                    'pos_hidden': ort.OrtValue.ortvalue_from_numpy(pos_hidden_in, iobinding_device, 0),
-                    'pos_pooled': ort.OrtValue.ortvalue_from_numpy(pos_pooled_in, iobinding_device, 0),
-                    'time_ids': ort.OrtValue.ortvalue_from_numpy(time_ids_in, iobinding_device, 0),
+                    'neg_hidden': ort.OrtValue.ortvalue_from_numpy(neg_hidden_in, iobinding_device, iobinding_device_id),
+                    'neg_pooled': ort.OrtValue.ortvalue_from_numpy(neg_pooled_in, iobinding_device, iobinding_device_id),
+                    'pos_hidden': ort.OrtValue.ortvalue_from_numpy(pos_hidden_in, iobinding_device, iobinding_device_id),
+                    'pos_pooled': ort.OrtValue.ortvalue_from_numpy(pos_pooled_in, iobinding_device, iobinding_device_id),
+                    'time_ids': ort.OrtValue.ortvalue_from_numpy(time_ids_in, iobinding_device, iobinding_device_id),
                 }
             except Exception:
                 gpu_const = None
@@ -522,8 +529,8 @@ def run_sdxl_unet(request):
                 sample9[:, 0:4] = _cast_input(latents, sample_inp)
                 if iobinding_enabled:
                     timestep_buf[0] = int(t_val)
-                    ov_sample = ort.OrtValue.ortvalue_from_numpy(sample9, iobinding_device, 0)
-                    ov_timestep = ort.OrtValue.ortvalue_from_numpy(timestep_buf, iobinding_device, 0)
+                    ov_sample = ort.OrtValue.ortvalue_from_numpy(sample9, iobinding_device, iobinding_device_id)
+                    ov_timestep = ort.OrtValue.ortvalue_from_numpy(timestep_buf, iobinding_device, iobinding_device_id)
                     io_u.bind_ortvalue_input(sample_inp.name, ov_sample)
                     io_u.bind_ortvalue_input(timestep_inp.name, ov_timestep)
                     io_c.bind_ortvalue_input(sample_inp.name, ov_sample)
@@ -601,7 +608,7 @@ def run_vae_decoder(request):
     latent = _load_input(request['inputs']['latent']).astype(np.float32)
     batched = bool(params.get('batch_tiles')) or (latent.ndim == 4 and latent.shape[0] > 1)
     info_out = {}
-    session = _create_session(model_path, info_out, provider=_stage_provider(params))
+    session = _create_session(model_path, info_out, provider=_stage_provider(params), params=params)
     reporter = _make_progress_reporter(params)
     _publish_ort_info(info_out, params, reporter)
     try:
@@ -632,7 +639,7 @@ def run_onnx_upscaler(request):
     inputs = request.get('inputs') or {}
     image_count = int(params.get('image_count') or 0)
     from upscaler_handler import OnnxUpscaler
-    upscaler = OnnxUpscaler(model_path, scale=scale, sdxl_tuned=True)
+    upscaler = OnnxUpscaler(model_path, scale=scale, provider=_stage_provider(params), sdxl_tuned=True)
     if image_count > 1 or ('image_0' in inputs and 'image_u8' not in inputs):
         n = image_count or len([k for k in inputs if k.startswith('image_')])
         images = [np.ascontiguousarray(_load_input(inputs[f'image_{i}'])) for i in range(n)]
@@ -653,12 +660,12 @@ _STAGE_HANDLERS = {
 }
 
 
-def _save_outputs(outputs, out_dir, use_shm=False):
+def _save_outputs(outputs, out_dir, use_shm=False, keeper=None):
     meta = {}
     for name, arr in outputs.items():
         arr = np.ascontiguousarray(arr)
         if use_shm:
-            info = write_shm_array(arr)
+            info = keeper.write(arr) if keeper is not None else write_shm_array(arr)
             meta[name] = {'shm': info, 'shape': list(np.asarray(arr).shape), 'dtype': str(np.asarray(arr).dtype)}
         else:
             filename = f'{name}.npy'
@@ -715,35 +722,41 @@ def _run_daemon():
     ipc_out = sys.stdout.buffer
     ipc_in = sys.stdin.buffer
     sys.stdout = sys.stderr
-    while True:
-        try:
-            payload, eof = _read_frame(ipc_in)
-        except Exception as err:
-            print(f'[SDXL daemon] lettura frame fallita: {err}', file=sys.stderr, flush=True)
-            return 0
-        if eof:
-            return 0
-        if not isinstance(payload, dict) or payload.get('action') == 'shutdown':
-            return 0
-        stage = payload.get('stage')
-        try:
-            handler = _STAGE_HANDLERS.get(stage)
-            if handler is None:
-                raise ValueError(f"Stadio sconosciuto: {stage}")
-            outputs, info = handler(payload)
-            out_dir = payload.get('out_dir') or os.path.join(
-                tempfile.gettempdir(), 'ExaCoreAi', 'sdxl_stage')
-            meta = _save_outputs(outputs, out_dir, use_shm=True)
-            response = {'ok': True, 'outputs': meta, 'ort_info': info or {}}
-        except Exception as err:
-            response = {'ok': False, 'error': str(err), 'trace': traceback.format_exc()[-2000:]}
-        body = pickle.dumps(response, protocol=pickle.HIGHEST_PROTOCOL)
-        header = len(body).to_bytes(8, 'big', signed=False)
-        try:
-            _write_frame(ipc_out, header, body)
-        except Exception as err:
-            print(f'[SDXL daemon] scrittura risposta fallita: {err}', file=sys.stderr, flush=True)
-            return 0
+    try:
+        while True:
+            try:
+                payload, eof = _read_frame(ipc_in)
+            except Exception as err:
+                print(f'[SDXL daemon] lettura frame fallita: {err}', file=sys.stderr, flush=True)
+                return 0
+            if eof:
+                return 0
+            if not isinstance(payload, dict) or payload.get('action') == 'shutdown':
+                return 0
+            # Gli output dello stadio precedente sono gia' stati letti dal padre:
+            # si rilasciano gli handle (Windows) all'inizio della richiesta successiva.
+            _OUTPUT_SHM_KEEPER.release_all()
+            stage = payload.get('stage')
+            try:
+                handler = _STAGE_HANDLERS.get(stage)
+                if handler is None:
+                    raise ValueError(f"Stadio sconosciuto: {stage}")
+                outputs, info = handler(payload)
+                out_dir = payload.get('out_dir') or os.path.join(
+                    tempfile.gettempdir(), 'ExaCoreAi', 'sdxl_stage')
+                meta = _save_outputs(outputs, out_dir, use_shm=True, keeper=_OUTPUT_SHM_KEEPER)
+                response = {'ok': True, 'outputs': meta, 'ort_info': info or {}}
+            except Exception as err:
+                response = {'ok': False, 'error': str(err), 'trace': traceback.format_exc()[-2000:]}
+            body = pickle.dumps(response, protocol=pickle.HIGHEST_PROTOCOL)
+            header = len(body).to_bytes(8, 'big', signed=False)
+            try:
+                _write_frame(ipc_out, header, body)
+            except Exception as err:
+                print(f'[SDXL daemon] scrittura risposta fallita: {err}', file=sys.stderr, flush=True)
+                return 0
+    finally:
+        _OUTPUT_SHM_KEEPER.release_all()
 
 
 def main(argv):

@@ -267,6 +267,11 @@ class CoreProcess:
 
             bridge_env = self._build_bridge_env()
 
+            popen_kwargs = {}
+            if os.name == 'nt':
+                creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                if creationflags:
+                    popen_kwargs['creationflags'] = creationflags
             self.process = subprocess.Popen(
                 [
                     self.python_executable,
@@ -276,7 +281,8 @@ class CoreProcess:
                 stdout=subprocess.PIPE,
                 stderr=self._stderr_file,
                 env=bridge_env,
-                cwd=os.path.dirname(self.daemon_script_path) or os.getcwd()
+                cwd=os.path.dirname(self.daemon_script_path) or os.getcwd(),
+                **popen_kwargs
             )
             return self.process
 

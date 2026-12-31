@@ -298,6 +298,18 @@ class DependencyManager:
 
     def execute_installations(self):
         """Install missing pip dependencies for every runtime job in the plan."""
+        profile_dict = None
+        to_dict = getattr(self.hardware_profile, "to_dict", None)
+        if callable(to_dict):
+            profile_dict = to_dict()
+        if not isinstance(profile_dict, dict):
+            profile_dict = {
+                key: getattr(self.hardware_profile, key, None)
+                for key in ("os_type", "compute_backend", "arch", "is_rosetta",
+                            "ram_total_mb", "vram_total_mb", "device_id",
+                            "unified_memory", "primary_gpu_name")
+            }
+        self._log("Hardware profile: {}".format(profile_dict), "INFO")
         jobs = self.plan.get("jobs", [])
         runtime_jobs = []
         for job in jobs:
