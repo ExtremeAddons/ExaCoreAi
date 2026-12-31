@@ -1081,6 +1081,57 @@ def test_onnx_upscaler_run_tiled_batch_single_session():
         _uh.create_ort_session = original
 
 
+def test_onnx_upscaler_pads_to_multiple_of_4():
+    """OnnxUpscaler: input/tile dispari vengono paddati a multiplo di 4 prima della sessione
+    ONNX e l'output viene ritagliato alla dimensione esatta (orig * 2)."""
+    import upscaler_handler as _uh
+
+    received = []
+
+    class StubInput:
+        name = 'input'
+        type = 'tensor(float)'
+
+    class StubOutput:
+        name = 'output'
+
+    class StubSession:
+        def get_inputs(self):
+            return [StubInput()]
+
+        def get_outputs(self):
+            return [StubOutput()]
+
+        def run(self, output_names, feeds):
+            inp = feeds['input']
+            received.append(tuple(inp.shape[2:]))
+            return [np.repeat(np.repeat(inp, 2, axis=2), 2, axis=3)]
+
+    def fake_create(model_path, provider=None, preferred=None, cache_dir=None, info_out=None):
+        return StubSession()
+
+    original = _uh.create_ort_session
+    _uh.create_ort_session = fake_create
+    try:
+        up = _uh.OnnxUpscaler(model_path='/tmp/fake_x2.onnx', scale=2, tile_size=64, overlap=8)
+        rng = np.random.default_rng(11)
+        for h, w in ((384, 195), (65, 195), (1, 3)):
+            img = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+            out = up.run(img)
+            assert out.shape == (h * 2, w * 2, 3), \
+                f"run {h}x{w}: atteso {(h * 2, w * 2, 3)}, ottenuto {out.shape}"
+            out_tiled = up.run_tiled(img, tile_size=64, overlap=8)
+            assert out_tiled.shape == (h * 2, w * 2, 3), \
+                f"run_tiled {h}x{w}: atteso {(h * 2, w * 2, 3)}, ottenuto {out_tiled.shape}"
+        assert received, "nessuna inferenza registrata"
+        for th, tw in received:
+            assert th % 4 == 0 and tw % 4 == 0, \
+                f"tensore non multiplo di 4 inviato a ONNX: {th}x{tw}"
+        print("[OK] OnnxUpscaler: padding a multiplo di 4 e ritaglio esatto per run/run_tiled")
+    finally:
+        _uh.create_ort_session = original
+
+
 def test_spherical_projection_roundtrip_uv_and_px():
     """uv -> rays -> uv e px -> rays -> px con errore < 1e-6 su equatore, bordi 0/360 e poli."""
     from image_pipeline.spherical_projection import EquirectangularProjection
@@ -3040,6 +3091,7 @@ def main():
         test_onnx_upscaler_default_tile_sizes,
         test_base_upscaler_run_tiled_batch_mixed_sizes,
         test_onnx_upscaler_run_tiled_batch_single_session,
+        test_onnx_upscaler_pads_to_multiple_of_4,
         test_spherical_projection_roundtrip_uv_and_px,
         test_spherical_polygon_roundtrip,
         test_spherical_normalizer_south_pole,

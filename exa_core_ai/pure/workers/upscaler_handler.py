@@ -74,7 +74,17 @@ class OnnxUpscaler(BaseUpscaler):
         inp = session.get_inputs()[0]
         out_name = session.get_outputs()[0].name
 
-        tensor = np.transpose(img_u8.astype(np.float32) / 255.0, (2, 0, 1))[None]
+        orig_h, orig_w = img_u8.shape[:2]
+        pad_h = 0 if orig_h % 4 == 0 else 4 - (orig_h % 4)
+        pad_w = 0 if orig_w % 4 == 0 else 4 - (orig_w % 4)
+        work_u8 = img_u8
+        if pad_h > 0 or pad_w > 0:
+            # RealESRGAN ONNX fallisce nel Reshape/pixel_unshuffle se H/W non sono multipli di 4.
+            pad_mode = 'reflect' if (orig_h > pad_h and orig_w > pad_w) else 'edge'
+            work_u8 = np.pad(img_u8, ((0, pad_h), (0, pad_w), (0, 0)), mode=pad_mode)
+        in_h, in_w = work_u8.shape[:2]
+
+        tensor = np.transpose(work_u8.astype(np.float32) / 255.0, (2, 0, 1))[None]
         if 'float16' in str(inp.type).lower():
             tensor = tensor.astype(np.float16)
         outs, sess_used, fell_back = run_oom_safe(
@@ -91,6 +101,10 @@ class OnnxUpscaler(BaseUpscaler):
         out = np.transpose(out, (1, 2, 0))
         if out.shape[-1] == 4:
             out = out[..., :3]
+        if pad_h > 0 or pad_w > 0:
+            crop_h = max(1, int(round(orig_h * (out.shape[0] / float(in_h)))))
+            crop_w = max(1, int(round(orig_w * (out.shape[1] / float(in_w)))))
+            out = out[:crop_h, :crop_w]
         # Alcuni modelli ONNX restituiscono valori in 0..255 invece di 0..1: rileva la
         # scala dal picco massimo e normalizza prima della conversione a uint8.
         if float(np.nanmax(out)) > 4.0:
