@@ -337,7 +337,7 @@ def _luma_levels(rgb):
 
 
 def match_grain(out_u8, src_t, mask_bool, seed=0, radius=GRAIN_BLUR_RADIUS, corona_px=GRAIN_CORONA_PX,
-                max_levels=GRAIN_MAX_LEVELS, feather_px=0, exclude_mask=None):
+                max_levels=GRAIN_MAX_LEVELS, feather_px=0, exclude_mask=None, precomputed_dist_out=None):
     """Adatta la grana interna alla grana esterna della sorgente (rumore passa-alto deterministico).
 
     Estrae l'alta frequenza della luminanza (luminanza - box blur) dentro la maschera in
@@ -361,7 +361,13 @@ def match_grain(out_u8, src_t, mask_bool, seed=0, radius=GRAIN_BLUR_RADIUS, coro
     src_arr = np.asarray(src_t)
     if src_arr.shape[:2] != out.shape[:2] or not bool(mask_bool.any()) or bool(mask_bool.all()):
         return out, stats
-    dist_out = distance_transform_outward(mask_bool)
+    dist_out = None
+    if precomputed_dist_out is not None:
+        cand = np.asarray(precomputed_dist_out)
+        if cand.ndim == 2 and cand.shape == mask_bool.shape:
+            dist_out = cand
+    if dist_out is None:
+        dist_out = distance_transform_outward(mask_bool)
     corona = (~mask_bool) & (dist_out > 0.0) & (dist_out <= float(corona_px))
     if exclude_mask is not None:
         exclude_arr = np.asarray(exclude_mask, dtype=bool)
@@ -386,7 +392,8 @@ def match_grain(out_u8, src_t, mask_bool, seed=0, radius=GRAIN_BLUR_RADIUS, coro
         return out, stats
 
     deficit = float(np.sqrt(max(std_out * std_out - std_in * std_in, 0.0)))
-    grain_alpha = build_outward_alpha(mask_bool.astype(np.uint8) * 255, int(feather_px or 0))
+    grain_alpha = build_outward_alpha(mask_bool.astype(np.uint8) * 255, int(feather_px or 0),
+                                      precomputed_dist_out=dist_out)
     active = grain_alpha > 0.0
     if not bool(active.any()):
         return out, stats

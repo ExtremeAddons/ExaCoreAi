@@ -51,12 +51,13 @@ def dilate_mask_u8(mask_u8: np.ndarray, radius_px: int) -> np.ndarray:
     return (dist <= float(radius_px)).astype(np.uint8) * 255
 
 
-def build_outward_alpha(mask_u8: np.ndarray, feather_px: int) -> np.ndarray:
+def build_outward_alpha(mask_u8: np.ndarray, feather_px: int, precomputed_dist_out=None) -> np.ndarray:
     """Costruisce una mappa alpha float32 [0, 1]: 1.0 dentro la maschera, sfumatura coseno solo fuori.
 
     Con feather_px > 0: alpha = 1.0 dentro mask_bool (>127); fuori rampa coseno
     0.5*(1+cos(pi*min(dist/feather_px, 1))) con 0.0 oltre feather_px. Con feather_px <= 0:
-    bordo binario 0/1.
+    bordo binario 0/1. `precomputed_dist_out` (stessa forma 2D della maschera) riusa la
+    distance transform gia' calcolata dal chiamante senza ricalcolarla.
     """
     arr = np.asarray(mask_u8)
     if arr.ndim == 3:
@@ -64,7 +65,13 @@ def build_outward_alpha(mask_u8: np.ndarray, feather_px: int) -> np.ndarray:
     mask_bool = arr > 127
     if not feather_px or feather_px <= 0:
         return mask_bool.astype(np.float32)
-    dist_out = distance_transform_outward(mask_bool)   # 0 dentro, >0 fuori
+    dist_out = None
+    if precomputed_dist_out is not None:
+        cand = np.asarray(precomputed_dist_out)
+        if cand.ndim == 2 and cand.shape == mask_bool.shape:
+            dist_out = cand
+    if dist_out is None:
+        dist_out = distance_transform_outward(mask_bool)   # 0 dentro, >0 fuori
     t_out = np.clip(dist_out / float(feather_px), 0.0, 1.0)
     alpha_out = (0.5 * (1.0 + np.cos(np.pi * t_out))).astype(np.float32)
     alpha = np.where(mask_bool, np.float32(1.0), alpha_out).astype(np.float32)

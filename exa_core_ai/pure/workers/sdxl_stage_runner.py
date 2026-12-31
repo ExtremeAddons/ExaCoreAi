@@ -15,14 +15,15 @@
 #   #
 #   Copyright 2019-2026(C) Andrea Donati
 
-_TREE_DESC = "sdxl_stage_runner: esegue uno stadio pesante SDXL in processo figlio isolato (npy + json, attesa, cleanup, VRAM al driver)."
+_TREE_DESC = "sdxl_stage_runner: esegue uno stadio pesante SDXL in processo figlio isolato (SharedMemory + json, attesa, cleanup, VRAM al driver)."
 
 """Runner di stadio in processo figlio per la pipeline SDXL (T27).
 
-Ogni chiamata a StageRunner.run() avvia `python sdxl_stage_worker.py <request.json>`,
-attende la fine (il figlio termina subito dopo lo stadio: la VRAM torna al driver),
-carica gli output .npy e pulisce la cartella temporanea. Su errore/deposito segnala il
-messaggio del figlio e non lascia processi o file orfani.
+Ogni chiamata a StageRunner.run() scrive gli input in SharedMemory, avvia
+`python sdxl_stage_worker.py <request.json>`, attende la fine (il figlio termina subito
+dopo lo stadio: la VRAM torna al driver), legge gli output da SharedMemory e fa sempre
+unlink di tutti i segmenti creati (anche in caso di errore/timeout). Su errore segnala il
+messaggio del figlio e non lascia processi, file o segmenti orfani.
 """
 
 import atexit
@@ -36,6 +37,8 @@ import threading
 import uuid
 
 import numpy as np
+
+from shm_utils import read_shm_array, unlink_shm, write_shm_array
 
 _ACTIVE_CHILDREN = set()
 
@@ -94,6 +97,23 @@ class StageRunner:
         os.makedirs(base, exist_ok=True)
         return base
 
+    @staticmethod
+    def _read_result(result_path):
+        if not os.path.isfile(result_path):
+            return {}
+        try:
+            with open(result_path, 'r', encoding='utf-8') as fp:
+                data = json.load(fp)
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _unlink_output_shms(result):
+        for meta in (result.get('outputs') or {}).values():
+            if isinstance(meta, dict) and meta.get('shm'):
+                unlink_shm(meta['shm'])
+
     def run(self, stage, inputs=None, params=None):
         """Esegue `stage` in un processo figlio; ritorna {'outputs': {name: ndarray}, 'ort_info': dict}."""
         work_dir = os.path.join(self._temp_root(), f'{os.getpid()}_{uuid.uuid4().hex[:10]}')
@@ -102,18 +122,21 @@ class StageRunner:
         result_path = os.path.join(work_dir, 'result.json')
         out_dir = os.path.join(work_dir, 'out')
         os.makedirs(out_dir, exist_ok=True)
+        created_shms = []
+        result = {}
         try:
-            input_paths = {}
+            input_info = {}
             for name, arr in (inputs or {}).items():
-                path = os.path.join(work_dir, f'in_{name}.npy')
-                np.save(path, np.ascontiguousarray(arr))
-                input_paths[name] = path
+                info = write_shm_array(arr)
+                created_shms.append(info)
+                input_info[name] = info
             request = {
                 'stage': stage,
-                'inputs': input_paths,
+                'inputs': input_info,
                 'params': dict(params or {}),
                 'out_dir': out_dir,
                 'result_path': result_path,
+                'use_shm': True,
             }
             with open(request_path, 'w', encoding='utf-8') as fp:
                 json.dump(request, fp)
@@ -146,13 +169,7 @@ class StageRunner:
                 except Exception:
                     pass
 
-            result = {}
-            if os.path.isfile(result_path):
-                try:
-                    with open(result_path, 'r', encoding='utf-8') as fp:
-                        result = json.load(fp)
-                except (OSError, ValueError):
-                    result = {}
+            result = self._read_result(result_path)
             if proc.returncode != 0 or not result.get('ok'):
                 err = result.get('error') or (stderr or stdout or '').strip()[-800:] or f'exit code {proc.returncode}'
                 trace = result.get('trace') or ''
@@ -160,7 +177,16 @@ class StageRunner:
 
             outputs = {}
             for name, meta in (result.get('outputs') or {}).items():
-                outputs[name] = np.load(meta['path'])
+                if isinstance(meta, dict) and meta.get('shm'):
+                    outputs[name] = read_shm_array(meta['shm'], copy=True)
+                    unlink_shm(meta['shm'])
+                else:
+                    outputs[name] = np.load(meta['path'])
             return {'outputs': outputs, 'ort_info': result.get('ort_info') or {}}
         finally:
+            for info in created_shms:
+                unlink_shm(info)
+            if not result:
+                result = self._read_result(result_path)
+            self._unlink_output_shms(result)
             shutil.rmtree(work_dir, ignore_errors=True)

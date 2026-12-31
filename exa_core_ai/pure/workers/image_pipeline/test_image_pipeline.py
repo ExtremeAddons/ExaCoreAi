@@ -3050,6 +3050,317 @@ def test_return_cropped_flat_projection_border_masks_no_wrap():
     print("[OK] return_cropped flat ai bordi opposti: shift_x=0, nessun roll, ricostruzione esatta")
 
 
+def test_bilinear_sample_cv2_matches_analytic():
+    """_bilinear_sample (cv2.remap) coincide con l'interpolazione bilineare analitica."""
+    from image_pipeline.spherical_projection import _bilinear_sample
+
+    def _ref_bilinear(img, xs, ys, wrap_x):
+        img = np.asarray(img)
+        h, w = img.shape[:2]
+        was_2d = img.ndim == 2
+        if was_2d:
+            img = img[..., None]
+        xs = np.asarray(xs, dtype=np.float64)
+        ys = np.asarray(ys, dtype=np.float64)
+        if wrap_x:
+            x0 = np.floor(xs).astype(np.int64)
+            fx = (xs - x0).astype(np.float32)
+            x0i = np.mod(x0, w)
+            x1i = (x0 + 1) % w
+        else:
+            xs_c = np.clip(xs, 0.0, float(w - 1))
+            x0 = np.floor(xs_c).astype(np.int64)
+            fx = (xs_c - x0).astype(np.float32)
+            x0i = x0
+            x1i = np.minimum(x0 + 1, w - 1)
+        ys_c = np.clip(ys, 0.0, float(h - 1))
+        y0 = np.floor(ys_c).astype(np.int64)
+        fy = (ys_c - y0).astype(np.float32)
+        y1i = np.minimum(y0 + 1, h - 1)
+        w00 = ((1.0 - fx) * (1.0 - fy))[..., None]
+        w10 = (fx * (1.0 - fy))[..., None]
+        w01 = ((1.0 - fx) * fy)[..., None]
+        w11 = (fx * fy)[..., None]
+        out = (img[y0, x0i].astype(np.float32) * w00
+               + img[y0, x1i].astype(np.float32) * w10
+               + img[y1i, x0i].astype(np.float32) * w01
+               + img[y1i, x1i].astype(np.float32) * w11)
+        if img.dtype == np.float32:
+            out = out.astype(np.float32)
+        else:
+            out = np.clip(np.rint(out), 0, 255).astype(img.dtype)
+        if was_2d:
+            out = out[..., 0]
+        return out
+
+    rng = np.random.default_rng(41)
+    h, w = 48, 96
+    img_u8 = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    img_f32 = (rng.random((h, w, 3)).astype(np.float32) * 40.0)  # HDR > 1
+    xs_rows = [np.linspace(-3.0, w + 2.0, 12), np.linspace(0.0, w - 1.0, 12),
+               rng.uniform(-4.0, w + 4.0, 12)]
+    ys_rows = [np.linspace(-2.5, h + 1.0, 12), np.linspace(0.0, h - 1.0, 12),
+               rng.uniform(-3.0, h + 2.0, 12)]
+    xs = np.stack(xs_rows)
+    ys = np.stack(ys_rows)
+
+    for img in (img_u8, img_f32, img_u8[..., 0], img_f32[..., 0]):
+        for wrap_x in (True, False):
+            got = _bilinear_sample(img, xs, ys, wrap_x=wrap_x)
+            ref = _ref_bilinear(img, xs, ys, wrap_x)
+            assert got.shape == ref.shape, f"forma {got.shape} != {ref.shape}"
+            assert got.dtype == ref.dtype, f"dtype {got.dtype} != {ref.dtype}"
+            diff = np.abs(got.astype(np.float64) - ref.astype(np.float64))
+            max_diff = float(diff.max())
+            if img.dtype == np.float32:
+                assert max_diff < 0.0001, f"float32 wrap_x={wrap_x} max_diff={max_diff}"
+            else:
+                assert max_diff <= 1.0, f"uint8 wrap_x={wrap_x} max_diff={max_diff}"
+    # bordo w-1 -> 0 con wrap_x=True (coordinate che attraversano 0/360)
+    img = np.zeros((4, 8, 3), dtype=np.float32)
+    img[:, 7, :] = 10.0
+    img[:, 0, :] = 30.0
+    got = _bilinear_sample(img, np.array([[7.5]]), np.array([[1.0]]), wrap_x=True)
+    assert abs(float(got[0, 0, 0]) - 20.0) < 0.0001, f"bordo wrap errato: {got[0, 0, 0]}"
+    print("[OK] _bilinear_sample cv2.remap: coincide con il bilineare analitico (uint8/float32, 2D/3D, wrap/no-wrap)")
+
+
+def test_spherical_forward_extra_mask_matches_projection():
+    """SphericalImageNormalizer.forward con extra_mask: stessa maschera di _project_mask_to_frame."""
+    from image_pipeline.spherical_projection import (EquirectangularProjection,
+                                                     SphericalImageNormalizer)
+    from image_pipeline.orchestrator import ImageAIOrchestrator
+
+    rng = np.random.default_rng(43)
+    h, w = 128, 256
+    img = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[40:70, 100:140] = 255
+    extra = np.zeros((h, w), dtype=np.uint8)
+    extra[20:100, 70:190] = 255
+    ys, xs = np.where(mask > 0)
+    frame = EquirectangularProjection.fit_tangent_frame(xs, ys, w, h, out_size=64)
+    normalizer = SphericalImageNormalizer()
+
+    result2 = normalizer.forward(img, mask, frame)
+    assert isinstance(result2, tuple) and len(result2) == 2, "senza extra_mask il ritorno deve avere 2 elementi"
+    result3 = normalizer.forward(img, mask, frame, extra_mask=extra)
+    assert isinstance(result3, tuple) and len(result3) == 3
+    flat_img, flat_mask, extra_flat = result3
+    assert np.array_equal(flat_img, result2[0]) and np.array_equal(flat_mask, result2[1])
+    expected = ImageAIOrchestrator._project_mask_to_frame(extra, frame)
+    assert np.array_equal(extra_flat, expected), "extra_mask proiettata diversa da _project_mask_to_frame"
+    print("[OK] SphericalImageNormalizer.forward: extra_mask in un passaggio == _project_mask_to_frame")
+
+
+def test_tone_mapper_inverse_lut_matches_analytic():
+    """ToneMapper.inverse: LUT sRGB uint8 coincide (<=1e-6) con la formula analitica su 256 livelli."""
+    from image_pipeline.tone_mapper import ToneMapper, _srgb_to_linear
+
+    levels = np.arange(256, dtype=np.uint8).reshape(16, 16, 1)
+    lin_ref = _srgb_to_linear(levels.astype(np.float32) / 255.0)
+    ctx = PipelineContext()
+    ctx.is_float = True
+    ctx.is_hdr = False
+    ctx.exposure_scale = 1.0
+    out_ldr = ToneMapper().inverse(levels, ctx)
+    assert out_ldr.dtype == np.float32 and out_ldr.shape == lin_ref.shape
+    diff_ldr = float(np.max(np.abs(out_ldr - lin_ref)))
+    assert diff_ldr <= 1e-6, f"LDR LUT max diff {diff_ldr}"
+
+    ctx.is_hdr = True
+    ctx.hdr_max = 10.0
+    ctx.exposure_scale = 1.5
+    out_hdr = ToneMapper().inverse(levels, ctx)
+    scale = 1.5
+    hdr_cap = 10.0 * scale
+    max_m = hdr_cap / (1.0 + hdr_cap)
+    m_lin = np.max(lin_ref, axis=2, keepdims=True)
+    m_clamped = np.clip(m_lin, 0.0, max_m)
+    m_restored = m_clamped / np.maximum(np.subtract(1.0, m_clamped), 0.000001)
+    inv_gain = np.where(m_lin > 0.000001, m_restored / np.maximum(m_lin, 0.000001), 1.0)
+    ref_hdr = (lin_ref * inv_gain / scale).astype(np.float32)
+    diff_hdr = float(np.max(np.abs(out_hdr - ref_hdr)))
+    assert diff_hdr <= 1e-6, f"HDR LUT max diff {diff_hdr}"
+    print(f"[OK] ToneMapper.inverse LUT: 256 livelli combaciano (LDR max diff {diff_ldr}, HDR max diff {diff_hdr})")
+
+
+def test_precomputed_dist_out_match_grain_and_build_patch_rgba_identical():
+    """match_grain e build_patch_rgba con precomputed_dist_out: output identico byte a byte."""
+    from image_pipeline.hd_detail import match_grain
+    from image_pipeline.mask_ops import distance_transform_outward
+    from image_pipeline.cropper import RegionCropper
+
+    rng = np.random.default_rng(47)
+    h = w = 96
+    mask = np.zeros((h, w), dtype=bool)
+    mask[25:70, 30:75] = True
+    out = np.full((h, w, 3), 128, np.uint8)
+    src = rng.integers(60, 200, (h, w, 3), dtype=np.uint8)
+    dist = distance_transform_outward(mask)
+    ref, stats_ref = match_grain(out, src, mask, seed=123, max_levels=8.0, feather_px=10)
+    pre, stats_pre = match_grain(out, src, mask, seed=123, max_levels=8.0, feather_px=10,
+                                 precomputed_dist_out=dist)
+    assert stats_ref == stats_pre
+    assert np.array_equal(ref, pre), "match_grain con precomputed_dist_out diverso dal riferimento"
+
+    crop_mask = mask.astype(np.uint8) * 255
+    patch_u8 = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    cropper = RegionCropper()
+    for is_float in (False, True):
+        patch = (patch_u8.astype(np.float32) / 255.0) if is_float else patch_u8
+        for feather in (0, 6, 24):
+            p_ref = cropper.build_patch_rgba(patch, crop_mask, is_float=is_float, feather_px=feather)
+            p_pre = cropper.build_patch_rgba(patch, crop_mask, is_float=is_float, feather_px=feather,
+                                             precomputed_dist_out=dist)
+            assert p_ref.dtype == p_pre.dtype and p_ref.shape == p_pre.shape
+            assert np.array_equal(p_ref, p_pre), \
+                f"build_patch_rgba precomputed diverso (is_float={is_float}, feather={feather})"
+    print("[OK] match_grain e build_patch_rgba: precomputed_dist_out identico byte a byte")
+
+
+def test_prepare_local_inpainting_no_full_copy_and_independent_crops():
+    """prepare_local_inpainting: niente copia dell'immagine intera, crop contigui indipendenti (anche da SHM e con wrap_x)."""
+    from shm_utils import open_shm_array, unlink_shm, write_shm_array
+
+    rng = np.random.default_rng(53)
+    h, w = 1024, 1024
+    img = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    img_before = img.copy()
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[300:420, 0:30] = 255  # tocca il bordo 0 -> wrap shift
+
+    eng = StubEngine(size=(1024, 1024))
+    orch = ImageAIOrchestrator(eng)
+    state = orch.prepare_local_inpainting(img, mask, wrap_x=True, feather_px=8,
+                                          engine_options={'spherical_normalize': False})
+    assert np.array_equal(img, img_before), "l'array sorgente non deve essere mutato"
+    assert state['work_img'] is None, "state non deve salvare l'intera immagine in work_img"
+    assert state['work_shape'] == (h, w)
+    assert state['src_dtype'] == img.dtype
+    assert state['shift_x'] == w // 2
+    region = state['regions'][0]
+    x0, y0, x1, y1 = region['ctx'].crop_coords
+    expected = np.roll(img, state['shift_x'], axis=1)[y0:y1, x0:x1]
+    assert np.array_equal(region['in_img'], expected), "crop con wrap non coincide con il roll dell'immagine"
+    assert region['in_img'].flags['C_CONTIGUOUS']
+    assert not np.shares_memory(region['in_img'], img)
+    region['in_img'][0, 0, 0] = int(region['in_img'][0, 0, 0]) ^ 0xFF
+    assert np.array_equal(img, img_before), "mutare il crop non deve toccare l'immagine originale"
+
+    img_info = write_shm_array(img)
+    mask_info = write_shm_array(mask)
+    try:
+        with open_shm_array(img_info) as img_view, open_shm_array(mask_info) as mask_view:
+            state_shm = orch.prepare_local_inpainting(
+                img_view, mask_view, wrap_x=True, feather_px=8,
+                engine_options={'spherical_normalize': False})
+        region_shm = state_shm['regions'][0]
+        assert state_shm['work_img'] is None
+        assert np.array_equal(region_shm['in_img'], expected)
+        assert region_shm['in_img'].flags['C_CONTIGUOUS']
+        assert region_shm['in_img'].base is None or not isinstance(region_shm['in_img'].base, memoryview)
+    finally:
+        unlink_shm(img_info)
+        unlink_shm(mask_info)
+    print("[OK] prepare_local_inpainting: no copia full, work_img=None, crop contigui/indipendenti anche da SHM e con wrap_x")
+
+
+_STUB_STAGE_WORKER = """
+import json
+import os
+import sys
+
+sys.path.insert(0, __WORKERS_DIR__)
+import numpy as np
+from shm_utils import read_shm_array, write_shm_array
+
+with open(sys.argv[1], 'r', encoding='utf-8') as fp:
+    request = json.load(fp)
+inputs = request['inputs']
+loaded = {}
+for name, entry in inputs.items():
+    if not isinstance(entry, dict) or not entry.get('name'):
+        raise AssertionError('atteso descrittore SharedMemory, ricevuto: %r' % (entry,))
+    loaded[name] = read_shm_array(entry, copy=True)
+out = {'sum': np.ascontiguousarray((loaded['a'] + loaded['b']).astype(np.float32))}
+os.makedirs(request['out_dir'], exist_ok=True)
+meta = {}
+for name, arr in out.items():
+    info = write_shm_array(arr)
+    meta[name] = {'shm': info, 'shape': list(arr.shape), 'dtype': str(arr.dtype)}
+with open(request['params']['trace'], 'w', encoding='utf-8') as fp:
+    json.dump({'pid': os.getpid(),
+               'input_names': [e['name'] for e in inputs.values()],
+               'output_names': [m['shm']['name'] for m in meta.values()],
+               'use_shm': request.get('use_shm')}, fp)
+with open(request['result_path'], 'w', encoding='utf-8') as fp:
+    json.dump({'ok': True, 'outputs': meta, 'ort_info': {}}, fp)
+"""
+
+
+def test_shm_open_array_unlink_and_stage_runner():
+    """open_shm_array/unlink_shm senza leak; StageRunner trasferisce via SHM, termina il figlio e pulisce i segmenti."""
+    import json
+    import shutil
+    import tempfile
+    from shm_utils import open_shm_array, read_shm_array, unlink_shm, write_shm_array
+    from sdxl_stage_runner import StageRunner
+
+    arr = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    info = write_shm_array(arr)
+    try:
+        with open_shm_array(info) as view:
+            assert view.shape == arr.shape and view.dtype == arr.dtype
+            assert np.array_equal(view, arr)
+            view[0, 0, 0] = 99.0
+        assert float(read_shm_array(info)[0, 0, 0]) == 99.0, "open_shm_array deve essere zero copy"
+    finally:
+        unlink_shm(info)
+    try:
+        read_shm_array(info)
+        raise AssertionError('segmento ancora esistente dopo unlink_shm')
+    except FileNotFoundError:
+        pass
+    unlink_shm(info)
+
+    tmp = tempfile.mkdtemp()
+    try:
+        worker = os.path.join(tmp, 'stub_stage_worker.py')
+        with open(worker, 'w', encoding='utf-8') as fp:
+            fp.write(_STUB_STAGE_WORKER.replace('__WORKERS_DIR__', repr(_WORKERS_DIR)))
+        trace = os.path.join(tmp, 'trace.json')
+        runner = StageRunner(worker_script=worker, timeout=60)
+        a = np.arange(12, dtype=np.float32).reshape(3, 4)
+        b = np.ones((3, 4), dtype=np.float32)
+        res = runner.run('stub_shm', inputs={'a': a, 'b': b}, params={'trace': trace})
+        out = res['outputs']['sum']
+        assert out.shape == a.shape and out.dtype == np.float32
+        assert np.array_equal(out, a + b)
+        with open(trace, 'r', encoding='utf-8') as fp:
+            tr = json.load(fp)
+        assert tr['use_shm'] is True
+        assert int(tr['pid']) != os.getpid(), "lo stadio deve girare in un processo figlio"
+        if os.name != 'nt':
+            alive = True
+            try:
+                os.kill(int(tr['pid']), 0)
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                alive = True
+            assert not alive, "figlio ancora vivo dopo la fine dello stadio"
+        for name in list(tr['input_names']) + list(tr['output_names']):
+            try:
+                read_shm_array({'name': name, 'shape': [1], 'dtype': 'uint8'})
+                raise AssertionError(f'segmento SharedMemory non ripulito: {name}')
+            except FileNotFoundError:
+                pass
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("[OK] shm_utils + StageRunner: open/unlink senza leak, trasferimento SHM, figlio terminato, segmenti ripuliti")
+
+
 def main():
     tests = [
         test_tone_mapper_hdr_max_rgb_preserves_chroma,
@@ -3136,6 +3447,12 @@ def main():
         test_prepare_infer_mask_matches_user_mask,
         test_ort_large_model_detects_bin_external_data,
         test_tone_mapper_forward_mask_excludes_dark_object,
+        test_bilinear_sample_cv2_matches_analytic,
+        test_spherical_forward_extra_mask_matches_projection,
+        test_tone_mapper_inverse_lut_matches_analytic,
+        test_precomputed_dist_out_match_grain_and_build_patch_rgba_identical,
+        test_prepare_local_inpainting_no_full_copy_and_independent_crops,
+        test_shm_open_array_unlink_and_stage_runner,
     ]
     failures = 0
     for t in tests:

@@ -22,6 +22,7 @@ import os
 import sys
 import time
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -148,6 +149,7 @@ class ImageAIOrchestrator:
             'regions': [],
             'ctx': ctx,
             'work_img': None,
+            'work_shape': (int(image_arr.shape[0]), int(image_arr.shape[1])),
             'empty': False,
             'src_dtype': image_arr.dtype,
             'engine_options': opts,
@@ -159,10 +161,10 @@ class ImageAIOrchestrator:
             'infer_crop_mask': None,
         }
 
-        # Copia indipendente: la composizione non deve mai mutare l'array del chiamante
-        work_img = np.ascontiguousarray(image_arr).copy()
+        # Nessuna copia dell'immagine sorgente: i crop sono estratti per regione
+        # direttamente da image_arr (contigui e indipendenti, mai viste sulla SharedMemory).
         work_mask = np.ascontiguousarray(mask_arr)
-        h, w = work_img.shape[:2]
+        h, w = int(image_arr.shape[0]), int(image_arr.shape[1])
         raw_mask = np.asarray(mask_arr)
         if raw_mask.ndim == 3:
             raw_mask = raw_mask[..., 0]
@@ -176,7 +178,6 @@ class ImageAIOrchestrator:
         if wrap_x:
             shift = RegionCropper.wrap_shift(work_mask, w, extra_pad=extra_pad)
             if shift:
-                work_img = np.ascontiguousarray(np.roll(work_img, shift, axis=1))
                 work_mask = np.ascontiguousarray(np.roll(work_mask, shift, axis=1))
         state['shift_x'] = shift
 
@@ -191,7 +192,6 @@ class ImageAIOrchestrator:
             components, w, wrap_x=bool(wrap_x),
             threshold=max(2 * extra_pad, int(round(0.015 * w))))
 
-        state['work_img'] = work_img
         cropper = RegionCropper()
         allow_rectangular = bool(getattr(self.engine, 'supports_rectangular', False))
         if opts.get('square_crop'):
@@ -201,7 +201,7 @@ class ImageAIOrchestrator:
         use_spherical = bool(wrap_x) and bool(opts.get('spherical_normalize', True))
         max_tangent_size = self._adaptive_max_tangent_size(opts, h)
         cfg = {
-            'image_arr': image_arr, 'work_img': work_img, 'h': h, 'w': w, 'shift': shift,
+            'image_arr': image_arr, 'h': h, 'w': w, 'shift': shift,
             'full_mask': full_mask,
             'extra_pad': extra_pad, 'cropper': cropper,
             'normalizer': SphericalImageNormalizer(),
@@ -334,10 +334,16 @@ class ImageAIOrchestrator:
             y0, y1, x0, x1 = cfg['cropper'].component_window(
                 comp, h, w, extra_pad=cfg['extra_pad'],
                 allow_rectangular=cfg['allow_rectangular'])
+            shift = int(cfg.get('shift') or 0)
+            if shift:
+                cols = (np.arange(x0, x1, dtype=np.int64) - shift) % w
+                crop_img = np.ascontiguousarray(cfg['image_arr'][y0:y1][:, cols])
+            else:
+                crop_img = np.array(cfg['image_arr'][y0:y1, x0:x1], copy=True, order='C')
             specs = [{
                 # Maschera della sola componente (esclude eventuali pixel estranei nel pad)
                 'crop_mask': component_crop_mask(comp, y0, y1, x0, x1),
-                'crop_img': cfg['work_img'][y0:y1, x0:x1],
+                'crop_img': crop_img,
                 'crop_coords': (x0, y0, x1, y1),
                 'crop_size': (x1 - x0, y1 - y0),
                 'frame': None,
@@ -401,14 +407,15 @@ class ImageAIOrchestrator:
         buf = self._scratch_mask(cfg['scratch'], h, w)
         if xs_orig.size:
             buf[ys_orig, xs_orig] = 255
-        flat_img, flat_mask = cfg['normalizer'].forward(cfg['image_arr'], buf, frame)
-        if xs_orig.size:
-            buf[ys_orig, xs_orig] = 0
         full_mask = cfg.get('full_mask')
         if full_mask is not None:
-            flat_infer_mask = self._project_mask_to_frame(full_mask, frame)
+            flat_img, flat_mask, flat_infer_mask = cfg['normalizer'].forward(
+                cfg['image_arr'], buf, frame, extra_mask=full_mask)
         else:
+            flat_img, flat_mask = cfg['normalizer'].forward(cfg['image_arr'], buf, frame)
             flat_infer_mask = flat_mask
+        if xs_orig.size:
+            buf[ys_orig, xs_orig] = 0
         return {'crop_img': flat_img, 'crop_mask': flat_mask, 'infer_mask': flat_infer_mask,
                 'crop_coords': (0, 0, t_size, t_size), 'crop_size': (t_size, t_size),
                 'frame': frame}
@@ -651,10 +658,20 @@ class ImageAIOrchestrator:
             return np.zeros((h, w, 4), dtype=np.float32 if state['src_dtype'] == np.float32 else np.uint8)
 
         opts = {**state.get('engine_options', {}), **(engine_options or {})}
-        work_img = state['work_img']
+        work_img = state.get('work_img')
+        work_shape = state.get('work_shape')
+        if work_shape is not None:
+            h, w = int(work_shape[0]), int(work_shape[1])
+            work_dtype = state.get('src_dtype', np.uint8)
+        elif work_img is not None:
+            h, w = work_img.shape[:2]
+            work_dtype = work_img.dtype
+        else:
+            h, w = ctx.original_shape[:2]
+            work_dtype = state.get('src_dtype', np.uint8)
         regions = state['regions']
         shift_x = int(state.get('shift_x', 0))
-        is_float_work = work_img.dtype == np.float32
+        is_float_work = work_dtype == np.float32
         cropper = RegionCropper()
         tone_mapper = ToneMapper()
 
@@ -816,21 +833,27 @@ class ImageAIOrchestrator:
                 return (patches[0], placement)
             # Multi-regione: pezza unica = tela composta ritagliata sul bbox minimo dei
             # pixel con alpha > 0 (con shift_x = w // 2 solo se la proiezione prevede il wrap 0/360).
-            canvas = self._compose_canvas(work_img, regions, patches, shift_x)
+            canvas = self._compose_canvas(work_img, regions, patches, shift_x,
+                                          work_shape=(h, w), src_dtype=work_dtype)
             return self._compact_cropped_canvas(canvas, wrap_x=bool(state.get('wrap_x', False)))
 
-        return self._compose_canvas(work_img, regions, patches, shift_x)
+        return self._compose_canvas(work_img, regions, patches, shift_x,
+                                    work_shape=(h, w), src_dtype=work_dtype)
 
     @staticmethod
     def _lanczos_resize_u8(arr, target_wh):
-        """Ridimensiona un array uint8 a target_wh (width, height) con LANCZOS solo se serve."""
+        """Ridimensiona un array uint8 a target_wh (width, height) con Lanczos/Area OpenCV."""
         if arr is None:
             return None
         tw, th = int(target_wh[0]), int(target_wh[1])
         arr = np.asarray(arr)
         if arr.shape[1] == tw and arr.shape[0] == th:
             return arr
-        return np.array(Image.fromarray(arr).resize((tw, th), Image.LANCZOS))
+        if tw < arr.shape[1] and th < arr.shape[0]:
+            interpolation = cv2.INTER_AREA
+        else:
+            interpolation = cv2.INTER_LANCZOS4
+        return cv2.resize(arr, (tw, th), interpolation=interpolation)
 
     @staticmethod
     def _resize_bool_mask(mask_bool, target_wh):
@@ -838,8 +861,9 @@ class ImageAIOrchestrator:
         arr = np.asarray(mask_bool, dtype=bool)
         if arr.shape == (th, tw):
             return arr
-        return np.array(Image.fromarray(arr.astype(np.uint8) * 255).resize(
-            (tw, th), Image.NEAREST)) > 127
+        interpolation = getattr(cv2, 'INTER_NEAREST_EXACT', cv2.INTER_NEAREST)
+        resized = cv2.resize(arr.astype(np.uint8) * 255, (tw, th), interpolation=interpolation)
+        return resized > 127
 
     @staticmethod
     def _detail_size_for_target(target_wh, max_side):
@@ -1161,8 +1185,10 @@ class ImageAIOrchestrator:
         crop_mask_bool = self._resize_bool_mask(rd['crop_mask_raw'], (tw, th))
         infer_mask_bool = self._resize_bool_mask(rd['infer_mask_raw'], (tw, th))
         cover_px = min(int(eff_feather), HD_FEATHER_COVER_MAX) if eff_feather > 0 else 0
+        dist_out = None
         if cover_px > 0:
-            feather_mask_bool = _distance_transform_outward(crop_mask_bool) <= float(cover_px)
+            dist_out = _distance_transform_outward(crop_mask_bool)
+            feather_mask_bool = dist_out <= float(cover_px)
         else:
             feather_mask_bool = crop_mask_bool
         full_active_mask = feather_mask_bool | infer_mask_bool
@@ -1187,16 +1213,20 @@ class ImageAIOrchestrator:
                   file=sys.stderr, flush=True)
         if src_t is not None and opts.get('grain_match', True) and target_max > 1024:
             grain_seed = ((base_seed + 20011) % 2147483647) or 20011
+            if dist_out is None:
+                dist_out = _distance_transform_outward(crop_mask_bool)
             out_u8, grain_stats = _match_grain(
                 out_u8, src_t, crop_mask_bool, seed=grain_seed,
                 max_levels=float(opts.get('grain_match_max_levels', 8.0)),
-                feather_px=eff_feather, exclude_mask=full_active_mask)
+                feather_px=eff_feather, exclude_mask=full_active_mask,
+                precomputed_dist_out=dist_out)
             print(f'[grain_match] std_in={grain_stats["std_in"]} std_out={grain_stats["std_out"]} '
                   f'applied_std={grain_stats["applied_std"]}', file=sys.stderr, flush=True)
         if src_t is not None and opts.get('force_outside_src', True):
             out_u8 = out_u8.copy()
             if eff_feather > 0:
-                dist_out = _distance_transform_outward(crop_mask_bool)
+                if dist_out is None:
+                    dist_out = _distance_transform_outward(crop_mask_bool)
                 far = dist_out > float(eff_feather)
                 out_u8[far] = src_t[far]
             else:
@@ -1207,9 +1237,13 @@ class ImageAIOrchestrator:
             hdr_cap = min(rctx.hdr_max, 100.0) if rctx.hdr_max > 0.0 else 100.0
             restored = np.clip(restored, 0.0, hdr_cap).astype(np.float32)
 
+        precomputed_dist = None
+        if (dist_out is not None
+                and tuple(np.asarray(region['crop_mask']).shape[:2]) == crop_mask_bool.shape[:2]):
+            precomputed_dist = dist_out
         patch_rgba = cropper.build_patch_rgba(
             restored, region['crop_mask'], is_float=is_float_work,
-            feather_px=eff_feather)
+            feather_px=eff_feather, precomputed_dist_out=precomputed_dist)
 
         frame = region.get('tangent_frame')
         if frame is not None:
@@ -1219,15 +1253,20 @@ class ImageAIOrchestrator:
             patch_rgba = eq_patch
         return patch_rgba
 
-    def _compose_canvas(self, work_img, regions, patches, shift_x):
+    def _compose_canvas(self, work_img, regions, patches, shift_x, work_shape=None, src_dtype=None):
         """Compone la tela RGBA finale nello spazio equirettangolare originale.
 
         Ogni regione viene piazzata direttamente con il proprio shift orizzontale
         (`eq_shift_x` per regioni sferiche, `shift_x` globale per regioni classiche),
         garantendo coerenza anche in job misti (sferico + fallback classico).
         """
-        h, w = work_img.shape[:2]
-        out_dtype = np.float32 if work_img.dtype == np.float32 else np.uint8
+        if work_shape is not None:
+            h, w = int(work_shape[0]), int(work_shape[1])
+        else:
+            h, w = work_img.shape[:2]
+        dtype_hint = src_dtype if src_dtype is not None else (
+            work_img.dtype if work_img is not None else np.uint8)
+        out_dtype = np.float32 if dtype_hint == np.float32 else np.uint8
         result = np.zeros((h, w, 4), dtype=out_dtype)
         for region, patch in zip(regions, patches):
             x0, y0, x1, y1 = region['ctx'].crop_coords

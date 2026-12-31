@@ -210,7 +210,8 @@ class RegionCropper:
             base_img[:] = np.roll(base_img, -ctx.shift_x, axis=1)
         return base_img
 
-    def build_patch_rgba(self, patch, crop_mask, is_float, feather_px=0, extra_alpha=None):
+    def build_patch_rgba(self, patch, crop_mask, is_float, feather_px=0, extra_alpha=None,
+                         precomputed_dist_out=None):
         """Costruisce la sola pezza RGBA croppata (RGB = patch, A = alpha feathered).
 
         RGB = contenuto inpaintato (patch), A = maschera utente opaca con sfumatura
@@ -225,6 +226,8 @@ class RegionCropper:
             extra_alpha (np.ndarray | None): alpha aggiuntivo float32 [0..1] già alla
                 dimensione del crop (es. mappa alpha predetta dal modello); combinato
                 con l'alpha della maschera via np.maximum.
+            precomputed_dist_out (np.ndarray | None): distance transform gia' calcolata
+                (stessa forma 2D della maschera) da riusare per la sfumatura.
 
         Returns:
             np.ndarray: pezza RGBA C-contigua (float32 se is_float, altrimenti uint8).
@@ -234,7 +237,7 @@ class RegionCropper:
             crop_mask = crop_mask[..., 0]
 
         # Alpha: interno opaco + sfumatura solo verso l'esterno (mai blur simmetrico).
-        alpha = _build_outward_alpha(crop_mask, feather_px)
+        alpha = _build_outward_alpha(crop_mask, feather_px, precomputed_dist_out=precomputed_dist_out)
         if extra_alpha is not None:
             ea = np.asarray(extra_alpha, dtype=np.float32)
             if ea.ndim == 3:

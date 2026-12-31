@@ -21,12 +21,14 @@ import gc
 import json
 import os
 import time
+from contextlib import ExitStack
+
 import numpy as np
 from image_pipeline.exr_codec import ExrCodec
 from image_pipeline.orchestrator import ImageAIOrchestrator
 from image_pipeline.upscaler import AdaptiveUpscaler
 from progress_reporter import ProgressReporter
-from shm_utils import read_shm_array, write_shm_array
+from shm_utils import open_shm_array, read_shm_array, write_shm_array
 from upscaler_handler import StageUpscaler, discover_upscalers
 
 
@@ -152,8 +154,12 @@ class ImagePipelineWorker:
         return 3
 
     def _rebuild_arrays(self, image_bytes, mask_bytes, image_dtype, shape,
-                        image_shm=None, mask_shm=None):
-        """Ricostruisce gli array NumPy: SharedMemory (primario) > byte grezzi (unit test/immagini piccole)."""
+                        image_shm=None, mask_shm=None, shm_stack=None):
+        """Ricostruisce gli array NumPy: SharedMemory (primario) > byte grezzi (unit test/immagini piccole).
+
+        Con `shm_stack` (ExitStack) gli array SharedMemory sono viste zero-copy aperte sul
+        segmento esistente (chiuse all'uscita dallo stack); senza stack resta la copia diretta.
+        """
         if shape is None or len(shape) < 2:
             raise ValueError("shape (h, w[, c]) obbligatoria per ricostruire gli array.")
         h, w = int(shape[0]), int(shape[1])
@@ -163,7 +169,10 @@ class ImagePipelineWorker:
 
         image_arr = None
         if image_shm is not None:
-            image_arr = read_shm_array(image_shm)
+            if shm_stack is not None:
+                image_arr = shm_stack.enter_context(open_shm_array(image_shm))
+            else:
+                image_arr = read_shm_array(image_shm)
         elif image_bytes:
             image_arr = np.frombuffer(image_bytes, dtype=img_dtype).reshape((h, w, channels))
         if image_arr is not None and image_arr.ndim == 2:
@@ -171,7 +180,10 @@ class ImagePipelineWorker:
 
         mask_arr = None
         if mask_shm is not None:
-            mask_arr = read_shm_array(mask_shm)
+            if shm_stack is not None:
+                mask_arr = shm_stack.enter_context(open_shm_array(mask_shm))
+            else:
+                mask_arr = read_shm_array(mask_shm)
         elif mask_bytes:
             mask_arr = np.frombuffer(mask_bytes, dtype=np.uint8).reshape((h, w))
         if mask_arr is not None and mask_arr.ndim == 3:
@@ -198,26 +210,29 @@ class ImagePipelineWorker:
             self.reporter.log_path = str(log_path or '')
             self.reporter.state['log_path'] = self.reporter.log_path
 
-        image_arr, mask_arr = self._rebuild_arrays(image_bytes, mask_bytes, image_dtype, shape,
-                                                    image_shm=image_shm, mask_shm=mask_shm)
-        if image_arr is None:
-            raise ValueError("prepare_step richiede un'immagine sorgente (inpainting locale).")
+        with ExitStack() as shm_stack:
+            image_arr, mask_arr = self._rebuild_arrays(image_bytes, mask_bytes, image_dtype, shape,
+                                                        image_shm=image_shm, mask_shm=mask_shm,
+                                                        shm_stack=shm_stack)
+            if image_arr is None:
+                raise ValueError("prepare_step richiede un'immagine sorgente (inpainting locale).")
 
-        h, w = image_arr.shape[0], image_arr.shape[1]
-        info = str(input_info or '') or f'{w}x{h} {image_arr.dtype.name}'
-        self.reporter.reset(keep_ort=bool(getattr(self.engine, '_ort_info', None)))
-        self.reporter.update(phase='preparing', stage='prep', label='Preparing crop & tone map...',
-                             step=1, total_steps=self._total_steps(), input_info=info)
+            h, w = image_arr.shape[0], image_arr.shape[1]
+            info = str(input_info or '') or f'{w}x{h} {image_arr.dtype.name}'
+            self.reporter.reset(keep_ort=bool(getattr(self.engine, '_ort_info', None)))
+            self.reporter.update(phase='preparing', stage='prep', label='Preparing crop & tone map...',
+                                 step=1, total_steps=self._total_steps(), input_info=info)
 
-        t0 = time.monotonic()
-        state = self.orchestrator.prepare_local_inpainting(image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px,
-                                                           engine_options=engine_options, projection=projection)
-        # crop_mask può essere una vista su mask_arr (RegionCropper.extract): si rende
-        # indipendente prima di chiudere qualsiasi SharedMemory (evita BufferError).
-        if state.get('crop_mask') is not None:
-            state['crop_mask'] = np.array(state['crop_mask'], copy=True)
-        if state.get('infer_crop_mask') is not None:
-            state['infer_crop_mask'] = np.array(state['infer_crop_mask'], copy=True)
+            t0 = time.monotonic()
+            state = self.orchestrator.prepare_local_inpainting(
+                image_arr, mask_arr, wrap_x=wrap_x, feather_px=feather_px,
+                engine_options=engine_options, projection=projection)
+            # crop_mask può essere una vista su mask_arr: si rende indipendente prima di
+            # chiudere qualsiasi SharedMemory (evita BufferError).
+            if state.get('crop_mask') is not None:
+                state['crop_mask'] = np.array(state['crop_mask'], copy=True)
+            if state.get('infer_crop_mask') is not None:
+                state['infer_crop_mask'] = np.array(state['infer_crop_mask'], copy=True)
         self._job_state = state
 
         ctx = state.get('ctx')

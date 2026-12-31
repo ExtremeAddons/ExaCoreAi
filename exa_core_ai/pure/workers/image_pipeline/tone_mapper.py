@@ -22,15 +22,21 @@ import numpy as np
 
 
 def _linear_to_srgb(arr):
-    """Converte un array lineare [0..1] in sRGB [0..1]."""
-    arr = np.clip(arr, 0.0, 1.0)
-    return np.where(arr <= 0.0031308, 12.92 * arr, 1.055 * np.power(arr, 1.0 / 2.4) - 0.055)
+    """Converte un array lineare [0..1] in sRGB [0..1] (costanti float32, zero promozione a float64)."""
+    arr = np.clip(arr, np.float32(0.0), np.float32(1.0))
+    return np.where(arr <= np.float32(0.0031308),
+                    np.float32(12.92) * arr,
+                    np.float32(1.055) * np.power(arr, np.float32(1.0 / 2.4)) - np.float32(0.055))
 
 
 def _srgb_to_linear(arr):
     """Converte un array sRGB [0..1] in lineare."""
     arr = np.clip(arr, 0.0, 1.0).astype(np.float32)
     return np.where(arr <= 0.04045, arr / 12.92, np.power((arr + 0.055) / 1.055, 2.4))
+
+
+_SRGB_U8_TO_LINEAR = _srgb_to_linear(
+    np.arange(256, dtype=np.float32) / np.float32(255.0)).astype(np.float32)
 
 
 class ToneMapper:
@@ -96,7 +102,10 @@ class ToneMapper:
     def inverse(self, img_u8, ctx):
         if not ctx.is_float:
             return img_u8
-        linear = _srgb_to_linear(img_u8.astype(np.float32) / 255.0)
+        if img_u8.dtype == np.uint8:
+            linear = _SRGB_U8_TO_LINEAR[img_u8]
+        else:
+            linear = _srgb_to_linear(img_u8.astype(np.float32) / 255.0)
         scale = float(ctx.exposure_scale) if ctx.exposure_scale > 0.0 else 1.0
         if not ctx.is_hdr:
             return (linear / scale).astype(np.float32)

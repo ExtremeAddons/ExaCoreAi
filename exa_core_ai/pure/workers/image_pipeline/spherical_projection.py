@@ -20,6 +20,7 @@ _TREE_DESC = "spherical_projection: matematica pura sferica/tangente (punti, pol
 
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 
 
@@ -214,15 +215,8 @@ class EquirectangularProjection:
         return np.stack([u, v], axis=-1)
 
 
-def _bilinear_sample(img, xs, ys, wrap_x=True):
-    """Campionatore bilineare puro NumPy.
-
-    Args:
-        img (np.ndarray): immagine HxW (o HxWxC) uint8 o float32.
-        xs, ys (np.ndarray): coordinate float di campionamento (stessa shape).
-        wrap_x (bool): True = continuita perfetta sul meridiano 0/360 (wrap orizzontale);
-            False = clip ai bordi (campionamento dalla patch tangente piatta).
-    """
+def _bilinear_sample_numpy(img, xs, ys, wrap_x=True):
+    """Campionatore bilineare puro NumPy (ripiego per immagini/target enormi e dtype non cv2)."""
     img = np.asarray(img)
     h, w = img.shape[:2]
     was_2d = img.ndim == 2
@@ -270,6 +264,98 @@ def _bilinear_sample(img, xs, ys, wrap_x=True):
     return out
 
 
+def _bilinear_sample(img, xs, ys, wrap_x=True):
+    """Campionatore bilineare esatto accelerato con cv2.remap (gather C++ multithread).
+
+    cv2.INTER_LINEAR di OpenCV quantizza le frazioni di coordinate a 1/32 di pixel (perdita
+    di precisione su HDR e bordi): qui i 4 vicini interi vengono raccolti con cv2.remap
+    INTER_NEAREST (multithread C++) e combinati con i pesi esatti in float32, ottenendo lo
+    stesso risultato bit a bit del campionamento bilineare analitico. Ripiego NumPy puro
+    per immagini/target enormi (>= 32767 px), dtype non supportati o map non 2D.
+
+    Args:
+        img (np.ndarray): immagine HxW (o HxWxC) uint8 o float32.
+        xs, ys (np.ndarray): coordinate float di campionamento (stessa shape).
+        wrap_x (bool): True = continuita perfetta sul meridiano 0/360 (wrap orizzontale);
+            False = clip ai bordi (campionamento dalla patch tangente piatta).
+    """
+    img = np.asarray(img)
+    h, w = img.shape[:2]
+    xs = np.asarray(xs, dtype=np.float64)
+    ys = np.asarray(ys, dtype=np.float64)
+    channels = 1 if img.ndim == 2 else int(img.shape[2])
+    too_large = (max(h, w) >= 32767 or (xs.ndim == 2 and max(xs.shape) >= 32767))
+    if (too_large or xs.ndim != 2 or img.dtype not in (np.uint8, np.float32)
+            or channels > 4 or xs.size == 0):
+        return _bilinear_sample_numpy(img, xs, ys, wrap_x=wrap_x)
+
+    was_2d = img.ndim == 2
+    squeeze_single = (img.ndim == 3 and img.shape[2] == 1)
+    src = img[..., 0] if squeeze_single else img
+    src_dtype = img.dtype
+
+    xf = np.floor(xs)
+    if wrap_x:
+        fx = (xs - xf).astype(np.float32)
+        x0 = xf.astype(np.int64)
+        x0i = np.mod(x0, w)
+        x1i = np.mod(x0 + 1, w)
+    else:
+        xs_c = np.clip(xs, 0.0, float(w - 1))
+        xf = np.floor(xs_c)
+        fx = (xs_c - xf).astype(np.float32)
+        x0i = xf.astype(np.int64)
+        x1i = np.minimum(x0i + 1, w - 1)
+
+    ys_c = np.clip(ys, 0.0, float(h - 1))
+    yf = np.floor(ys_c)
+    fy = (ys_c - yf).astype(np.float32)
+    y0i = yf.astype(np.int64)
+    y1i = np.minimum(y0i + 1, h - 1)
+
+    y_lo = max(0, int(yf.min()))
+    y_hi = min(h - 1, max(int(np.ceil(float(ys_c.max()))), int(y1i.max())))
+    strip = src[y_lo:y_hi + 1]
+    if not strip.flags['C_CONTIGUOUS']:
+        strip = np.ascontiguousarray(strip)
+
+    map_x0 = np.ascontiguousarray(x0i.astype(np.float32))
+    map_y0 = np.ascontiguousarray((y0i - y_lo).astype(np.float32))
+    map_x1 = np.ascontiguousarray(x1i.astype(np.float32))
+    map_y1 = np.ascontiguousarray((y1i - y_lo).astype(np.float32))
+
+    w00 = ((np.float32(1.0) - fx) * (np.float32(1.0) - fy))
+    w10 = (fx * (np.float32(1.0) - fy))
+    w01 = ((np.float32(1.0) - fx) * fy)
+    w11 = (fx * fy)
+
+    def _weighted(arr, weight):
+        if arr.ndim == 3:
+            weight = weight[..., None]
+        term = arr.astype(np.float32)
+        term *= weight
+        return term
+
+    out = _weighted(cv2.remap(strip, map_x0, map_y0, cv2.INTER_NEAREST,
+                              borderMode=cv2.BORDER_REPLICATE), w00)
+    out += _weighted(cv2.remap(strip, map_x1, map_y0, cv2.INTER_NEAREST,
+                               borderMode=cv2.BORDER_REPLICATE), w10)
+    out += _weighted(cv2.remap(strip, map_x0, map_y1, cv2.INTER_NEAREST,
+                               borderMode=cv2.BORDER_REPLICATE), w01)
+    out += _weighted(cv2.remap(strip, map_x1, map_y1, cv2.INTER_NEAREST,
+                               borderMode=cv2.BORDER_REPLICATE), w11)
+
+    if src_dtype == np.float32:
+        result = out.astype(np.float32)
+    else:
+        result = np.clip(np.rint(out), 0, 255).astype(src_dtype)
+    if was_2d:
+        return result
+    if squeeze_single:
+        return result[..., None]
+    return result
+
+
 class SphericalImageNormalizer:
     """Raster puro: proietta una regione equirettangolare su una vista prospettica quadrata e viceversa.
 
@@ -278,8 +364,8 @@ class SphericalImageNormalizer:
     solo al preprocessing dell'inpainting.
     """
 
-    def forward(self, img_arr, mask_arr, frame):
-        """img/mask equirettangolari -> vista prospettica quadrata (flat_img, flat_mask)."""
+    def forward(self, img_arr, mask_arr, frame, extra_mask=None):
+        """img/mask equirettangolari -> vista prospettica quadrata (flat_img, flat_mask[, extra_flat_mask])."""
         h, w = frame.orig_hw
         out = frame.out_size
         t = frame.tan_half_fov
@@ -296,7 +382,13 @@ class SphericalImageNormalizer:
         nn_x = np.mod(np.rint(eq_x).astype(np.int64), w)
         nn_y = np.clip(np.rint(eq_y).astype(np.int64), 0, h - 1)
         flat_mask = (m[nn_y, nn_x] > 127).astype(np.uint8) * 255
-        return flat_img, flat_mask
+        if extra_mask is None:
+            return flat_img, flat_mask
+        em = np.asarray(extra_mask)
+        if em.ndim == 3:
+            em = em[..., 0]
+        extra_flat_mask = (em[nn_y, nn_x] > 127).astype(np.uint8) * 255
+        return flat_img, flat_mask, extra_flat_mask
 
     def inverse(self, patch_rgba, frame):
         """Vista prospettica quadrata -> pezza equirettangolare + metadati di posizionamento."""

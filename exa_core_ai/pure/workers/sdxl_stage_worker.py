@@ -20,9 +20,10 @@ _TREE_DESC = "sdxl_stage_worker: uno stadio pesante SDXL (text encoder, VAE enco
 """Worker di stadio isolato per la pipeline SDXL 1.0 Inpainting 0.1 FP16 (T27).
 
 Eseguito come processo figlio da sdxl_stage_runner.StageRunner: carica UNA sessione
-ONNX, esegue lo stadio richiesto, salva gli output in .npy e termina subito (la VRAM
-torna al driver all'uscita del processo). La matematica replica alla lettera gli
-script di laboratorio validati in docs/inpaint_lab/.
+ONNX, esegue lo stadio richiesto, pubblica gli output (SharedMemory quando richiesto da
+`use_shm`, altrimenti .npy) e termina subito (la VRAM torna al driver all'uscita del
+processo). La matematica replica alla lettera gli script di laboratorio validati in
+docs/inpaint_lab/.
 """
 
 import gc
@@ -33,9 +34,11 @@ import time
 import traceback
 
 import numpy as np
+import onnxruntime as ort
 
-from ort_session import create_ort_session, resolve_ort_cache_dir, run_oom_safe
+from ort_session import create_ort_session, is_oom_error, resolve_ort_cache_dir, run_oom_safe
 from sdxl_scheduler import DPMpp2MKarrasScheduler, DPMSolverState
+from shm_utils import read_shm_array, write_shm_array
 
 _ORT_TYPE_TO_NP = {
     'tensor(float16)': np.float16,
@@ -58,6 +61,13 @@ def _cast_input(arr, ort_input):
     """Cast di un array NumPy al dtype dichiarato dall'input ONNX (contiguo)."""
     target = _ORT_TYPE_TO_NP.get(ort_input.type, np.float32)
     return np.ascontiguousarray(np.asarray(arr).astype(target, copy=False))
+
+
+def _load_input(entry):
+    """Carica un input: descrittore SharedMemory (dict) oppure percorso .npy (legacy)."""
+    if isinstance(entry, dict) and entry.get('name'):
+        return read_shm_array(entry, copy=True)
+    return np.load(entry)
 
 
 def _pick_name(names, exact, substrings):
@@ -203,7 +213,7 @@ def run_text_encoder_1(request):
     """Stadio: CLIP-L -> penultimate hidden state [1,77,768] fp16."""
     params = request.get('params') or {}
     model_path = params['model_path']
-    input_ids = np.load(request['inputs']['input_ids'])
+    input_ids = _load_input(request['inputs']['input_ids'])
     info_out = {}
     session = _create_session(model_path, info_out, provider=_stage_provider(params))
     reporter = _make_progress_reporter(params)
@@ -221,7 +231,7 @@ def run_text_encoder_2(request):
     """Stadio: OpenCLIP bigG -> penultimate hidden [1,77,1280] + pooled [1,1280] fp16."""
     params = request.get('params') or {}
     model_path = params['model_path']
-    input_ids = np.load(request['inputs']['input_ids'])
+    input_ids = _load_input(request['inputs']['input_ids'])
     info_out = {}
     session = _create_session(model_path, info_out, provider=_stage_provider(params))
     reporter = _make_progress_reporter(params)
@@ -287,8 +297,8 @@ def run_vae_encoder(request):
     """
     params = request.get('params') or {}
     model_path = params['model_path']
-    image_u8 = np.load(request['inputs']['image'])
-    mask_u8 = np.load(request['inputs']['mask'])
+    image_u8 = _load_input(request['inputs']['image'])
+    mask_u8 = _load_input(request['inputs']['mask'])
     if mask_u8.ndim == 4:
         mask_u8 = mask_u8[..., 0]
     elif mask_u8.ndim == 3 and image_u8.ndim == 3:
@@ -363,13 +373,13 @@ def run_sdxl_unet(request):
     seed = int(params.get('seed', 0))
 
     inputs = request['inputs']
-    image_latent = np.load(inputs['image_latent']).astype(np.float16)
-    masked_latent = np.load(inputs['masked_image_latent']).astype(np.float16)
-    mask_lat = np.load(inputs['mask_lat']).astype(np.float16)
-    pos_hidden = np.load(inputs['pos_hidden']).astype(np.float16)
-    pos_pooled = np.load(inputs['pos_pooled']).astype(np.float16)
-    neg_hidden = np.load(inputs['neg_hidden']).astype(np.float16)
-    neg_pooled = np.load(inputs['neg_pooled']).astype(np.float16)
+    image_latent = _load_input(inputs['image_latent']).astype(np.float16)
+    masked_latent = _load_input(inputs['masked_image_latent']).astype(np.float16)
+    mask_lat = _load_input(inputs['mask_lat']).astype(np.float16)
+    pos_hidden = _load_input(inputs['pos_hidden']).astype(np.float16)
+    pos_pooled = _load_input(inputs['pos_pooled']).astype(np.float16)
+    neg_hidden = _load_input(inputs['neg_hidden']).astype(np.float16)
+    neg_pooled = _load_input(inputs['neg_pooled']).astype(np.float16)
 
     tile_count = int(params.get('tile_count') or image_latent.shape[0] or 1)
     tile_count = max(1, tile_count)
@@ -407,6 +417,77 @@ def run_sdxl_unet(request):
         embeds_inp = input_by_name[in_map['text_embeds']]
         time_ids_inp = input_by_name[in_map['time_ids']]
 
+        neg_hidden_in = _cast_input(neg_hidden, hidden_inp)
+        neg_pooled_in = _cast_input(neg_pooled, embeds_inp)
+        pos_hidden_in = _cast_input(pos_hidden, hidden_inp)
+        pos_pooled_in = _cast_input(pos_pooled, embeds_inp)
+        time_ids_in = _cast_input(time_ids, time_ids_inp)
+
+        sample_dtype = _ORT_TYPE_TO_NP.get(sample_inp.type, np.float32)
+        sample9 = np.empty((1, 9, int(image_latent.shape[2]), int(image_latent.shape[3])),
+                           dtype=sample_dtype)
+
+        try:
+            providers = session.get_providers() or ['']
+        except Exception:
+            providers = ['']
+        active_provider = providers[0] if providers else ''
+        iobinding_device = None
+        if active_provider == 'CUDAExecutionProvider':
+            iobinding_device = 'cuda'
+        elif active_provider == 'ROCMExecutionProvider':
+            iobinding_device = 'rocm'
+        gpu_const = None
+        if iobinding_device and hasattr(getattr(ort, 'OrtValue', None), 'ortvalue_from_numpy'):
+            try:
+                gpu_const = {
+                    'neg_hidden': ort.OrtValue.ortvalue_from_numpy(neg_hidden_in, iobinding_device, 0),
+                    'neg_pooled': ort.OrtValue.ortvalue_from_numpy(neg_pooled_in, iobinding_device, 0),
+                    'pos_hidden': ort.OrtValue.ortvalue_from_numpy(pos_hidden_in, iobinding_device, 0),
+                    'pos_pooled': ort.OrtValue.ortvalue_from_numpy(pos_pooled_in, iobinding_device, 0),
+                    'time_ids': ort.OrtValue.ortvalue_from_numpy(time_ids_in, iobinding_device, 0),
+                }
+            except Exception:
+                gpu_const = None
+        iobinding_enabled = gpu_const is not None
+        main_out_name = None
+        if iobinding_enabled:
+            try:
+                main_out_name = session.get_outputs()[0].name
+            except Exception:
+                iobinding_enabled = False
+                gpu_const = None
+
+        def _run_unet_pass(hidden_np, pooled_np, ov_hidden, ov_pooled, timestep_arr):
+            nonlocal session, iobinding_enabled
+            if iobinding_enabled:
+                try:
+                    io_binding = session.io_binding()
+                    io_binding.bind_ortvalue_input(hidden_inp.name, ov_hidden)
+                    io_binding.bind_ortvalue_input(embeds_inp.name, ov_pooled)
+                    io_binding.bind_ortvalue_input(time_ids_inp.name, gpu_const['time_ids'])
+                    io_binding.bind_cpu_input(sample_inp.name, sample9)
+                    io_binding.bind_cpu_input(timestep_inp.name, timestep_arr)
+                    io_binding.bind_output(main_out_name, 'cpu')
+                    session.run_with_iobinding(io_binding)
+                    return io_binding.copy_outputs_to_cpu()
+                except Exception as err:
+                    iobinding_enabled = False
+                    kind = 'OOM' if is_oom_error(err) else 'errore'
+                    print(f'[SDXL] UNet IOBinding disabilitato ({kind}): fallback _run_session.',
+                          file=sys.stderr, flush=True)
+            feeds = {
+                sample_inp.name: sample9,
+                timestep_inp.name: timestep_arr,
+                time_ids_inp.name: time_ids_in,
+                hidden_inp.name: hidden_np,
+                embeds_inp.name: pooled_np,
+            }
+            outs, session_used = _run_session(model_path, session, feeds, info_out)
+            if session_used is not session:
+                session = session_used
+            return outs
+
         tile_results = []
         for tile_idx in range(tile_count):
             tile_latent = image_latent[tile_idx:tile_idx + 1]
@@ -417,23 +498,25 @@ def run_sdxl_unet(request):
             noise = rng.standard_normal(tile_latent.shape).astype(np.float16)
             latents = scheduler.add_noise(tile_latent, noise, plan['start_sigma'])
 
+            sample9[:, 4:5] = _cast_input(tile_mask, sample_inp)
+            sample9[:, 5:9] = _cast_input(tile_masked, sample_inp)
+
             for i, t_val in enumerate(timesteps):
-                sample9 = np.concatenate([latents, tile_mask, tile_masked], axis=1)
-                feed_base = {
-                    sample_inp.name: _cast_input(sample9, sample_inp),
-                    timestep_inp.name: _cast_input(np.array([int(t_val)], dtype=np.int64), timestep_inp),
-                    time_ids_inp.name: _cast_input(time_ids, time_ids_inp),
-                }
-                feeds_u = dict(feed_base)
-                feeds_u[hidden_inp.name] = _cast_input(neg_hidden, hidden_inp)
-                feeds_u[embeds_inp.name] = _cast_input(neg_pooled, embeds_inp)
-                outs_u, session = _run_session(model_path, session, feeds_u, info_out)
+                sample9[:, 0:4] = _cast_input(latents, sample_inp)
+                timestep_cast = _cast_input(np.array([int(t_val)], dtype=np.int64), timestep_inp)
+
+                outs_u = _run_unet_pass(
+                    neg_hidden_in, neg_pooled_in,
+                    gpu_const['neg_hidden'] if iobinding_enabled else None,
+                    gpu_const['neg_pooled'] if iobinding_enabled else None,
+                    timestep_cast)
                 eps_uncond = _extract_unet_eps(outs_u)
 
-                feeds_c = dict(feed_base)
-                feeds_c[hidden_inp.name] = _cast_input(pos_hidden, hidden_inp)
-                feeds_c[embeds_inp.name] = _cast_input(pos_pooled, embeds_inp)
-                outs_c, session = _run_session(model_path, session, feeds_c, info_out)
+                outs_c = _run_unet_pass(
+                    pos_hidden_in, pos_pooled_in,
+                    gpu_const['pos_hidden'] if iobinding_enabled else None,
+                    gpu_const['pos_pooled'] if iobinding_enabled else None,
+                    timestep_cast)
                 eps_cond = _extract_unet_eps(outs_c)
 
                 eps = (eps_uncond + guidance_h * (eps_cond - eps_uncond)).astype(np.float16)
@@ -496,7 +579,7 @@ def run_vae_decoder(request):
     """
     params = request.get('params') or {}
     model_path = params['model_path']
-    latent = np.load(request['inputs']['latent']).astype(np.float32)
+    latent = _load_input(request['inputs']['latent']).astype(np.float32)
     batched = bool(params.get('batch_tiles')) or (latent.ndim == 4 and latent.shape[0] > 1)
     info_out = {}
     session = _create_session(model_path, info_out, provider=_stage_provider(params))
@@ -533,10 +616,10 @@ def run_onnx_upscaler(request):
     upscaler = OnnxUpscaler(model_path, scale=scale, sdxl_tuned=True)
     if image_count > 1 or ('image_0' in inputs and 'image_u8' not in inputs):
         n = image_count or len([k for k in inputs if k.startswith('image_')])
-        images = [np.ascontiguousarray(np.load(inputs[f'image_{i}'])) for i in range(n)]
+        images = [np.ascontiguousarray(_load_input(inputs[f'image_{i}'])) for i in range(n)]
         outs = upscaler.run_tiled_batch(images)
         return {f'image_{i}': np.ascontiguousarray(out) for i, out in enumerate(outs)}, {}
-    img_u8 = np.load(inputs['image_u8'])
+    img_u8 = _load_input(inputs['image_u8'])
     out = upscaler.run_tiled(np.ascontiguousarray(img_u8))
     return {'image_u8': np.ascontiguousarray(out)}, {}
 
@@ -551,13 +634,18 @@ _STAGE_HANDLERS = {
 }
 
 
-def _save_outputs(outputs, out_dir):
+def _save_outputs(outputs, out_dir, use_shm=False):
     meta = {}
     for name, arr in outputs.items():
-        filename = f'{name}.npy'
-        path = os.path.join(out_dir, filename)
-        np.save(path, np.ascontiguousarray(arr))
-        meta[name] = {'path': path, 'shape': list(np.asarray(arr).shape), 'dtype': str(np.asarray(arr).dtype)}
+        arr = np.ascontiguousarray(arr)
+        if use_shm:
+            info = write_shm_array(arr)
+            meta[name] = {'shm': info, 'shape': list(np.asarray(arr).shape), 'dtype': str(np.asarray(arr).dtype)}
+        else:
+            filename = f'{name}.npy'
+            path = os.path.join(out_dir, filename)
+            np.save(path, arr)
+            meta[name] = {'path': path, 'shape': list(np.asarray(arr).shape), 'dtype': str(np.asarray(arr).dtype)}
     return meta
 
 
@@ -577,7 +665,8 @@ def main(argv):
             raise ValueError(f"Stadio sconosciuto: {request.get('stage')}")
         outputs, info = handler(request)
         os.makedirs(out_dir, exist_ok=True)
-        result = {'ok': True, 'outputs': _save_outputs(outputs, out_dir), 'ort_info': info or {}}
+        use_shm = bool(request.get('use_shm'))
+        result = {'ok': True, 'outputs': _save_outputs(outputs, out_dir, use_shm=use_shm), 'ort_info': info or {}}
     except Exception as err:
         result = {'ok': False, 'error': str(err), 'trace': traceback.format_exc()[-2000:]}
     try:
