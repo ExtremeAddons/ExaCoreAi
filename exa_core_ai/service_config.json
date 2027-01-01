@@ -37,6 +37,26 @@
       ]
     },
     {
+      "name": "RealPlkSR_x2.tar",
+      "type": "upscaling",
+      "version": "1.0.0",
+      "manifest_version": "Universal",
+      "target_subfolder": "models/upscaling/RealPlkSR_x2/1.0.0",
+      "required_files": [
+        "RealPlkSR_x2.onnx"
+      ]
+    },
+    {
+      "name": "RealPlkSR_x4.tar",
+      "type": "upscaling",
+      "version": "1.0.0",
+      "manifest_version": "Universal",
+      "target_subfolder": "models/upscaling/RealPlkSR_x4/1.0.0",
+      "required_files": [
+        "RealPlkSR_x4.onnx"
+      ]
+    },
+    {
       "name": "sdxl_inpaint_01_unet",
       "type": "inpainting",
       "version": "1.0.0",
